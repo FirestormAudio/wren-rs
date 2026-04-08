@@ -190,5 +190,5 @@ cargo run --package wren --example hello_wren
 
 MIT — see [LICENSE](LICENSE) for details.
 
-Copyright (c) 2013-2021 Robert Nystrom and Wren Contributors
+Copyright (c) 2013-2021 Robert Nystrom and Wren Contributors  
 Copyright (c) 2026 Katherine Whitlock
