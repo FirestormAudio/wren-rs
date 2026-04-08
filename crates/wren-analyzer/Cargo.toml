@@ -1,0 +1,23 @@
+[package]
+name = "wren-analyzer"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static analyzer for the Wren programming language"
+readme = "README.md"
+
+[lib]
+name = "wren_analyzer"
+
+[dependencies]
+wren-syntax = { workspace = true }
+
+[features]
+default = ["std"]
+std = ["wren-syntax/std"]
+
+[lints]
+workspace = true

@@ -1,0 +1,98 @@
+{
+  "name": "wren-language",
+  "displayName": "Wren Language",
+  "description": "Full Wren language support: syntax highlighting, diagnostics, go-to-definition, find references, rename, hover, completion, signature help, semantic tokens, formatting, code actions, code lens, call hierarchy, inlay hints, and more — powered by the Wren LSP server.",
+  "version": "0.4.0",
+  "publisher": "wren-lang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FirestormAudio/wren-rs"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "wren",
+        "aliases": [
+          "Wren",
+          "wren"
+        ],
+        "extensions": [
+          ".wren"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "wren",
+        "scopeName": "source.wren",
+        "path": "./syntaxes/wren.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "wren.restartServer",
+        "title": "Wren: Restart Language Server"
+      },
+      {
+        "command": "wren.showOutputChannel",
+        "title": "Wren: Show Language Server Output"
+      },
+      {
+        "command": "wren.runFile",
+        "title": "Wren: Run File",
+        "icon": "$(play)"
+      }
+    ],
+    "configuration": {
+      "title": "Wren",
+      "properties": {
+        "wren.lsp.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the wren-lsp binary. If empty, searches the workspace's target directory and then PATH."
+        },
+        "wren.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Wren language server."
+        },
+        "wren.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable inlay hints (e.g. inferred types, parameter names)."
+        },
+        "wren.runtime.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Wren runtime binary. If empty, searches the workspace's target directory and then PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
+    "package": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --minify",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.75.0",
+    "@vscode/vsce": "^2.22.0",
+    "esbuild": "^0.27.3",
+    "typescript": "^5.3.0"
+  }
+}

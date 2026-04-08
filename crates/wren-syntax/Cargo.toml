@@ -1,0 +1,26 @@
+[package]
+name = "wren-syntax"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wren programming language parser and AST"
+readme = "README.md"
+
+[lib]
+name = "wren_syntax"
+crate-type = ["rlib"]
+
+[dependencies]
+log = "0.4"
+
+[dev-dependencies]
+
+[features]
+default = ["std"]
+std = []
+
+[lints]
+workspace = true

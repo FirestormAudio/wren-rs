@@ -1,0 +1,32 @@
+[package]
+name = "wren-cli"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wren programming language CLI"
+readme = "README.md"
+
+[[bin]]
+name = "wren"
+path = "src/main.rs"
+
+[dependencies]
+wren-core   = { workspace = true }
+wren-syntax = { workspace = true }
+ariadne = "0.6"
+env_logger = "0.11"
+rustyline = "14"
+
+[features]
+default = []
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+
+[lints]
+workspace = true

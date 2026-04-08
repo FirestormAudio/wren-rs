@@ -1,0 +1,42 @@
+[graph]
+# Check all crate dependencies
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "aarch64-apple-darwin" },
+]
+all-features = false
+no-default-features = false
+
+[licenses]
+# Require all dependencies to be under one of these licenses
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Zlib",
+    "CC0-1.0",
+]
+
+[advisories]
+# Deny crates with known security vulnerabilities
+version = 2
+yanked = "deny"
+
+[bans]
+# Lint on multiple versions of the same crate
+multiple-versions = "warn"
+# Deny wildcard dependencies
+wildcards = "deny"
+
+[sources]
+# Only allow crates from crates.io and our own workspace paths
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

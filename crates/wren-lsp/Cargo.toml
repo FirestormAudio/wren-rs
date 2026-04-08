@@ -1,0 +1,30 @@
+[package]
+name = "wren-lsp"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Language Server Protocol implementation for Wren"
+readme = "README.md"
+
+[[bin]]
+name = "wren-lsp"
+path = "src/main.rs"
+
+[lib]
+name = "wren_lsp"
+path = "src/lib.rs"
+
+[dependencies]
+wren-syntax   = { workspace = true }
+wren-analyzer = { workspace = true }
+tower-lsp = "0.20"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dashmap = "6"
+
+[lints]
+workspace = true

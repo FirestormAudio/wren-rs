@@ -1,0 +1,388 @@
+// wren-core shim — implementation
+//
+// This file uses internal C Wren VM APIs to construct ObjFn objects
+// from pre-compiled bytecode and prepare them for execution via wrenCall().
+
+#include "shim.h"
+#include "wren_utils.h"
+
+#include <string.h>
+
+// ── Module management ──────────────────────────────────────────────────
+
+ObjModule* shimGetOrCreateModule(WrenVM* vm, const char* name)
+{
+    // Build the module name as a Value.
+    Value nameValue;
+    if (name == NULL)
+    {
+        nameValue = NULL_VAL;
+    }
+    else
+    {
+        nameValue = wrenNewStringLength(vm, name, strlen(name));
+    }
+
+    wrenPushRoot(vm, AS_OBJ(nameValue));
+
+    // Look up in vm->modules.
+    Value existing = wrenMapGet(vm->modules, nameValue);
+
+    if (!IS_UNDEFINED(existing))
+    {
+        wrenPopRoot(vm); // nameValue
+        return AS_MODULE(existing);
+    }
+
+    // Create a new module.
+    ObjString* nameStr = (name != NULL) ? AS_STRING(nameValue) : NULL;
+    ObjModule* module = wrenNewModule(vm, nameStr);
+
+    wrenPushRoot(vm, (Obj*)module);
+
+    // Register in vm->modules.
+    wrenMapSet(vm, vm->modules, nameValue, OBJ_VAL(module));
+
+    // Import all core module variables into the new module.
+    // The core module is stored with key NULL_VAL in vm->modules.
+    Value coreValue = wrenMapGet(vm->modules, NULL_VAL);
+    if (!IS_UNDEFINED(coreValue))
+    {
+        ObjModule* coreModule = AS_MODULE(coreValue);
+        for (int i = 0; i < coreModule->variables.count; i++)
+        {
+            wrenDefineVariable(vm, module,
+                               coreModule->variableNames.data[i]->value,
+                               coreModule->variableNames.data[i]->length,
+                               coreModule->variables.data[i], NULL);
+        }
+    }
+
+    wrenPopRoot(vm); // module
+    wrenPopRoot(vm); // nameValue
+    return module;
+}
+
+// ── Function construction ──────────────────────────────────────────────
+
+ObjFn* shimNewFunction(WrenVM* vm, ObjModule* module,
+                       int maxSlots, int arity, int numUpvalues)
+{
+    ObjFn* fn = wrenNewFunction(vm, module, maxSlots);
+    fn->arity = arity;
+    fn->numUpvalues = numUpvalues;
+    return fn;
+}
+
+void shimEmitBytes(WrenVM* vm, ObjFn* fn,
+                   const unsigned char* bytes, int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        wrenByteBufferWrite(vm, &fn->code, bytes[i]);
+    }
+}
+
+void shimSetFunctionName(WrenVM* vm, ObjFn* fn, const char* name, int length)
+{
+    wrenFunctionBindName(vm, fn, name, length);
+}
+
+void shimFillSourceLines(WrenVM* vm, ObjFn* fn, int line, int count)
+{
+    wrenIntBufferFill(vm, &fn->debug->sourceLines, line, count);
+}
+
+// ── Constant pool ──────────────────────────────────────────────────────
+
+int shimAddNumConstant(WrenVM* vm, ObjFn* fn, double value)
+{
+    int index = fn->constants.count;
+    wrenValueBufferWrite(vm, &fn->constants, NUM_VAL(value));
+    return index;
+}
+
+int shimAddStringConstant(WrenVM* vm, ObjFn* fn,
+                          const char* text, int length)
+{
+    int index = fn->constants.count;
+    Value str = wrenNewStringLength(vm, text, length);
+    wrenPushRoot(vm, AS_OBJ(str));
+    wrenValueBufferWrite(vm, &fn->constants, str);
+    wrenPopRoot(vm);
+    return index;
+}
+
+int shimAddNullConstant(WrenVM* vm, ObjFn* fn)
+{
+    int index = fn->constants.count;
+    wrenValueBufferWrite(vm, &fn->constants, NULL_VAL);
+    return index;
+}
+
+int shimAddBoolConstant(WrenVM* vm, ObjFn* fn, int isTrue)
+{
+    int index = fn->constants.count;
+    wrenValueBufferWrite(vm, &fn->constants, isTrue ? TRUE_VAL : FALSE_VAL);
+    return index;
+}
+
+int shimAddFnConstant(WrenVM* vm, ObjFn* parentFn, ObjFn* childFn)
+{
+    int index = parentFn->constants.count;
+    wrenPushRoot(vm, (Obj*)childFn);
+    wrenValueBufferWrite(vm, &parentFn->constants, OBJ_VAL(childFn));
+    wrenPopRoot(vm);
+    return index;
+}
+
+// ── Module variables ───────────────────────────────────────────────────
+
+int shimDefineVariable(WrenVM* vm, ObjModule* module,
+                       const char* name, int length)
+{
+    Value value = NULL_VAL;
+    int line = -1;
+    int result = wrenDefineVariable(vm, module, name, (size_t)length, value, &line);
+
+    // If already defined (result < 0), look up the existing index.
+    if (result < 0) {
+        result = wrenSymbolTableFind(&module->variableNames, name, (size_t)length);
+    }
+    return result;
+}
+
+int shimFindVariable(WrenVM* vm, ObjModule* module,
+                     const char* name, int length)
+{
+    (void)vm;
+    return wrenSymbolTableFind(&module->variableNames, name, (size_t)length);
+}
+
+int shimModuleVariableCount(ObjModule* module)
+{
+    return module->variables.count;
+}
+
+// ── Method symbols ─────────────────────────────────────────────────────
+
+int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length)
+{
+    return wrenSymbolTableEnsure(vm, &vm->methodNames,
+                                signature, (size_t)length);
+}
+
+// ── Execution ──────────────────────────────────────────────────────────
+
+WrenHandle* shimMakeClosureHandle(WrenVM* vm, ObjFn* fn)
+{
+    wrenPushRoot(vm, (Obj*)fn);
+    ObjClosure* closure = wrenNewClosure(vm, fn);
+    wrenPopRoot(vm); // fn
+    return wrenMakeHandle(vm, OBJ_VAL(closure));
+}
+
+// shimRunClosure is defined in wren_vm.c (needs access to static runInterpreter)
+
+// ── GC safety ──────────────────────────────────────────────────────────
+
+void shimPushRoot(WrenVM* vm, ObjFn* fn)
+{
+    wrenPushRoot(vm, (Obj*)fn);
+}
+
+void shimPopRoot(WrenVM* vm)
+{
+    wrenPopRoot(vm);
+}
+
+// shimSetCompileModuleFn is defined in the build-time-patched wren_vm.c
+
+// ── Replacements for wren_compiler.c ───────────────────────────────────
+//
+// The C compiler (wren_compiler.c, ~4000 lines) is no longer compiled.
+// We provide the three symbols it exported:
+//
+//   wrenBindMethodCode  — real implementation (patches bytecode fixups)
+//   wrenMarkCompiler     — stub (vm->compiler is always NULL)
+//   wrenCompile          — stub (the Rust compiler callback is always set)
+
+// Returns the number of argument bytes following the opcode at [ip].
+static int getByteCountForArguments(const uint8_t* bytecode,
+                            const Value* constants, int ip)
+{
+    Code instruction = (Code)bytecode[ip];
+    switch (instruction)
+    {
+        case CODE_NULL:
+        case CODE_FALSE:
+        case CODE_TRUE:
+        case CODE_POP:
+        case CODE_CLOSE_UPVALUE:
+        case CODE_RETURN:
+        case CODE_END:
+        case CODE_LOAD_LOCAL_0:
+        case CODE_LOAD_LOCAL_1:
+        case CODE_LOAD_LOCAL_2:
+        case CODE_LOAD_LOCAL_3:
+        case CODE_LOAD_LOCAL_4:
+        case CODE_LOAD_LOCAL_5:
+        case CODE_LOAD_LOCAL_6:
+        case CODE_LOAD_LOCAL_7:
+        case CODE_LOAD_LOCAL_8:
+        case CODE_CONSTRUCT:
+        case CODE_FOREIGN_CONSTRUCT:
+        case CODE_FOREIGN_CLASS:
+        case CODE_END_MODULE:
+        case CODE_END_CLASS:
+            return 0;
+
+        case CODE_LOAD_LOCAL:
+        case CODE_STORE_LOCAL:
+        case CODE_LOAD_UPVALUE:
+        case CODE_STORE_UPVALUE:
+        case CODE_LOAD_FIELD_THIS:
+        case CODE_STORE_FIELD_THIS:
+        case CODE_LOAD_FIELD:
+        case CODE_STORE_FIELD:
+        case CODE_CLASS:
+            return 1;
+
+        case CODE_CONSTANT:
+        case CODE_LOAD_MODULE_VAR:
+        case CODE_STORE_MODULE_VAR:
+        case CODE_CALL_0:
+        case CODE_CALL_1:
+        case CODE_CALL_2:
+        case CODE_CALL_3:
+        case CODE_CALL_4:
+        case CODE_CALL_5:
+        case CODE_CALL_6:
+        case CODE_CALL_7:
+        case CODE_CALL_8:
+        case CODE_CALL_9:
+        case CODE_CALL_10:
+        case CODE_CALL_11:
+        case CODE_CALL_12:
+        case CODE_CALL_13:
+        case CODE_CALL_14:
+        case CODE_CALL_15:
+        case CODE_CALL_16:
+        case CODE_JUMP:
+        case CODE_LOOP:
+        case CODE_JUMP_IF:
+        case CODE_AND:
+        case CODE_OR:
+        case CODE_METHOD_INSTANCE:
+        case CODE_METHOD_STATIC:
+        case CODE_IMPORT_MODULE:
+        case CODE_IMPORT_VARIABLE:
+            return 2;
+
+        case CODE_SUPER_0:
+        case CODE_SUPER_1:
+        case CODE_SUPER_2:
+        case CODE_SUPER_3:
+        case CODE_SUPER_4:
+        case CODE_SUPER_5:
+        case CODE_SUPER_6:
+        case CODE_SUPER_7:
+        case CODE_SUPER_8:
+        case CODE_SUPER_9:
+        case CODE_SUPER_10:
+        case CODE_SUPER_11:
+        case CODE_SUPER_12:
+        case CODE_SUPER_13:
+        case CODE_SUPER_14:
+        case CODE_SUPER_15:
+        case CODE_SUPER_16:
+            return 4;
+
+        case CODE_CLOSURE:
+        {
+            int constant = (bytecode[ip + 1] << 8) | bytecode[ip + 2];
+            ObjFn* loadedFn = AS_FN(constants[constant]);
+            return 2 + (loadedFn->numUpvalues * 2);
+        }
+    }
+
+    // Should be unreachable for valid bytecode.
+    return 0;
+}
+
+void wrenBindMethodCode(ObjClass* classObj, ObjFn* fn)
+{
+    int ip = 0;
+    for (;;)
+    {
+        Code instruction = (Code)fn->code.data[ip];
+        switch (instruction)
+        {
+            case CODE_LOAD_FIELD:
+            case CODE_STORE_FIELD:
+            case CODE_LOAD_FIELD_THIS:
+            case CODE_STORE_FIELD_THIS:
+                fn->code.data[ip + 1] += classObj->superclass->numFields;
+                break;
+
+            case CODE_SUPER_0:
+            case CODE_SUPER_1:
+            case CODE_SUPER_2:
+            case CODE_SUPER_3:
+            case CODE_SUPER_4:
+            case CODE_SUPER_5:
+            case CODE_SUPER_6:
+            case CODE_SUPER_7:
+            case CODE_SUPER_8:
+            case CODE_SUPER_9:
+            case CODE_SUPER_10:
+            case CODE_SUPER_11:
+            case CODE_SUPER_12:
+            case CODE_SUPER_13:
+            case CODE_SUPER_14:
+            case CODE_SUPER_15:
+            case CODE_SUPER_16:
+            {
+                int constant = (fn->code.data[ip + 3] << 8) | fn->code.data[ip + 4];
+                fn->constants.data[constant] = OBJ_VAL(classObj->superclass);
+                break;
+            }
+
+            case CODE_CLOSURE:
+            {
+                int constant = (fn->code.data[ip + 1] << 8) | fn->code.data[ip + 2];
+                wrenBindMethodCode(classObj, AS_FN(fn->constants.data[constant]));
+                break;
+            }
+
+            case CODE_END:
+                return;
+
+            default:
+                break;
+        }
+        ip += 1 + getByteCountForArguments(fn->code.data, fn->constants.data, ip);
+    }
+}
+
+void wrenMarkCompiler(WrenVM* vm, Compiler* compiler)
+{
+    // Stub — the Rust compiler is used instead, so vm->compiler is always
+    // NULL and the GC guard `if (vm->compiler != NULL)` in wren_vm.c
+    // prevents this from ever being called.
+    (void)vm;
+    (void)compiler;
+}
+
+ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
+                   bool isExpression, bool printErrors)
+{
+    // Stub — the Rust compiler callback (wrenCompileModuleFn) is always
+    // installed, so compileInModule never falls through to this.
+    (void)vm;
+    (void)module;
+    (void)source;
+    (void)isExpression;
+    (void)printErrors;
+    return NULL;
+}

@@ -1,0 +1,96 @@
+[workspace]
+members = [
+    "crates/wren-core",
+    "crates/wren-cli",
+    "crates/wren-macros",
+    "crates/wren-syntax",
+    "crates/wren-analyzer",
+    "crates/wren-lsp",
+    "crates/wren",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.4.0"
+authors = ["Wren Contributors"]
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+repository = "https://github.com/FirestormAudio/wren-rs"
+keywords = ["wren", "scripting", "language", "vm", "embedded"]
+categories = ["compilers", "game-development"]
+
+[profile.dev]
+opt-level = 0
+debug = true
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = 1
+
+[profile.bench]
+inherits = "release"
+
+[workspace.dependencies]
+wren-syntax  = { path = "crates/wren-syntax",  version = "0.4.0" }
+wren-core    = { path = "crates/wren-core",    version = "0.4.0" }
+wren-macros  = { path = "crates/wren-macros",  version = "0.4.0" }
+wren-analyzer = { path = "crates/wren-analyzer", version = "0.4.0" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "deny"
+
+[workspace.lints.clippy]
+# Enable pedantic by default
+pedantic = { level = "deny", priority = -1 }
+
+# Correctness
+enum_glob_use = "deny"
+redundant_closure_for_method_calls = "deny"
+
+# Style overrides - allow specific pedantic lints that are too noisy
+doc_markdown = "allow"           # Too noisy for now
+missing_errors_doc = "allow"     # TODO: enable once error docs are added
+missing_panics_doc = "allow"     # TODO: enable once panic docs are added
+module_name_repetitions = "allow" # e.g. ObjString in objects module
+must_use_candidate = "allow"     # Too noisy for a VM codebase
+return_self_not_must_use = "allow"
+too_many_lines = "allow"         # Some VM functions are inherently long
+cast_possible_truncation = "allow" # Frequent in low-level VM code
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+inline_always = "allow"          # Hot-path functions in lexer/VM
+match_same_arms = "allow"        # Visitor/AST arms kept separate for clarity
+wildcard_imports = "allow"       # AST modules export many types
+if_not_else = "allow"            # Subjective style preference
+similar_names = "allow"          # Common in compilers (e.g. lhs/rhs)
+single_match_else = "allow"      # Often clearer than if-let
+unreadable_literal = "allow"     # Unicode code points like 0x10FFFF are standard
+unnecessary_wraps = "allow"      # Signatures kept consistent across methods
+float_cmp = "allow"              # VM needs exact float comparisons (Wren semantics)
+struct_excessive_bools = "allow" # Parser/compiler state structs
+needless_pass_by_ref_mut = "allow" # Some methods need &mut self for future use
+option_if_let_else = "allow"     # Often less readable than match
+unused_self = "allow"            # Methods may need &self for trait compat / future use
+manual_let_else = "allow"        # match-based error handling is often clearer
+used_underscore_binding = "allow" # Prefixed vars used as documentation of intent
+struct_field_names = "allow"     # Fields like *_methods are descriptive
+ptr_as_ptr = "allow"             # Common in unsafe FFI code
+trivially_copy_pass_by_ref = "allow" # Keeps API signatures consistent
+ref_option = "allow"             # &Option<T> is sometimes the right interface
+match_wildcard_for_single_variants = "allow" # Default arm for future-proofing
+needless_pass_by_value = "allow" # Keeps API signatures consistent
+cast_ptr_alignment = "allow"     # Intentional in unsafe FFI/foreign object code
+mut_from_ref = "allow"           # UnsafeCell patterns in VM fiber stack

@@ -1,0 +1,310 @@
+//! Raw FFI bindings to the C Wren VM and the bytecode shim layer.
+//!
+//! These are intentionally low-level — all the safety wrapping happens in
+//! the higher-level modules of this crate.
+
+use std::os::raw::{c_char, c_double, c_int, c_uchar, c_void};
+
+// ── Opaque C types ─────────────────────────────────────────────────────
+
+/// Opaque handle to the C Wren VM.
+pub enum WrenVM {}
+
+/// Opaque handle to a C Wren object handle (prevents GC collection).
+pub enum WrenHandle {}
+
+/// Opaque handle to a compiled C function object.
+pub enum ObjFn {}
+
+/// Opaque handle to a C module object.
+pub enum ObjModule {}
+
+// ── C Wren public API result type ──────────────────────────────────────
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrenInterpretResult {
+    Success = 0,
+    CompileError = 1,
+    RuntimeError = 2,
+}
+
+// ── C Wren error type ──────────────────────────────────────────────────
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrenErrorType {
+    Compile = 0,
+    Runtime = 1,
+    StackTrace = 2,
+}
+
+// ── C Wren type tag (matches WrenType in wren.h) ───────────────────────
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CWrenType {
+    Bool = 0,
+    Num = 1,
+    Foreign = 2,
+    List = 3,
+    Map = 4,
+    Null = 5,
+    String = 6,
+    Unknown = 7,
+}
+
+// ── Callback types ─────────────────────────────────────────────────────
+
+pub type WrenWriteFn = Option<unsafe extern "C" fn(vm: *mut WrenVM, text: *const c_char)>;
+
+pub type WrenErrorFn = Option<
+    unsafe extern "C" fn(
+        vm: *mut WrenVM,
+        error_type: WrenErrorType,
+        module: *const c_char,
+        line: c_int,
+        message: *const c_char,
+    ),
+>;
+
+pub type WrenForeignMethodFn = Option<unsafe extern "C" fn(vm: *mut WrenVM)>;
+
+pub type WrenFinalizerFn = Option<unsafe extern "C" fn(data: *mut c_void)>;
+
+pub type WrenResolveModuleFn = Option<
+    unsafe extern "C" fn(
+        vm: *mut WrenVM,
+        importer: *const c_char,
+        name: *const c_char,
+    ) -> *const c_char,
+>;
+
+pub type WrenLoadModuleCompleteFn = Option<
+    unsafe extern "C" fn(vm: *mut WrenVM, name: *const c_char, result: WrenLoadModuleResult),
+>;
+
+#[repr(C)]
+pub struct WrenLoadModuleResult {
+    pub source: *const c_char,
+    pub on_complete: WrenLoadModuleCompleteFn,
+    pub user_data: *mut c_void,
+}
+
+pub type WrenLoadModuleFn =
+    Option<unsafe extern "C" fn(vm: *mut WrenVM, name: *const c_char) -> WrenLoadModuleResult>;
+
+pub type WrenBindForeignMethodFn = Option<
+    unsafe extern "C" fn(
+        vm: *mut WrenVM,
+        module: *const c_char,
+        class_name: *const c_char,
+        is_static: bool,
+        signature: *const c_char,
+    ) -> WrenForeignMethodFn,
+>;
+
+#[repr(C)]
+pub struct WrenForeignClassMethods {
+    pub allocate: WrenForeignMethodFn,
+    pub finalize: WrenFinalizerFn,
+}
+
+pub type WrenBindForeignClassFn = Option<
+    unsafe extern "C" fn(
+        vm: *mut WrenVM,
+        module: *const c_char,
+        class_name: *const c_char,
+    ) -> WrenForeignClassMethods,
+>;
+
+pub type WrenReallocateFn = Option<
+    unsafe extern "C" fn(
+        memory: *mut c_void,
+        new_size: usize,
+        user_data: *mut c_void,
+    ) -> *mut c_void,
+>;
+
+// ── WrenConfiguration ──────────────────────────────────────────────────
+
+#[repr(C)]
+pub struct WrenConfiguration {
+    pub reallocate_fn: WrenReallocateFn,
+    pub resolve_module_fn: WrenResolveModuleFn,
+    pub load_module_fn: WrenLoadModuleFn,
+    pub bind_foreign_method_fn: WrenBindForeignMethodFn,
+    pub bind_foreign_class_fn: WrenBindForeignClassFn,
+    pub write_fn: WrenWriteFn,
+    pub error_fn: WrenErrorFn,
+    pub initial_heap_size: usize,
+    pub min_heap_size: usize,
+    pub heap_growth_percent: c_int,
+    pub user_data: *mut c_void,
+}
+
+// ── C Wren public API ──────────────────────────────────────────────────
+
+extern "C" {
+    pub fn wrenInitConfiguration(configuration: *mut WrenConfiguration);
+    pub fn wrenNewVM(configuration: *mut WrenConfiguration) -> *mut WrenVM;
+    pub fn wrenFreeVM(vm: *mut WrenVM);
+    pub fn wrenCollectGarbage(vm: *mut WrenVM);
+
+    pub fn wrenInterpret(
+        vm: *mut WrenVM,
+        module: *const c_char,
+        source: *const c_char,
+    ) -> WrenInterpretResult;
+
+    pub fn wrenMakeCallHandle(vm: *mut WrenVM, signature: *const c_char) -> *mut WrenHandle;
+
+    pub fn wrenCall(vm: *mut WrenVM, method: *mut WrenHandle) -> WrenInterpretResult;
+    pub fn wrenReleaseHandle(vm: *mut WrenVM, handle: *mut WrenHandle);
+
+    // Slot API
+    pub fn wrenGetSlotCount(vm: *mut WrenVM) -> c_int;
+    pub fn wrenEnsureSlots(vm: *mut WrenVM, num_slots: c_int);
+    pub fn wrenGetSlotType(vm: *mut WrenVM, slot: c_int) -> CWrenType;
+    pub fn wrenSetSlotNull(vm: *mut WrenVM, slot: c_int);
+    pub fn wrenSetSlotBool(vm: *mut WrenVM, slot: c_int, value: bool);
+    pub fn wrenSetSlotDouble(vm: *mut WrenVM, slot: c_int, value: c_double);
+    pub fn wrenSetSlotString(vm: *mut WrenVM, slot: c_int, text: *const c_char);
+    pub fn wrenSetSlotHandle(vm: *mut WrenVM, slot: c_int, handle: *mut WrenHandle);
+    pub fn wrenGetSlotDouble(vm: *mut WrenVM, slot: c_int) -> c_double;
+    pub fn wrenGetSlotBool(vm: *mut WrenVM, slot: c_int) -> bool;
+    pub fn wrenGetSlotString(vm: *mut WrenVM, slot: c_int) -> *const c_char;
+    pub fn wrenGetSlotHandle(vm: *mut WrenVM, slot: c_int) -> *mut WrenHandle;
+    pub fn wrenGetSlotForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
+    pub fn wrenSetSlotNewForeign(
+        vm: *mut WrenVM,
+        slot: c_int,
+        class_slot: c_int,
+        size: usize,
+    ) -> *mut c_void;
+    pub fn wrenSetSlotNewList(vm: *mut WrenVM, slot: c_int);
+    pub fn wrenSetSlotNewMap(vm: *mut WrenVM, slot: c_int);
+    pub fn wrenAbortFiber(vm: *mut WrenVM, slot: c_int);
+
+    // List / Map API
+    pub fn wrenGetListCount(vm: *mut WrenVM, slot: c_int) -> c_int;
+    pub fn wrenGetListElement(vm: *mut WrenVM, list_slot: c_int, index: c_int, element_slot: c_int);
+    pub fn wrenInsertInList(vm: *mut WrenVM, list_slot: c_int, index: c_int, element_slot: c_int);
+
+    // Variable API
+    pub fn wrenGetVariable(
+        vm: *mut WrenVM,
+        module: *const c_char,
+        name: *const c_char,
+        slot: c_int,
+    );
+    pub fn wrenHasVariable(vm: *mut WrenVM, module: *const c_char, name: *const c_char) -> bool;
+
+    // User data
+    pub fn wrenGetUserData(vm: *mut WrenVM) -> *mut c_void;
+    pub fn wrenSetUserData(vm: *mut WrenVM, user_data: *mut c_void);
+}
+
+// ── Shim API ───────────────────────────────────────────────────────────
+
+extern "C" {
+    pub fn shimGetOrCreateModule(vm: *mut WrenVM, name: *const c_char) -> *mut ObjModule;
+
+    pub fn shimNewFunction(
+        vm: *mut WrenVM,
+        module: *mut ObjModule,
+        max_slots: c_int,
+        arity: c_int,
+        num_upvalues: c_int,
+    ) -> *mut ObjFn;
+
+    pub fn shimEmitBytes(vm: *mut WrenVM, func: *mut ObjFn, bytes: *const c_uchar, count: c_int);
+
+    pub fn shimSetFunctionName(
+        vm: *mut WrenVM,
+        func: *mut ObjFn,
+        name: *const c_char,
+        length: c_int,
+    );
+
+    pub fn shimFillSourceLines(vm: *mut WrenVM, func: *mut ObjFn, line: c_int, count: c_int);
+
+    pub fn shimAddNumConstant(vm: *mut WrenVM, func: *mut ObjFn, value: c_double) -> c_int;
+
+    pub fn shimAddStringConstant(
+        vm: *mut WrenVM,
+        func: *mut ObjFn,
+        text: *const c_char,
+        length: c_int,
+    ) -> c_int;
+
+    pub fn shimAddNullConstant(vm: *mut WrenVM, func: *mut ObjFn) -> c_int;
+
+    pub fn shimAddBoolConstant(vm: *mut WrenVM, func: *mut ObjFn, is_true: c_int) -> c_int;
+
+    pub fn shimAddFnConstant(vm: *mut WrenVM, parent_fn: *mut ObjFn, child_fn: *mut ObjFn)
+        -> c_int;
+
+    pub fn shimDefineVariable(
+        vm: *mut WrenVM,
+        module: *mut ObjModule,
+        name: *const c_char,
+        length: c_int,
+    ) -> c_int;
+
+    pub fn shimFindVariable(
+        vm: *mut WrenVM,
+        module: *mut ObjModule,
+        name: *const c_char,
+        length: c_int,
+    ) -> c_int;
+
+    pub fn shimModuleVariableCount(module: *mut ObjModule) -> c_int;
+
+    pub fn shimEnsureMethodSymbol(
+        vm: *mut WrenVM,
+        signature: *const c_char,
+        length: c_int,
+    ) -> c_int;
+
+    pub fn shimMakeClosureHandle(vm: *mut WrenVM, func: *mut ObjFn) -> *mut WrenHandle;
+
+    pub fn shimRunClosure(vm: *mut WrenVM, func: *mut ObjFn) -> WrenInterpretResult;
+
+    pub fn shimPushRoot(vm: *mut WrenVM, func: *mut ObjFn);
+    pub fn shimPopRoot(vm: *mut WrenVM);
+
+    pub fn shimSetCompileModuleFn(
+        func: Option<
+            unsafe extern "C" fn(
+                vm: *mut WrenVM,
+                module: *mut ObjModule,
+                source: *const c_char,
+            ) -> *mut ObjFn,
+        >,
+    );
+}
+
+// ── Optional module bindings ───────────────────────────────────────────
+
+extern "C" {
+    pub fn wrenRandomBindForeignClass(
+        vm: *mut WrenVM,
+        module: *const c_char,
+        class_name: *const c_char,
+    ) -> WrenForeignClassMethods;
+
+    pub fn wrenRandomBindForeignMethod(
+        vm: *mut WrenVM,
+        class_name: *const c_char,
+        is_static: bool,
+        signature: *const c_char,
+    ) -> WrenForeignMethodFn;
+
+    pub fn wrenMetaBindForeignMethod(
+        vm: *mut WrenVM,
+        class_name: *const c_char,
+        is_static: bool,
+        signature: *const c_char,
+    ) -> WrenForeignMethodFn;
+}

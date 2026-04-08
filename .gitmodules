@@ -1,0 +1,3 @@
+[submodule "ext/wren"]
+	path = ext/wren
+	url = https://github.com/wren-lang/wren

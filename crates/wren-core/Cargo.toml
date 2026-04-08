@@ -1,0 +1,49 @@
+[package]
+name = "wren-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wren programming language VM"
+readme = "../../README.md"
+
+[lib]
+name = "wren_core"
+crate-type = ["rlib"]
+
+[dependencies]
+libm = { version = "0.2", default-features = false }
+log = "0.4"
+hashbrown = "0.16"
+strum = { version = "0.27", default-features = false, features = ["derive"] }
+wren-syntax = { workspace = true }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+env_logger = "0.11"
+wren-syntax = { workspace = true }
+wren-macros = { workspace = true }
+
+[features]
+default = ["libm-arch"]
+libm-arch = ["libm/arch"]            # Use platform-specific asm for libm (disable for Miri)
+force-soft-floats = ["libm/force-soft-floats"]  # Force software float impl (for Miri)
+
+[[example]]
+name = "run"
+path = "examples/run.rs"
+
+[[example]]
+name = "foreign_example"
+path = "examples/foreign_example.rs"
+
+[[example]]
+name = "foreign_codegen_example"
+path = "examples/foreign_codegen_example.rs"
+
+[lints]
+workspace = true

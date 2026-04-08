@@ -1,0 +1,21 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Wren scratch files
+/scratch.wren
+
+# Test baselines (machine-specific)
+/test/benchmark/baseline.txt
+
+# Dev artifacts
+/resume
+test_lsp.py
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode
+.vs/

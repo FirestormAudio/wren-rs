@@ -1,0 +1,62 @@
+[package]
+name = "wren"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wren scripting language - Unified Rust API"
+readme = "README.md"
+
+[dependencies]
+wren-core   = { workspace = true }
+wren-macros = { workspace = true }
+
+[dev-dependencies]
+
+[features]
+default = []
+
+[[example]]
+name = "hello_wren"
+path = "examples/hello_wren.rs"
+
+[[example]]
+name = "foreign_example"
+path = "examples/foreign_example.rs"
+
+[[example]]
+name = "foreign_codegen_example"
+path = "examples/foreign_codegen_example.rs"
+
+[[example]]
+name = "multiple_foreign_classes"
+path = "examples/multiple_foreign_classes.rs"
+
+[[example]]
+name = "fiber_example"
+path = "examples/fiber_example.rs"
+
+[[example]]
+name = "error_handling"
+path = "examples/error_handling.rs"
+
+[[example]]
+name = "game_of_life"
+path = "examples/game_of_life.rs"
+
+[[example]]
+name = "vec2_matrix"
+path = "examples/vec2_matrix.rs"
+
+[[example]]
+name = "task_scheduler"
+path = "examples/task_scheduler.rs"
+
+[[example]]
+name = "repl"
+path = "examples/repl.rs"
+
+[lints]
+workspace = true
