@@ -9,16 +9,16 @@ fn test_vm_creation() {
 
 #[test]
 fn test_interpret_hello() {
-    let mut output = String::new();
-    let output_ref = std::ptr::addr_of_mut!(output);
+    let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let output_clone = std::sync::Arc::clone(&output);
 
     let mut vm = WrenVm::new(move |text| {
-        unsafe { &mut *output_ref }.push_str(text);
+        output_clone.lock().unwrap().push_str(text);
     });
 
     vm.interpret("main", r#"System.print("hello")"#).unwrap();
 
-    assert_eq!(output, "hello\n");
+    assert_eq!(*output.lock().unwrap(), "hello\n");
 }
 
 #[test]

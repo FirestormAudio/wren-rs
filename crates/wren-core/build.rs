@@ -290,6 +290,9 @@ fn to_snake_case(s: &str) -> String {
 ///    `runInterpreter`.
 fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
     let src = fs::read_to_string(vm_dir.join("wren_vm.c")).unwrap();
+    // Normalise line endings so that string patterns containing `\n` match on
+    // Windows where git may check out files with CRLF endings.
+    let src = src.replace("\r\n", "\n");
 
     // Patch 1: Add a global compile callback pointer after the includes.
     // We insert it right before defaultReallocate, after the include block.
@@ -317,10 +320,16 @@ fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
 
     // Patch 2: compileInModule — replace wrenCompile() with the callback.
     // No fallback branch: the callback is always installed by the Rust side.
+    let before_patch2 = patched.as_str();
     let patched = patched.replace(
         "  ObjFn* fn = wrenCompile(vm, module, source, isExpression, printErrors);\n",
         "  // [patched by build.rs] Use Rust compiler callback instead of C compiler.\n\
          \x20\x20ObjFn* fn = wrenCompileModuleFn(vm, module, source);\n",
+    );
+    assert_ne!(
+        before_patch2,
+        patched.as_str(),
+        "wren_vm.c compile-callback patch target not found"
     );
 
     // Patch 3: append shimRunClosure (needs static runInterpreter)
