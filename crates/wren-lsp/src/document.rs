@@ -66,15 +66,15 @@ impl DocumentStore {
 mod tests {
     use super::*;
 
-    const VALID_SRC: &str = r#"
+    const VALID_SRC: &str = r"
 var x = 42
 System.print(x)
-"#;
+";
 
-    const INVALID_SRC: &str = r#"
+    const INVALID_SRC: &str = r"
 class Foo {
     // missing closing brace
-"#;
+";
 
     const UNUSED_VAR_SRC: &str = r#"
 var unused = "hello"
