@@ -1,6 +1,6 @@
 # Wren
 
-**A small, fast, class-based concurrent scripting language — implemented in Rust.**
+**A Rust compiler frontend, embedding API, and language toolchain for the [Wren](http://wren.io/) scripting language.**
 
 [![CI](https://github.com/FirestormAudio/wren-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/FirestormAudio/wren-rs/actions/workflows/rust.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -43,29 +43,31 @@ while (!adjectives.isDone) System.print(adjectives.call())
 * **Wren is embeddable.** Wren is intended for embedding in applications.
     It has no dependencies and a small standard library.
 
-> For the original C implementation, see [wren-lang/wren (C)](https://github.com/wren-lang/wren/tree/main).
-
----
+> **Note:** This project does **not** contain a Rust reimplementation of the VM.
+> Wren source is compiled to bytecode by a Rust-written frontend, which is then
+> passed to the upstream C VM from [wren-lang/wren](https://github.com/wren-lang/wren)
+> (bundled as a static library via FFI) for execution.
 
 ## Crate Overview
 
-This workspace is organized as a Cargo workspace with seven crates:
+This workspace contains seven crates:
 
 | Crate | Description |
 |---|---|
-| [`wren-core`](crates/wren-core) | Core VM — single-pass compiler, bytecode, mark-and-sweep GC, runtime |
-| [`wren-syntax`](crates/wren-syntax) | Wren programming language parser and AST |
-| [`wren-analyzer`](crates/wren-analyzer) | Static analyzer for the Wren programming language |
-| [`wren-lsp`](crates/wren-lsp) | Language Server Protocol implementation for Wren |
-| [`wren-cli`](crates/wren-cli) | Command-line interpreter for running `.wren` scripts |
+| [`wren-core`](crates/wren-core) | Rust compiler frontend + FFI layer to the upstream C VM; compiles `ext/wren` as a static library at build time |
+| [`wren-syntax`](crates/wren-syntax) | Standalone Wren lexer, parser, and AST — no-std compatible, no runtime dependency |
+| [`wren-analyzer`](crates/wren-analyzer) | Static analyzer and linter; produces a symbol index and diagnostics from the AST |
+| [`wren-lsp`](crates/wren-lsp) | Full Language Server Protocol server (completions, go-to-definition, rename, formatting, and more) |
+| [`wren-cli`](crates/wren-cli) | Command-line interpreter (`wren` binary) for running `.wren` scripts |
 | [`wren-macros`](crates/wren-macros) | Proc-macro helpers — `#[derive(WrenForeign)]`, `#[wren_methods]` |
-| [`wren`](crates/wren) | High-level Rust embedding API (re-exports core + macros) |
+| [`wren`](crates/wren) | High-level Rust embedding API (facade over `wren-core` + `wren-macros`) |
 
 ## Quick Start
 
 ### Prerequisites
 
 * [Rust 1.75+](https://rustup.rs/) (stable)
+* A C compiler (used at build time to compile the bundled C VM)
 
 ### Building
 
@@ -93,20 +95,40 @@ wren = { git = "https://github.com/FirestormAudio/wren-rs.git" }
 ```
 
 ```rust
-use wren::prelude::*;
+use wren::WrenVm;
 
 fn main() {
-    let config = WrenConfig::default();
-    let vm = WrenVm::new(config);
-
-    vm.interpret("main", r#"
-        System.print("Hello from Wren!")
-    "#).unwrap();
+    let mut vm = WrenVm::new(|text| print!("{}", text));
+    vm.interpret("main", r#"System.print("Hello from Wren!")"#).unwrap();
 }
 ```
 
-See the [examples](crates/wren/examples) directory for more, including foreign
-function bindings and proc-macro codegen.
+#### Foreign Classes
+
+Use the proc-macro helpers to expose Rust types to Wren with minimal boilerplate:
+
+```rust
+use wren_macros::{WrenForeign, wren_methods, wren};
+
+#[derive(WrenForeign)]
+#[wren_class(name = "Counter")]
+struct Counter { value: f64 }
+
+#[wren_methods]
+impl Counter {
+    #[wren(constructor)]
+    fn new() -> Self { Counter { value: 0.0 } }
+
+    #[wren]
+    fn increment(&mut self, amount: f64) { self.value += amount; }
+
+    #[wren(getter)]
+    fn value(&self) -> f64 { self.value }
+}
+```
+
+See the [examples](crates/wren/examples) directory for more, including manual
+C-style FFI bindings, class registries, fibers, and a REPL.
 
 ## Testing
 
@@ -143,16 +165,14 @@ cargo fmt --all -- --check
 
 | Example | Description |
 |---|---|
-| [`hello_wren.rs`](crates/wren/examples/hello_wren.rs) | Basic VM usage |
-| [`foreign_example.rs`](crates/wren/examples/foreign_example.rs) | Foreign functions (manual C-style API) |
-| [`foreign_codegen_example.rs`](crates/wren/examples/foreign_codegen_example.rs) | Foreign functions (proc-macro codegen) |
+| [`hello_wren.rs`](crates/wren/examples/hello_wren.rs) | Basic VM setup and `interpret()` |
+| [`error_handling.rs`](crates/wren/examples/error_handling.rs) | Handling compile and runtime errors |
+| [`foreign_example.rs`](crates/wren/examples/foreign_example.rs) | Foreign classes — manual slot API |
+| [`foreign_codegen_example.rs`](crates/wren/examples/foreign_codegen_example.rs) | Foreign classes — proc-macro codegen |
 | [`multiple_foreign_classes.rs`](crates/wren/examples/multiple_foreign_classes.rs) | Multiple foreign classes with registries |
-| [`fiber_example.rs`](crates/wren/examples/fiber_example.rs) | Fibers and concurrency |
-| [`error_handling.rs`](crates/wren/examples/error_handling.rs) | Error handling patterns |
-| [`game_of_life.rs`](crates/wren/examples/game_of_life.rs) | Conway's Game of Life via Wren |
-| [`repl.rs`](crates/wren/examples/repl.rs) | Interactive REPL |
-| [`task_scheduler.rs`](crates/wren/examples/task_scheduler.rs) | Fiber-based task scheduler |
-| [`vec2_matrix.rs`](crates/wren/examples/vec2_matrix.rs) | Foreign 2D vector and matrix types |
+| [`task_scheduler.rs`](crates/wren/examples/task_scheduler.rs) | Foreign type wrapping `std::time::Instant` |
+| [`vec2_matrix.rs`](crates/wren/examples/vec2_matrix.rs) | Foreign math types with custom constructors and `ToSlot`/`FromSlot` |
+| [`repl.rs`](crates/wren/examples/repl.rs) | Persistent VM state and error recovery across multiple `interpret()` calls |
 
 Run any Rust example with:
 
@@ -171,3 +191,4 @@ cargo run --package wren --example hello_wren
 MIT — see [LICENSE](LICENSE) for details.
 
 Copyright (c) 2013-2021 Robert Nystrom and Wren Contributors
+Copyright (c) 2026 Katherine Whitlock
