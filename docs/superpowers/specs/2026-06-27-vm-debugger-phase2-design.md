@@ -56,6 +56,32 @@ DebugInfo pipeline (load time, VM thread):                  │  slot value rend
    → build_c_function_static registers ObjFn* → info   (thread-local, by ObjFn*)
 ```
 
+## Component 0 — Unoptimized compilation under a debugger
+
+`debug_locals` records live ranges as **instruction indices** captured during
+codegen. But the optimizer (`optimize::optimize` for top-level code;
+`optimize::optimize_function_body` — constant folding, peephole, DCE, escape
+analysis, scalar replacement — for nested functions) runs after codegen and
+shifts/removes instructions, which would invalidate those indices. `source_spans`
+survive because the optimizer rewrites them in lockstep; arbitrary index *ranges*
+cannot piggyback on that.
+
+Resolution (standard `-O0`-while-debugging behavior): **when a debugger is
+attached on the current thread, skip optimization.** A feature-gated predicate
+`debug::optimizations_disabled() -> bool` returns true iff the `debug` feature is
+on AND a hook is installed on this thread (`HOOK` thread-local is `Some`). Both
+optimizer entry points early-return when it is true. Because `attach_debugger`
+runs before `interpret` → `compile` on the same thread, debug sessions compile
+the raw codegen stream, so `debug_locals` (and `source_spans`) align 1:1 with the
+bytecode that `serialize` consumes.
+
+This means **a debug session executes unoptimized bytecode** — expected and
+desirable (no fused/eliminated instructions to confuse stepping). Crucially, code
+compiled *without* an attached debugger — including the entire existing test
+suite, even under `--features debug` — still optimizes identically, so no
+bytecode test regresses. The non-feature build's predicate is a `const false`, so
+the optimizer is untouched there.
+
 ## Component 1 — Stepping
 
 `DebugHook` gains:
