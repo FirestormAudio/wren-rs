@@ -35,7 +35,7 @@ pub mod serialize;
 #[cfg(feature = "debug")]
 pub mod debug;
 #[cfg(feature = "debug")]
-pub use self::debug::{DebugSession, FrameInfo, LocalVar};
+pub use self::debug::{Breakpoints, DebugSession, FrameInfo, LocalVar};
 mod trampolines;
 
 use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};

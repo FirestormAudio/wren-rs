@@ -62,3 +62,25 @@ fn locals_report_in_scope_values_via_public_api() {
     session.resume();
     assert!(handle.join().unwrap());
 }
+
+#[test]
+fn step_over_from_line1_of_module_vars() {
+    // Regression: breakpoint at line 1 + step_over should stop at line 2, not re-fire
+    // on the EndModule epilogue instructions (which formerly mapped to line 1 via
+    // Span::point(0) → byte 0 → line 1).
+    let src = "var x = 1\nvar y = 2\nvar z = 3\nSystem.print(z)\n";
+    let (session, hook) = DebugSession::new(HashSet::from([1]));
+    let handle = std::thread::spawn(move || {
+        let mut vm = CWrenVm::new(|_| {});
+        vm.attach_debugger(hook);
+        let r = vm.interpret("main", src);
+        vm.detach_debugger();
+        r.is_ok()
+    });
+
+    assert_eq!(session.wait_stopped(), Some(1), "should stop at line 1 (breakpoint)");
+    session.step_over();
+    assert_eq!(session.wait_stopped(), Some(2), "step over from line 1 should land on line 2");
+    session.resume();
+    assert!(handle.join().unwrap());
+}

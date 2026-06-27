@@ -1,0 +1,25 @@
+[package]
+name = "wren-dap"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Debug Adapter Protocol server for Wren"
+
+[[bin]]
+name = "wren-dap"
+path = "src/main.rs"
+
+[lib]
+name = "wren_dap"
+path = "src/lib.rs"
+
+[dependencies]
+wren-core = { workspace = true, features = ["debug"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

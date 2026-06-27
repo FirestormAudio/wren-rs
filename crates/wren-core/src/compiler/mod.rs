@@ -370,9 +370,12 @@ impl<'src> Compiler<'src> {
             );
         }
 
-        compiler.emit_at(Instruction::EndModule, Span::point(0));
-        compiler.emit_at(Instruction::Null, Span::point(0));
-        compiler.emit_at(Instruction::Return, Span::point(0));
+        // Use usize::MAX as a sentinel span for synthetic trailer instructions so
+        // that the debug-hook line table maps them to 0 (skipped by the hook),
+        // preventing breakpoints on user lines from re-firing on these epilogue bytes.
+        compiler.emit_at(Instruction::EndModule, Span::point(usize::MAX));
+        compiler.emit_at(Instruction::Null, Span::point(usize::MAX));
+        compiler.emit_at(Instruction::Return, Span::point(usize::MAX));
 
         if !success || compiler.had_error {
             // Merge parse diagnostics with codegen diagnostics

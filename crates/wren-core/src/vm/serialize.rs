@@ -44,9 +44,10 @@ impl LineTable {
         }
     }
 
-    /// The 1-based line containing `offset`, or 0 if this table is empty.
+    /// The 1-based line containing `offset`, or 0 if this table is empty or
+    /// `offset` is `usize::MAX` (the sentinel for synthetic trailer instructions).
     pub fn line_at(&self, offset: usize) -> i32 {
-        if self.line_starts.is_empty() {
+        if self.line_starts.is_empty() || offset == usize::MAX {
             return 0;
         }
         match self.line_starts.binary_search(&offset) {

@@ -11,9 +11,33 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::os::raw::c_uchar;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use super::ffi::{self, ObjFiber, WrenVM};
 use crate::compiler::types::DebugLocal;
+
+/// A shared, mutable set of breakpoint lines. Cloneable: the hook holds one
+/// clone (read each line) and a controller (e.g. the DAP reader thread) holds
+/// another to update breakpoints at any time.
+#[derive(Clone)]
+pub struct Breakpoints(Arc<Mutex<HashSet<i32>>>);
+
+impl Breakpoints {
+    /// Create a handle seeded with the given lines.
+    pub fn new(lines: HashSet<i32>) -> Self {
+        Breakpoints(Arc::new(Mutex::new(lines)))
+    }
+
+    /// Replace the breakpoint set.
+    pub fn set(&self, lines: HashSet<i32>) {
+        *self.0.lock().unwrap() = lines;
+    }
+
+    /// Whether `line` is a breakpoint. Called by the hook on each line.
+    pub(crate) fn contains(&self, line: i32) -> bool {
+        self.0.lock().unwrap().contains(&line)
+    }
+}
 
 thread_local! {
     static HOOK: RefCell<Option<DebugHook>> = const { RefCell::new(None) };
@@ -79,7 +103,7 @@ enum DebugEvent {
 /// [`CWrenVm::attach_debugger`](crate::vm::CWrenVm::attach_debugger)) before
 /// interpreting.
 pub struct DebugHook {
-    breakpoints: HashSet<i32>,
+    breakpoints: Breakpoints,
     /// Per-frame last-seen line (indexed by call depth − 1).  Keeping this
     /// per-frame prevents the post-return continuation at the call site from
     /// re-firing after a callee has dirtied the single shared last_line.
@@ -101,6 +125,12 @@ pub struct DebugSession {
 impl DebugSession {
     /// Create a controller + hook pair that breaks on the given source lines.
     pub fn new(breakpoints: HashSet<i32>) -> (DebugSession, DebugHook) {
+        Self::new_with_breakpoints(Breakpoints::new(breakpoints))
+    }
+
+    /// Create a controller + hook pair sharing an existing `Breakpoints` handle,
+    /// so breakpoints can be updated at runtime through that handle.
+    pub fn new_with_breakpoints(breakpoints: Breakpoints) -> (DebugSession, DebugHook) {
         let (cmd_tx, cmd_rx) = channel();
         let (event_tx, event_rx) = channel();
         (
@@ -186,12 +216,14 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         hook.last_depth = depth;
 
         let frame_last = hook.last_lines[depth - 1];
-        if line < 0 || line == frame_last {
+        // Skip line 0 (synthetic trailer instructions like EndModule) and negative
+        // lines (invalid/unknown), and deduplicate same-line revisits.
+        if line <= 0 || line == frame_last {
             return;
         }
         hook.last_lines[depth - 1] = line;
 
-        let bp_hit = hook.breakpoints.contains(&line);
+        let bp_hit = hook.breakpoints.contains(line);
         let step_hit = match hook.step {
             Some(s) => match s.kind {
                 StepKind::Over => depth <= s.start_depth,
@@ -527,6 +559,29 @@ System.print(\"after\")
         assert!(!names.contains(&"b"), "`b` must not be in scope, got {names:?}");
         let a = locals.iter().find(|l| l.name == "a").unwrap();
         assert_eq!(a.value, "10");
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn dynamic_breakpoint_added_after_session_creation_is_honored() {
+        use super::Breakpoints;
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+
+        // Start with NO breakpoints; add line 2 via the shared handle before running.
+        let bps = Breakpoints::new(HashSet::new());
+        let (session, hook) = DebugSession::new_with_breakpoints(bps.clone());
+        bps.set(HashSet::from([2]));
+
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", "var a = 1\nvar b = 2\nvar c = 3");
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        assert_eq!(session.wait_stopped(), Some(2), "shared handle update must be seen by the hook");
         session.resume();
         assert!(handle.join().unwrap());
     }
