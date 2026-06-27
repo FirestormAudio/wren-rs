@@ -19,6 +19,9 @@ pub enum ObjFn {}
 /// Opaque handle to a C module object.
 pub enum ObjModule {}
 
+/// Opaque handle to a C fiber object.
+pub enum ObjFiber {}
+
 // ── C Wren public API result type ──────────────────────────────────────
 
 #[repr(C)]
@@ -229,6 +232,13 @@ extern "C" {
 
     pub fn shimFillSourceLines(vm: *mut WrenVM, func: *mut ObjFn, line: c_int, count: c_int);
 
+    pub fn shimSetSourceLines(
+        vm: *mut WrenVM,
+        func: *mut ObjFn,
+        lines: *const c_int,
+        count: c_int,
+    );
+
     pub fn shimAddNumConstant(vm: *mut WrenVM, func: *mut ObjFn, value: c_double) -> c_int;
 
     pub fn shimAddStringConstant(
@@ -283,6 +293,19 @@ extern "C" {
             ) -> *mut ObjFn,
         >,
     );
+}
+
+// ── Debug hook API (feature = "debug") ─────────────────────────────────
+
+#[cfg(feature = "debug")]
+extern "C" {
+    pub fn shimSetDebugHook(
+        hook: Option<extern "C" fn(*mut WrenVM, *mut ObjFiber, *mut c_uchar)>,
+    );
+    pub fn shimDebugCurrentLine(fiber: *mut ObjFiber) -> c_int;
+    pub fn shimDebugFrameCount(fiber: *mut ObjFiber) -> c_int;
+    pub fn shimDebugFrameLine(fiber: *mut ObjFiber, index: c_int) -> c_int;
+    pub fn shimDebugFrameName(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
 }
 
 // ── Optional module bindings ───────────────────────────────────────────

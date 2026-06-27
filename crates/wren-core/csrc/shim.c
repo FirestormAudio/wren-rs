@@ -93,6 +93,14 @@ void shimFillSourceLines(WrenVM* vm, ObjFn* fn, int line, int count)
     wrenIntBufferFill(vm, &fn->debug->sourceLines, line, count);
 }
 
+void shimSetSourceLines(WrenVM* vm, ObjFn* fn, const int* lines, int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        wrenIntBufferWrite(vm, &fn->debug->sourceLines, lines[i]);
+    }
+}
+
 // ── Constant pool ──────────────────────────────────────────────────────
 
 int shimAddNumConstant(WrenVM* vm, ObjFn* fn, double value)
@@ -385,4 +393,38 @@ ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
     (void)isExpression;
     (void)printErrors;
     return NULL;
+}
+
+// ── Debug inspection ───────────────────────────────────────────────────
+
+int shimDebugCurrentLine(ObjFiber* fiber)
+{
+    if (fiber == NULL || fiber->numFrames == 0) return -1;
+    CallFrame* frame = &fiber->frames[fiber->numFrames - 1];
+    ObjFn* fn = frame->closure->fn;
+    int offset = (int)(frame->ip - fn->code.data);
+    if (offset < 0 || offset >= fn->code.count) return -1;
+    return fn->debug->sourceLines.data[offset];
+}
+
+int shimDebugFrameCount(ObjFiber* fiber)
+{
+    return fiber == NULL ? 0 : fiber->numFrames;
+}
+
+int shimDebugFrameLine(ObjFiber* fiber, int index)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return -1;
+    CallFrame* frame = &fiber->frames[index];
+    ObjFn* fn = frame->closure->fn;
+    int offset = (int)(frame->ip - fn->code.data);
+    if (offset < 0 || offset >= fn->code.count) return -1;
+    return fn->debug->sourceLines.data[offset];
+}
+
+const char* shimDebugFrameName(ObjFiber* fiber, int index)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return "";
+    const char* name = fiber->frames[index].closure->fn->debug->name;
+    return name == NULL ? "" : name;
 }

@@ -30,6 +30,31 @@
 
 ---
 
+## Task 1a: Plumb real per-instruction source lines (prerequisite, always-on)
+
+**Why this was added:** Discovered during Task 1 — `build_c_function_static` fills
+`ObjFn.debug.sourceLines` with a constant `0` (`shimFillSourceLines(vm, c_fn, 0, …)`),
+so every instruction maps to line 0. The debugger's ip→line mapping (and the C VM's
+runtime-error stack traces) depend on real lines. This task plumbs them through, NOT
+feature-gated. Scope is the `interpret` path + its nested functions; other serialize
+call sites pass an empty table (line 0, unchanged) for now.
+
+**Files:**
+- Modify: `crates/wren-core/src/vm/serialize.rs` (add `LineTable`, `source_lines` field, thread param)
+- Modify: `crates/wren-core/src/vm/mod.rs` (call sites + fill at `build_c_function_static`)
+- Modify: `crates/wren-core/csrc/shim.h` + `shim.c` (`shimSetSourceLines`)
+- Modify: `crates/wren-core/src/vm/ffi.rs` (`shimSetSourceLines` decl, NOT gated)
+
+**Interfaces produced:**
+- `pub struct LineTable` with `LineTable::new(&str)`, `LineTable::empty()`, `line_at(usize) -> i32` (1-based; 0 when empty).
+- `SerializedFunction.source_lines: Vec<i32>` (length == `code.len()`).
+- `serialize(function, function_pool, line_table: &LineTable) -> SerializedFunction` (signature gains the table).
+- C: `void shimSetSourceLines(WrenVM* vm, ObjFn* fn, const int* lines, int count)`.
+
+See the brief at `.superpowers/sdd/task-1a-brief.md` for full step-by-step code.
+
+---
+
 ## Task 1: C hook patch + line shim + hook fires
 
 Establishes the entire C surface and proves the hook fires once per instruction with a correct line, using a single-threaded line observer.

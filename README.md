@@ -130,6 +130,13 @@ impl Counter {
 See the [examples](crates/wren/examples) directory for more, including manual
 C-style FFI bindings, class registries, fibers, and a REPL.
 
+## Debugging (experimental)
+
+`wren-core` has an optional `debug` feature that patches a debug hook into the
+bundled C VM, enabling line breakpoints, pause/resume, and call-stack
+inspection from Rust via `wren_core::vm::DebugSession`. Build with
+`--features debug`. This is the foundation for a future DAP server (`wren-dap`).
+
 ## Testing
 
 ```sh

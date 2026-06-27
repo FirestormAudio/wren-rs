@@ -18,6 +18,44 @@ use crate::value::Value;
 
 use super::opcodes::*;
 
+/// Maps a source byte offset to a 1-based line number. Built once per module
+/// source so per-instruction lookups are cheap (binary search over line starts).
+pub struct LineTable {
+    /// Byte offset of the start of each line. Empty means "no source" → line 0.
+    line_starts: Vec<usize>,
+}
+
+impl LineTable {
+    /// Build a line table from source text.
+    pub fn new(source: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        LineTable { line_starts }
+    }
+
+    /// An empty table whose `line_at` is always 0 (for sourceless paths).
+    pub fn empty() -> Self {
+        LineTable {
+            line_starts: Vec::new(),
+        }
+    }
+
+    /// The 1-based line containing `offset`, or 0 if this table is empty.
+    pub fn line_at(&self, offset: usize) -> i32 {
+        if self.line_starts.is_empty() {
+            return 0;
+        }
+        match self.line_starts.binary_search(&offset) {
+            Ok(i) => (i + 1) as i32,
+            Err(i) => i as i32,
+        }
+    }
+}
+
 /// The result of serializing a function's bytecode for the C VM.
 #[derive(Debug)]
 pub struct SerializedFunction {
@@ -37,6 +75,9 @@ pub struct SerializedFunction {
     /// allocate fresh NULL slots beyond the original constants and emit their
     /// indices in the bytecode.
     pub extra_null_constants: usize,
+    /// One 1-based source line per bytecode byte (length == `code.len()`).
+    /// All zeros when serialized without source (e.g. the bytecode-only path).
+    pub source_lines: Vec<i32>,
 }
 
 /// Serialize a Rust `ObjFunction`'s instructions into C-compatible bytecode.
@@ -46,7 +87,15 @@ pub struct SerializedFunction {
 /// 1. Emit C opcodes + operands, recording an instruction-index → byte-offset
 ///    map and collecting jump patch sites.
 /// 2. Patch all jump/loop offsets from instruction-index-based to byte-based.
-pub fn serialize(function: &ObjFunction, function_pool: &FunctionPool) -> SerializedFunction {
+///
+/// `line_table` maps source byte offsets to 1-based line numbers. Pass
+/// `&LineTable::empty()` for call sites that do not have the source text
+/// (those will produce all-zero source-line entries, preserving old behavior).
+pub fn serialize(
+    function: &ObjFunction,
+    function_pool: &FunctionPool,
+    line_table: &LineTable,
+) -> SerializedFunction {
     let instructions = &function.instructions;
     let constants = &function.constants;
 
@@ -388,8 +437,8 @@ pub fn serialize(function: &ObjFunction, function_pool: &FunctionPool) -> Serial
                             }
                         }
                     }
-                    // Recursively serialize the nested function.
-                    let serialized = serialize(&fn_obj, function_pool);
+                    // Recursively serialize the nested function (pass same table).
+                    let serialized = serialize(&fn_obj, function_pool, line_table);
                     nested_functions.push((idx, serialized, fn_obj));
                 }
             }
@@ -555,6 +604,32 @@ pub fn serialize(function: &ObjFunction, function_pool: &FunctionPool) -> Serial
         code.push(CODE_END);
     }
 
+    // Map every bytecode byte to the source line of the instruction that
+    // produced it. Bytes past the last instruction (e.g. CODE_END) inherit
+    // the last instruction's line.
+    //
+    // `offset_map` has `instructions.len() + 1` entries (the sentinel at
+    // index `instructions.len()` holds the pre-END code length). We use
+    // `code.len()` for the final instruction's end so that CODE_END and any
+    // other trailing bytes get the same line as the last instruction.
+    let mut source_lines = vec![0i32; code.len()];
+    for i in 0..instructions.len() {
+        let start = offset_map[i];
+        let end = if i + 1 < instructions.len() {
+            offset_map[i + 1]
+        } else {
+            code.len() // last instruction covers trailing bytes (CODE_END, etc.)
+        };
+        let line = function
+            .source_spans
+            .get(i)
+            .map(|span| line_table.line_at(span.start))
+            .unwrap_or(0);
+        for byte in &mut source_lines[start..end] {
+            *byte = line;
+        }
+    }
+
     SerializedFunction {
         code,
         // +1 because the C VM's maxSlots includes slot 0 (receiver),
@@ -562,6 +637,7 @@ pub fn serialize(function: &ObjFunction, function_pool: &FunctionPool) -> Serial
         max_slots: (max_slots + 1).max(1),
         nested_functions,
         extra_null_constants,
+        source_lines,
     }
 }
 
@@ -646,6 +722,39 @@ fn get_function_from_constant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wren_syntax::span::Span;
+
+    #[test]
+    fn line_table_maps_offsets_to_1based_lines() {
+        // "a\nbb\nccc": bytes a(0) \n(1) b(2) b(3) \n(4) c(5) c(6) c(7)
+        let table = LineTable::new("a\nbb\nccc");
+        assert_eq!(table.line_at(0), 1); // 'a'
+        assert_eq!(table.line_at(1), 1); // '\n' belongs to line 1
+        assert_eq!(table.line_at(2), 2); // first 'b'
+        assert_eq!(table.line_at(5), 3); // first 'c'
+        assert_eq!(LineTable::empty().line_at(3), 0); // no-source path → 0
+    }
+
+    #[test]
+    fn source_lines_map_each_byte_to_its_instruction_line() {
+        let function_pool = FunctionPool::new();
+        let function = ObjFunction {
+            arity: 0,
+            upvalue_count: 0,
+            upvalue_captures: vec![],
+            instructions: vec![Instruction::Null, Instruction::Return],
+            constants: vec![],
+            name: None,
+            source_spans: vec![Span::point(0), Span::point(2)],
+        };
+        // "a\nb\nc": line starts at offsets 0, 2, 4.
+        let table = LineTable::new("a\nb\nc");
+        let result = serialize(&function, &function_pool, &table);
+        // [Null, Return] -> [CODE_NULL, CODE_RETURN, CODE_END]; offset_map = [0, 1, 2]
+        // (one start offset per instruction plus a trailing sentinel == code len).
+        assert_eq!(result.code.len(), result.source_lines.len());
+        assert_eq!(result.source_lines, vec![1, 2, 2]);
+    }
 
     #[test]
     fn test_emit_load_local_specialized() {
@@ -685,7 +794,7 @@ mod tests {
             source_spans: vec![],
         };
 
-        let result = serialize(&function, &function_pool);
+        let result = serialize(&function, &function_pool, &LineTable::empty());
         assert_eq!(result.code, vec![CODE_NULL, CODE_RETURN, CODE_END]);
         assert_eq!(result.max_slots, 2); // 1 (peak stack_depth) + 1 (receiver slot 0)
     }
@@ -703,7 +812,7 @@ mod tests {
             source_spans: vec![],
         };
 
-        let result = serialize(&function, &function_pool);
+        let result = serialize(&function, &function_pool, &LineTable::empty());
         assert_eq!(result.code, vec![CODE_NULL, CODE_RETURN, CODE_END]);
     }
 }

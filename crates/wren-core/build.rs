@@ -22,6 +22,16 @@ fn main() {
     let shim_dir = manifest_dir.join("csrc");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    // Verify the submodule is initialized before attempting anything else.
+    if !vm_dir.join("wren_vm.c").exists() {
+        panic!(
+            "ext/wren submodule is not initialized ({})\n\n\
+             Run:  git submodule update --init\n\
+             or add `submodules: true` to your actions/checkout step.",
+            vm_dir.join("wren_vm.c").display()
+        );
+    }
+
     // ── 1. Patch C VM sources at build time ────────────────────────
     //
     // ext/wren/ is an unmodified submodule. We copy wren_vm.c into
@@ -63,6 +73,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=csrc/shim.c");
     println!("cargo:rerun-if-changed=csrc/shim.h");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DEBUG");
     println!(
         "cargo:rerun-if-changed={}",
         vm_dir.join("wren_vm.c").display()
@@ -289,7 +300,15 @@ fn to_snake_case(s: &str) -> String {
 /// 3. Append `shimRunClosure` which needs access to the file-static
 ///    `runInterpreter`.
 fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
-    let src = fs::read_to_string(vm_dir.join("wren_vm.c")).unwrap();
+    let wren_vm_c = vm_dir.join("wren_vm.c");
+    let src = fs::read_to_string(&wren_vm_c).unwrap_or_else(|e| {
+        panic!(
+            "failed to read {}: {e}\n\n\
+             The ext/wren submodule is missing. Run:\n  \
+             git submodule update --init",
+            wren_vm_c.display()
+        )
+    });
     // Normalise line endings so that string patterns containing `\n` match on
     // Windows where git may check out files with CRLF endings.
     let src = src.replace("\r\n", "\n");
@@ -357,5 +376,48 @@ fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
          }}\n"
     );
 
+    // Debug-hook patches — only when the `debug` feature is enabled.
+    let patched = if env::var_os("CARGO_FEATURE_DEBUG").is_some() {
+        patch_wren_vm_debug(&patched)
+    } else {
+        patched
+    };
+
     fs::write(out_dir.join("wren_vm.c"), patched).unwrap();
+}
+
+/// Applies the debug-hook patches to wren_vm.c. Only called when the `debug`
+/// feature is enabled. Adds a global hook pointer + setter, a `DEBUG_HOOK()`
+/// macro, and call sites at both dispatch variants.
+fn patch_wren_vm_debug(src: &str) -> String {
+    // D1: globals + setter, inserted before runInterpreter.
+    let anchor =
+        "static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)";
+    let globals = "// [patched by build.rs] Debug hook (enabled by `debug` feature).\n\
+        typedef void (*WrenDebugHookFn)(WrenVM* vm, ObjFiber* fiber, uint8_t* ip);\n\
+        static WrenDebugHookFn wrenDebugHook = NULL;\n\
+        void shimSetDebugHook(WrenDebugHookFn fn) { wrenDebugHook = fn; }\n\n";
+    let d1 = src.replacen(anchor, &format!("{globals}{anchor}"), 1);
+    assert_ne!(src, d1.as_str(), "wren_vm.c debug globals patch target not found");
+
+    // D2: define DEBUG_HOOK after the no-trace branch of the trace macro.
+    let trace_anchor =
+        "    #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)\n  #endif";
+    let macro_def = format!(
+        "{trace_anchor}\n\n  \
+         // [patched by build.rs] Debug hook fires each instruction when installed.\n  \
+         #define DEBUG_HOOK() do {{ if (wrenDebugHook != NULL) {{ STORE_FRAME(); \
+         wrenDebugHook(vm, fiber, ip); }} }} while (false)"
+    );
+    let d2 = d1.replacen(trace_anchor, &macro_def, 1);
+    assert_ne!(d1.as_str(), d2.as_str(), "wren_vm.c DEBUG_HOOK macro anchor not found");
+
+    // D3: call DEBUG_HOOK at both dispatch sites (computed-goto + switch).
+    let d3 = d2.replace(
+        "DEBUG_TRACE_INSTRUCTIONS();",
+        "DEBUG_TRACE_INSTRUCTIONS(); DEBUG_HOOK();",
+    );
+    assert_ne!(d2.as_str(), d3.as_str(), "wren_vm.c dispatch call-site anchor not found");
+
+    d3
 }

@@ -32,6 +32,7 @@ wren-macros = { workspace = true }
 default = ["libm-arch"]
 libm-arch = ["libm/arch"]            # Use platform-specific asm for libm (disable for Miri)
 force-soft-floats = ["libm/force-soft-floats"]  # Force software float impl (for Miri)
+debug = []                           # Source-level debugger hook in the C VM
 
 [[example]]
 name = "run"

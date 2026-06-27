@@ -31,6 +31,9 @@ void shimSetFunctionName(WrenVM* vm, ObjFn* fn, const char* name, int length);
 // Fill source line debug info (one entry per bytecode byte).
 void shimFillSourceLines(WrenVM* vm, ObjFn* fn, int line, int count);
 
+// Append [count] source-line entries from [lines] to fn->debug->sourceLines.
+void shimSetSourceLines(WrenVM* vm, ObjFn* fn, const int* lines, int count);
+
 // ── Constant pool ──────────────────────────────────────────────────────
 
 // Add a number constant to fn->constants. Returns its index.
@@ -91,5 +94,19 @@ void shimPopRoot(WrenVM* vm);
 // imported modules at runtime.  Defined in the build-time-patched wren_vm.c.
 void shimSetCompileModuleFn(
     ObjFn* (*fn)(WrenVM* vm, ObjModule* module, const char* source));
+
+// ── Debug inspection ───────────────────────────────────────────────────
+
+// Source line for the top frame's current instruction pointer, or -1.
+int shimDebugCurrentLine(ObjFiber* fiber);
+
+// Number of active call frames in [fiber].
+int shimDebugFrameCount(ObjFiber* fiber);
+
+// Source line for frame [index]'s current instruction pointer, or -1.
+int shimDebugFrameLine(ObjFiber* fiber, int index);
+
+// Debug name of frame [index]'s function (never NULL; "" if unavailable).
+const char* shimDebugFrameName(ObjFiber* fiber, int index);
 
 #endif // SHIM_H

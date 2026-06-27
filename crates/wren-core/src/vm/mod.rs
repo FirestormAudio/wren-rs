@@ -32,6 +32,10 @@ pub mod ffi;
 #[allow(missing_docs)]
 pub mod opcodes;
 pub mod serialize;
+#[cfg(feature = "debug")]
+pub mod debug;
+#[cfg(feature = "debug")]
+pub use self::debug::{DebugSession, FrameInfo};
 mod trampolines;
 
 use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};
@@ -352,8 +356,11 @@ unsafe extern "C" fn compile_module_trampoline(
     };
 
     // Serialize to C bytecode.
+    // This path (compile_module_trampoline) does not thread `source_str` through
+    // to a LineTable in this task — scope is limited to the `interpret` path.
     let function_pool = ctx.function_pool_inner();
-    let serialized = serialize::serialize(&function, &function_pool);
+    let serialized =
+        serialize::serialize(&function, &function_pool, &serialize::LineTable::empty());
 
     // Build the C ObjFn tree.
     let string_pool = ctx.string_pool_inner();
@@ -453,10 +460,24 @@ unsafe fn build_c_function_static(
         }
     }
 
-    // Fill source line info.
+    // Fill source line info (one entry per bytecode byte).
     if !serialized.code.is_empty() {
         unsafe {
-            ffi::shimFillSourceLines(vm, c_fn, 0, serialized.code.len() as c_int);
+            if serialized.source_lines.len() == serialized.code.len() {
+                ffi::shimSetSourceLines(
+                    vm,
+                    c_fn,
+                    serialized.source_lines.as_ptr(),
+                    serialized.code.len() as c_int,
+                );
+            } else {
+                // Defensive fallback only: `source_lines` is built as
+                // `vec![0; code.len()]`, so the lengths always match by
+                // construction and this branch is unreachable today. Kept so a
+                // future change that decouples the two can never desync the
+                // C-side `sourceLines` buffer from the bytecode length.
+                ffi::shimFillSourceLines(vm, c_fn, 0, serialized.code.len() as c_int);
+            }
         }
     }
 
@@ -796,9 +817,10 @@ impl CWrenVm {
             source_spans: spans,
         };
 
-        // 5. Serialize to C bytecode.
+        // 5. Serialize to C bytecode with real source line numbers.
         let function_pool = ctx.function_pool_inner();
-        let serialized = serialize::serialize(&function, &function_pool);
+        let line_table = serialize::LineTable::new(source);
+        let serialized = serialize::serialize(&function, &function_pool, &line_table);
 
         // 6. Load into the C VM and execute.
         let string_pool = ctx.string_pool_inner();
@@ -837,7 +859,8 @@ impl CWrenVm {
             source_spans: spans,
         };
 
-        let serialized = serialize::serialize(&function, function_pool);
+        let serialized =
+            serialize::serialize(&function, function_pool, &serialize::LineTable::empty());
         self.load_and_execute(c_module, &function, &serialized, string_pool, function_pool)
     }
 
@@ -875,6 +898,18 @@ impl CWrenVm {
                 }
             }
         }
+    }
+
+    /// Attach a debugger hook to this VM's thread. Call before `interpret`.
+    #[cfg(feature = "debug")]
+    pub fn attach_debugger(&mut self, hook: debug::DebugHook) {
+        debug::install(hook);
+    }
+
+    /// Detach the debugger, signalling termination to the controller.
+    #[cfg(feature = "debug")]
+    pub fn detach_debugger(&mut self) {
+        debug::uninstall();
     }
 
     /// Recursively build C `ObjFn` objects from serialized bytecode.
