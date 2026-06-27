@@ -155,6 +155,17 @@ pub(crate) enum ClassVariable {
     Module(usize),
 }
 
+/// Debug info for one local variable: its name, stack slot, and live range.
+/// The range is in compiler instruction-index space when produced by the
+/// compiler, and remapped to serialized byte offsets by `serialize`.
+#[derive(Debug, Clone)]
+pub struct DebugLocal {
+    pub name: String,
+    pub slot: u8,
+    pub start: u32,
+    pub end: u32,
+}
+
 // ── Attribute map (plain Rust, replaces ObjMap/ObjList arena objects) ────
 
 /// A single attribute group: `group → {key → [values]}`.
@@ -331,6 +342,9 @@ pub(crate) struct CompilerState<'src> {
     pub(crate) bytecode: Vec<Instruction>,
     pub(crate) constants: Vec<Value>,
     pub(crate) source_spans: Vec<wren_syntax::span::Span>,
+    pub(crate) debug_locals: Vec<DebugLocal>,
+    /// Currently-open locals: (name, slot, start_ip) awaiting a scope close.
+    pub(crate) open_locals: Vec<(String, u8, u32)>,
     pub(crate) locals: Vec<Local>,
     pub(crate) scope_depth: i32,
     pub(crate) upvalues: [CompilerUpvalue; MAX_UPVALUES],

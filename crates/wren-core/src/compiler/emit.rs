@@ -118,11 +118,32 @@ impl Compiler<'_> {
 
     /// End current scope
     pub(crate) fn end_scope(&mut self) {
+        #[cfg(feature = "debug")]
+        let scope_end_ip = self.bytecode.len() as u32;
+
         self.scope_depth -= 1;
 
         // Pop all locals in this scope
         while !self.locals.is_empty() && self.locals.last().unwrap().depth > self.scope_depth {
             let local = self.locals.pop().unwrap();
+            #[cfg(feature = "debug")]
+            {
+                // After pop, self.locals.len() == the slot index of the popped local.
+                let slot = self.locals.len() as u8;
+                if let Some(pos) = self
+                    .open_locals
+                    .iter()
+                    .rposition(|(_, s, _)| *s == slot)
+                {
+                    let (name, slot, start) = self.open_locals.remove(pos);
+                    self.debug_locals.push(DebugLocal {
+                        name,
+                        slot,
+                        start,
+                        end: scope_end_ip,
+                    });
+                }
+            }
             // If this local is captured as an upvalue, close it
             if local.is_upvalue {
                 self.emit_instruction(Instruction::CloseUpvalue);
@@ -236,11 +257,20 @@ impl Compiler<'_> {
             return;
         }
 
+        #[cfg(feature = "debug")]
+        let slot = self.locals.len() as u8; // new local's stack slot (= its index)
         self.locals.push(Local {
             name,
             depth: self.scope_depth,
             is_upvalue: false,
         });
+        #[cfg(feature = "debug")]
+        {
+            if crate::vm::debug::is_attached() {
+                let name = self.locals.last().unwrap().name.clone();
+                self.open_locals.push((name, slot, self.bytecode.len() as u32));
+            }
+        }
     }
 
     /// Resolve local variable

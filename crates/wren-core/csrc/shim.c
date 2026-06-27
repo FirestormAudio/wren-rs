@@ -6,6 +6,7 @@
 #include "shim.h"
 #include "wren_utils.h"
 
+#include <stdio.h>
 #include <string.h>
 
 // ── Module management ──────────────────────────────────────────────────
@@ -427,4 +428,46 @@ const char* shimDebugFrameName(ObjFiber* fiber, int index)
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return "";
     const char* name = fiber->frames[index].closure->fn->debug->name;
     return name == NULL ? "" : name;
+}
+
+const void* shimDebugFrameFn(ObjFiber* fiber, int index)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return NULL;
+    return (const void*)fiber->frames[index].closure->fn;
+}
+
+int shimDebugFrameIp(ObjFiber* fiber, int index)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return -1;
+    CallFrame* frame = &fiber->frames[index];
+    return (int)(frame->ip - frame->closure->fn->code.data);
+}
+
+const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot)
+{
+    static _Thread_local char buf[256];
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames)
+    {
+        buf[0] = '\0';
+        return buf;
+    }
+    CallFrame* frame = &fiber->frames[index];
+    ObjFn* fn = frame->closure->fn;
+    if (slot < 0 || slot >= fn->maxSlots)
+    {
+        buf[0] = '\0';
+        return buf;
+    }
+    Value v = frame->stackStart[slot];
+    if (IS_NULL(v))        snprintf(buf, sizeof buf, "null");
+    else if (IS_BOOL(v))   snprintf(buf, sizeof buf, "%s", (v == TRUE_VAL) ? "true" : "false");
+    else if (IS_NUM(v))    snprintf(buf, sizeof buf, "%.14g", AS_NUM(v));
+    else if (IS_STRING(v)) snprintf(buf, sizeof buf, "\"%s\"", AS_CSTRING(v));
+    else
+    {
+        ObjClass* cls = wrenGetClass(vm, v);
+        const char* name = (cls != NULL && cls->name != NULL) ? cls->name->value : "object";
+        snprintf(buf, sizeof buf, "[%s]", name);
+    }
+    return buf;
 }

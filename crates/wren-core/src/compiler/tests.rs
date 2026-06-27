@@ -118,7 +118,7 @@ impl CompilationContext for TestContext {
 fn test_compiler_number_literal() {
     let ctx = TestContext::new();
     let result = Compiler::compile(&ctx, "42\n").unwrap();
-    let (bytecode, constants, _source_spans) = result;
+    let (bytecode, constants, _source_spans, _) = result;
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -128,15 +128,15 @@ fn test_compiler_number_literal() {
 #[test]
 fn test_compiler_boolean_literals() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "true\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "true\n").unwrap();
     assert_eq!(constants.len(), 0);
     assert!(!bytecode.is_empty());
 
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "false\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "false\n").unwrap();
     assert_eq!(constants.len(), 0);
     assert!(!bytecode.is_empty());
 
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "null\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "null\n").unwrap();
     assert_eq!(constants.len(), 0);
     assert!(!bytecode.is_empty());
 }
@@ -144,7 +144,7 @@ fn test_compiler_boolean_literals() {
 #[test]
 fn test_compiler_grouping() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "(42)\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "(42)\n").unwrap();
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -154,7 +154,7 @@ fn test_compiler_grouping() {
 #[test]
 fn test_compiler_var_declaration() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "var x = 42\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "var x = 42\n").unwrap();
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -164,7 +164,7 @@ fn test_compiler_var_declaration() {
 #[test]
 fn test_compiler_var_reference() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "var x = 10\nx\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "var x = 10\nx\n").unwrap();
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(10.0));
@@ -174,7 +174,7 @@ fn test_compiler_var_reference() {
 #[test]
 fn test_compiler_return_statement() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "return 42\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "return 42\n").unwrap();
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -184,7 +184,7 @@ fn test_compiler_return_statement() {
 #[test]
 fn test_compiler_expression_statement() {
     let ctx = TestContext::new();
-    let (bytecode, _, _) = Compiler::compile(&ctx, "42\n").unwrap();
+    let (bytecode, _, _, _) = Compiler::compile(&ctx, "42\n").unwrap();
 
     assert!(!bytecode.is_empty());
 }
@@ -192,7 +192,7 @@ fn test_compiler_expression_statement() {
 #[test]
 fn test_compiler_block() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _) = Compiler::compile(&ctx, "{\nvar x = 5\n}\n").unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, "{\nvar x = 5\n}\n").unwrap();
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(5.0));
@@ -203,8 +203,32 @@ fn test_compiler_block() {
 fn test_compiler_scope() {
     let ctx = TestContext::new();
     let code = "{\nvar x = 1\n{\nvar y = 2\n}\n}\n";
-    let (bytecode, constants, _) = Compiler::compile(&ctx, code).unwrap();
+    let (bytecode, constants, _, _) = Compiler::compile(&ctx, code).unwrap();
 
     assert_eq!(constants.len(), 2);
     assert!(!bytecode.is_empty());
+}
+
+#[cfg(feature = "debug")]
+#[test]
+fn emits_debug_locals_for_block_locals_when_attached() {
+    use crate::vm::debug::{install, uninstall, DebugSession};
+    use std::collections::HashSet;
+
+    let (_session, hook) = DebugSession::new(HashSet::new());
+    install(hook);
+
+    let ctx = TestContext::new();
+    let src = "{\n  var a = 1\n  var b = 2\n}\n";
+    let (_instrs, _consts, _spans, debug_locals) =
+        Compiler::compile(&ctx, src).unwrap();
+
+    uninstall();
+
+    let names: Vec<&str> = debug_locals.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"a"), "expected local `a`, got {names:?}");
+    assert!(names.contains(&"b"), "expected local `b`, got {names:?}");
+    for d in &debug_locals {
+        assert!(d.start <= d.end, "range inverted for {}", d.name);
+    }
 }

@@ -78,6 +78,9 @@ pub struct SerializedFunction {
     /// One 1-based source line per bytecode byte (length == `code.len()`).
     /// All zeros when serialized without source (e.g. the bytecode-only path).
     pub source_lines: Vec<i32>,
+    /// Per-local debug info, remapped to byte offsets. Empty unless compiled
+    /// under an attached debugger.
+    pub debug_locals: Vec<crate::compiler::types::DebugLocal>,
 }
 
 /// Serialize a Rust `ObjFunction`'s instructions into C-compatible bytecode.
@@ -630,6 +633,23 @@ pub fn serialize(
         }
     }
 
+    // Remap each local's live range from instruction indices to byte offsets.
+    // `offset_map[i]` is the byte offset of instruction i; it carries a trailing
+    // sentinel == code length, so an `end` of `instructions.len()` maps correctly.
+    let debug_locals = function
+        .debug_locals
+        .iter()
+        .map(|dl| crate::compiler::types::DebugLocal {
+            name: dl.name.clone(),
+            slot: dl.slot,
+            start: offset_map.get(dl.start as usize).copied().unwrap_or(0) as u32,
+            end: offset_map
+                .get(dl.end as usize)
+                .copied()
+                .unwrap_or(code.len()) as u32,
+        })
+        .collect();
+
     SerializedFunction {
         code,
         // +1 because the C VM's maxSlots includes slot 0 (receiver),
@@ -638,6 +658,7 @@ pub fn serialize(
         nested_functions,
         extra_null_constants,
         source_lines,
+        debug_locals,
     }
 }
 
@@ -746,6 +767,7 @@ mod tests {
             constants: vec![],
             name: None,
             source_spans: vec![Span::point(0), Span::point(2)],
+            debug_locals: vec![],
         };
         // "a\nb\nc": line starts at offsets 0, 2, 4.
         let table = LineTable::new("a\nb\nc");
@@ -792,6 +814,7 @@ mod tests {
             constants: vec![],
             name: None,
             source_spans: vec![],
+            debug_locals: vec![],
         };
 
         let result = serialize(&function, &function_pool, &LineTable::empty());
@@ -810,9 +833,36 @@ mod tests {
             constants: vec![],
             name: None,
             source_spans: vec![],
+            debug_locals: vec![],
         };
 
         let result = serialize(&function, &function_pool, &LineTable::empty());
         assert_eq!(result.code, vec![CODE_NULL, CODE_RETURN, CODE_END]);
+    }
+
+    #[test]
+    fn debug_locals_remap_to_byte_offsets() {
+        use crate::compiler::types::DebugLocal;
+        let function_pool = FunctionPool::new();
+        let function = ObjFunction {
+            arity: 0,
+            upvalue_count: 0,
+            upvalue_captures: vec![],
+            instructions: vec![Instruction::Null, Instruction::Null, Instruction::Return],
+            constants: vec![],
+            name: None,
+            source_spans: vec![],
+            // Local lives across instructions 1..=2 (instruction-index space).
+            debug_locals: vec![DebugLocal { name: "x".into(), slot: 1, start: 1, end: 3 }],
+        };
+        let table = LineTable::empty();
+        let result = serialize(&function, &function_pool, &table);
+        // [Null, Null, Return] -> [CODE_NULL, CODE_NULL, CODE_RETURN, CODE_END];
+        // offset_map = [0, 1, 2, 3 (sentinel)]. start=instr 1 -> byte 1; end=instr 3 -> byte 3.
+        assert_eq!(result.debug_locals.len(), 1);
+        assert_eq!(result.debug_locals[0].name, "x");
+        assert_eq!(result.debug_locals[0].slot, 1);
+        assert_eq!(result.debug_locals[0].start, 1);
+        assert_eq!(result.debug_locals[0].end, 3);
     }
 }

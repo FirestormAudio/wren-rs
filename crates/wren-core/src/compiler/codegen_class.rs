@@ -313,6 +313,7 @@ impl Compiler<'_> {
         function.instructions = body_bytecode;
         function.constants = body_constants;
         function.source_spans = body_spans;
+        function.debug_locals = child_state.debug_locals;
         function.upvalue_count = child_state.num_upvalues;
 
         function.upvalue_captures = (0..child_state.num_upvalues)
@@ -465,6 +466,8 @@ impl Compiler<'_> {
         let saved_bytecode = core::mem::take(&mut self.bytecode);
         let saved_constants = core::mem::take(&mut self.constants);
         let saved_source_spans = core::mem::take(&mut self.source_spans);
+        let saved_debug_locals = core::mem::take(&mut self.debug_locals);
+        let saved_open_locals = core::mem::take(&mut self.open_locals);
 
         let is_foreign_class = self
             .enclosing_class
@@ -506,6 +509,10 @@ impl Compiler<'_> {
         let mut ctor_bytecode = core::mem::take(&mut self.bytecode);
         let mut ctor_constants = core::mem::take(&mut self.constants);
         let mut ctor_spans = core::mem::take(&mut self.source_spans);
+        // The synthetic constructor wrapper declares no locals, so there should
+        // be nothing still open when we take its debug info.
+        debug_assert!(self.open_locals.is_empty());
+        let ctor_debug_locals = core::mem::take(&mut self.debug_locals);
 
         // Run optimization passes on the constructor wrapper body.
         {
@@ -521,12 +528,15 @@ impl Compiler<'_> {
         constructor_fn.instructions = ctor_bytecode;
         constructor_fn.constants = ctor_constants;
         constructor_fn.source_spans = ctor_spans;
+        constructor_fn.debug_locals = ctor_debug_locals;
         constructor_fn.upvalue_count = 0;
 
         // Restore
         self.bytecode = saved_bytecode;
         self.constants = saved_constants;
         self.source_spans = saved_source_spans;
+        self.debug_locals = saved_debug_locals;
+        self.open_locals = saved_open_locals;
 
         let constructor_value = self.vm.store_function(constructor_fn);
         let constructor_constant = self.make_constant(constructor_value);

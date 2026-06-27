@@ -109,4 +109,14 @@ int shimDebugFrameLine(ObjFiber* fiber, int index);
 // Debug name of frame [index]'s function (never NULL; "" if unavailable).
 const char* shimDebugFrameName(ObjFiber* fiber, int index);
 
+// The ObjFn* backing frame [index] (as an opaque pointer / registry key), or NULL.
+const void* shimDebugFrameFn(ObjFiber* fiber, int index);
+
+// Byte offset of frame [index]'s current instruction within its bytecode, or -1.
+int shimDebugFrameIp(ObjFiber* fiber, int index);
+
+// Render the value in frame [index]'s local slot [slot] to a string. The result
+// points into a thread-local buffer valid until the next call on this thread.
+const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot);
+
 #endif // SHIM_H

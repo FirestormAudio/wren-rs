@@ -35,7 +35,7 @@ pub mod serialize;
 #[cfg(feature = "debug")]
 pub mod debug;
 #[cfg(feature = "debug")]
-pub use self::debug::{DebugSession, FrameInfo};
+pub use self::debug::{DebugSession, FrameInfo, LocalVar};
 mod trampolines;
 
 use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};
@@ -330,7 +330,7 @@ unsafe extern "C" fn compile_module_trampoline(
     let ctx = unsafe { CBackendContext::new(vm, c_module) };
 
     // Compile with the Rust compiler.
-    let (instructions, constants, spans) = match Compiler::compile(&ctx, source_str) {
+    let (instructions, constants, spans, debug_locals) = match Compiler::compile(&ctx, source_str) {
         Ok(result) => result,
         Err(e) => {
             log::error!("Rust compile error in imported module: {e}");
@@ -353,6 +353,7 @@ unsafe extern "C" fn compile_module_trampoline(
         constants,
         name: None,
         source_spans: spans,
+        debug_locals,
     };
 
     // Serialize to C bytecode.
@@ -478,6 +479,14 @@ unsafe fn build_c_function_static(
                 // C-side `sourceLines` buffer from the bytecode length.
                 ffi::shimFillSourceLines(vm, c_fn, 0, serialized.code.len() as c_int);
             }
+        }
+    }
+
+    // Register per-local debug info keyed by ObjFn* for the debugger.
+    #[cfg(feature = "debug")]
+    {
+        if !serialized.debug_locals.is_empty() {
+            debug::register_debug_info(c_fn as usize, serialized.debug_locals.clone());
         }
     }
 
@@ -780,7 +789,7 @@ impl CWrenVm {
         let ctx = unsafe { CBackendContext::new(self.vm, c_module) };
 
         // 3. Compile with the Rust frontend.
-        let (instructions, constants, spans) = Compiler::compile(&ctx, source).map_err(|e| {
+        let (instructions, constants, spans, debug_locals) = Compiler::compile(&ctx, source).map_err(|e| {
             // Preserve structured diagnostics when available.
             if let crate::WrenError::Compile {
                 diagnostics,
@@ -815,6 +824,7 @@ impl CWrenVm {
             constants,
             name: Some(module_name.to_string()),
             source_spans: spans,
+            debug_locals,
         };
 
         // 5. Serialize to C bytecode with real source line numbers.
@@ -857,6 +867,7 @@ impl CWrenVm {
             constants,
             name: Some(module_name.to_string()),
             source_spans: spans,
+            debug_locals: Vec::new(),
         };
 
         let serialized =

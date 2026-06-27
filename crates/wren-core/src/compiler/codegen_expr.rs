@@ -866,6 +866,7 @@ impl Compiler<'_> {
         function.instructions = body_bytecode;
         function.constants = body_constants;
         function.source_spans = body_spans;
+        function.debug_locals = child_state.debug_locals;
         function.upvalue_count = child_state.num_upvalues;
 
         function.upvalue_captures = (0..child_state.num_upvalues)

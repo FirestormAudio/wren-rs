@@ -43,6 +43,9 @@ pub struct ObjFunction {
     /// Source spans for each bytecode instruction (for stack traces)
     /// source_spans[i] is the source span for bytecode[i]
     pub source_spans: Vec<Span>,
+
+    /// Per-local debug info (empty unless compiled under an attached debugger).
+    pub debug_locals: Vec<crate::compiler::types::DebugLocal>,
 }
 
 impl ObjFunction {
@@ -56,6 +59,7 @@ impl ObjFunction {
             constants: Vec::new(),
             name: None,
             source_spans: Vec::new(),
+            debug_locals: Vec::new(),
         }
     }
 
@@ -69,6 +73,7 @@ impl ObjFunction {
             constants: Vec::new(),
             name: Some(name),
             source_spans: Vec::new(),
+            debug_locals: Vec::new(),
         }
     }
 }

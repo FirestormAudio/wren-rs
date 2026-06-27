@@ -10,7 +10,7 @@ mod context;
 mod emit;
 pub(crate) mod escape_analysis;
 mod instruction;
-mod optimize;
+pub(crate) mod optimize;
 mod optimize_fold;
 mod scalar_replacement;
 pub(crate) mod types;
@@ -93,6 +93,12 @@ pub struct Compiler<'src> {
     /// Source spans for each bytecode instruction
     pub(crate) source_spans: Vec<Span>,
 
+    /// Per-local debug info accumulated for the current function.
+    pub(crate) debug_locals: Vec<DebugLocal>,
+
+    /// Currently-open locals: (name, slot, start_ip) awaiting a scope close.
+    pub(crate) open_locals: Vec<(String, u8, u32)>,
+
     /// True if compiling inside a function/block body (where slot 0 holds closure/receiver)
     pub(crate) in_function: bool,
 
@@ -134,6 +140,8 @@ impl<'src> Compiler<'src> {
             current_loop: None,
             module_variables: Vec::new(),
             source_spans: Vec::new(),
+            debug_locals: Vec::new(),
+            open_locals: Vec::new(),
             in_function: false,
             num_attributes: 0,
             attributes: None,
@@ -156,6 +164,8 @@ impl<'src> Compiler<'src> {
             bytecode: core::mem::take(&mut self.bytecode),
             constants: core::mem::take(&mut self.constants),
             source_spans: core::mem::take(&mut self.source_spans),
+            debug_locals: core::mem::take(&mut self.debug_locals),
+            open_locals: core::mem::take(&mut self.open_locals),
             locals: core::mem::take(&mut self.locals),
             scope_depth: self.scope_depth,
             upvalues: self.upvalues,
@@ -181,6 +191,8 @@ impl<'src> Compiler<'src> {
         self.bytecode = Vec::new();
         self.constants = Vec::new();
         self.source_spans = Vec::new();
+        self.debug_locals = Vec::new();
+        self.open_locals = Vec::new();
         self.locals = vec![reserved_local];
         self.scope_depth = -1;
         self.upvalues = [CompilerUpvalue {
@@ -204,10 +216,23 @@ impl<'src> Compiler<'src> {
     /// the child's compiled state so the caller can extract bytecode, constants,
     /// upvalue info, and error state.
     pub(crate) fn pop_scope(&mut self) -> CompilerState<'src> {
+        // Flush any still-open locals (params + function-body scope) before
+        // capturing child state.  End ip = current bytecode length.
+        #[cfg(feature = "debug")]
+        {
+            let end = self.bytecode.len() as u32;
+            for (name, slot, start) in core::mem::take(&mut self.open_locals) {
+                self.debug_locals
+                    .push(DebugLocal { name, slot, start, end });
+            }
+        }
+
         let child_state = CompilerState {
             bytecode: core::mem::take(&mut self.bytecode),
             constants: core::mem::take(&mut self.constants),
             source_spans: core::mem::take(&mut self.source_spans),
+            debug_locals: core::mem::take(&mut self.debug_locals),
+            open_locals: core::mem::take(&mut self.open_locals),
             locals: core::mem::take(&mut self.locals),
             scope_depth: self.scope_depth,
             upvalues: self.upvalues,
@@ -231,6 +256,8 @@ impl<'src> Compiler<'src> {
         self.bytecode = parent_state.bytecode;
         self.constants = parent_state.constants;
         self.source_spans = parent_state.source_spans;
+        self.debug_locals = parent_state.debug_locals;
+        self.open_locals = parent_state.open_locals;
         self.locals = parent_state.locals;
         self.scope_depth = parent_state.scope_depth;
         self.upvalues = parent_state.upvalues;
@@ -289,7 +316,7 @@ impl<'src> Compiler<'src> {
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<(Vec<Instruction>, Vec<Value>, Vec<Span>)> {
+    ) -> WrenResult<(Vec<Instruction>, Vec<Value>, Vec<Span>, Vec<DebugLocal>)> {
         use wren_syntax::parser::parse;
 
         log::debug!("Starting compile, source length = {} bytes", source.len());
@@ -361,7 +388,21 @@ impl<'src> Compiler<'src> {
                 module: module_name,
             })
         } else {
-            Ok((compiler.bytecode, compiler.constants, compiler.source_spans))
+            #[cfg(feature = "debug")]
+            {
+                let end = compiler.bytecode.len() as u32;
+                for (name, slot, start) in core::mem::take(&mut compiler.open_locals) {
+                    compiler
+                        .debug_locals
+                        .push(DebugLocal { name, slot, start, end });
+                }
+            }
+            Ok((
+                compiler.bytecode,
+                compiler.constants,
+                compiler.source_spans,
+                core::mem::take(&mut compiler.debug_locals),
+            ))
         }
     }
 }

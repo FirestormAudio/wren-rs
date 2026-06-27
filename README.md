@@ -132,10 +132,10 @@ C-style FFI bindings, class registries, fibers, and a REPL.
 
 ## Debugging (experimental)
 
-`wren-core` has an optional `debug` feature that patches a debug hook into the
-bundled C VM, enabling line breakpoints, pause/resume, and call-stack
-inspection from Rust via `wren_core::vm::DebugSession`. Build with
-`--features debug`. This is the foundation for a future DAP server (`wren-dap`).
+The `debug` feature supports line breakpoints, pause/resume, call-stack
+inspection, **stepping (over/into/out), and in-scope local-variable inspection**
+via `wren_core::vm::DebugSession`. Debug sessions compile unoptimized so stepping
+and variable scopes map cleanly to source. Build with `--features debug`.
 
 ## Testing
 

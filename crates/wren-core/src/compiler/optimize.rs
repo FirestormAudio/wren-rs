@@ -36,6 +36,10 @@ pub(crate) fn optimize(
     source_spans: &mut Vec<Span>,
     intern: &dyn Fn(&str) -> u32,
 ) {
+    #[cfg(feature = "debug")]
+    if crate::vm::debug::is_attached() {
+        return;
+    }
     log::trace!(
         "optimize: entry {} instructions, {} constants",
         bytecode.len(),
@@ -66,6 +70,10 @@ pub(crate) fn optimize_function_body(
     source_spans: &mut Vec<Span>,
     intern: &dyn Fn(&str) -> u32,
 ) {
+    #[cfg(feature = "debug")]
+    if crate::vm::debug::is_attached() {
+        return;
+    }
     log::trace!(
         "optimize_function_body: entry {} instructions",
         bytecode.len()
