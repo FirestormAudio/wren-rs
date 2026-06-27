@@ -26,11 +26,15 @@ Out of scope (deferred to later phases):
 
 - All debug code behind the `debug` cargo feature; default builds compile none of
   it. Unlike Task 1a's source lines (which benefit everyone via stack traces),
-  `debug_locals` helps only the debugger, so its *population* is feature-gated:
-  the `ObjFunction.debug_locals` field always exists but stays empty without the
+  `debug_locals` helps only the debugger, so its *population* is gated on the
+  feature AND on a debugger actually being attached (`debug::is_attached()`): the
+  `ObjFunction.debug_locals` field always exists but stays empty without the
   feature (so `serialize`/struct code needs no `cfg`), and the compiler only fills
-  it under `#[cfg(feature = "debug")]`. Default builds therefore pay ~zero cost
-  (an empty vec, no remap work).
+  it under `#[cfg(feature = "debug")]` when attached. This makes the invariant
+  clean — `debug_locals` exist ⟺ compiled for an active session ⟺ unoptimized
+  (Component 0) ⟺ ip-ranges align with the serialized bytecode — so misaligned
+  entries are never produced. Default builds pay ~zero cost (an empty vec, no
+  remap work).
 - One process-global trampoline, never uninstalled at the C level; all behavior
   thread-local. New per-VM state (the registry) is also thread-local.
 - All C-state reads happen on the VM thread inside the parked hook. Value
