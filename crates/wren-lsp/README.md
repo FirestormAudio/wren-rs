@@ -27,7 +27,7 @@ The server communicates over stdin/stdout using the standard LSP JSON-RPC protoc
 
 ## VS Code Extension
 
-A companion VS Code extension is available in [`editors/vscode/`](../../editors/vscode/).
+A companion VS Code extension is available in [`editors/vscode/`](../../editors/vscode/). The extension now also provides **debugging** (breakpoints, stepping, variable inspection) via `wren-dap`.
 
 ## License
 

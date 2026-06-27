@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { synthesizeDebugConfig } from './dapConfig';
 import {
     LanguageClient,
     LanguageClientOptions,
@@ -59,6 +60,27 @@ export function activate(context: vscode.ExtensionContext) {
             const terminal = vscode.window.createTerminal('Wren');
             terminal.show();
             terminal.sendText(`${runtimePath} "${filePath}"`);
+        })
+    );
+
+    // Debug adapter: spawn wren-dap and speak DAP over its stdio.
+    context.subscriptions.push(
+        vscode.debug.registerDebugAdapterDescriptorFactory('wren', {
+            createDebugAdapterDescriptor() {
+                return new vscode.DebugAdapterExecutable(getDapPath(), []);
+            },
+        })
+    );
+
+    // Zero-config F5: synthesize a launch config for the active .wren file.
+    context.subscriptions.push(
+        vscode.debug.registerDebugConfigurationProvider('wren', {
+            resolveDebugConfiguration(_folder, config) {
+                const active = vscode.window.activeTextEditor?.document;
+                const wrenFile =
+                    active?.languageId === 'wren' ? active.uri.fsPath : undefined;
+                return synthesizeDebugConfig(config, wrenFile);
+            },
         })
     );
 
@@ -188,6 +210,35 @@ function getServerPath(
 
     // 3. Fall back to PATH
     return 'wren-lsp';
+}
+
+function getDapPath(): string {
+    const config = vscode.workspace.getConfiguration('wren.dap');
+    const configPath = config.get<string>('path', '');
+    if (configPath) {
+        return configPath;
+    }
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (workspaceFolders) {
+        const rootPath = workspaceFolders[0].uri.fsPath;
+        const candidates = [
+            path.join(rootPath, 'target', 'release', 'wren-dap'),
+            path.join(rootPath, 'target', 'release', 'wren-dap.exe'),
+            path.join(rootPath, 'target', 'debug', 'wren-dap'),
+            path.join(rootPath, 'target', 'debug', 'wren-dap.exe'),
+        ];
+        for (const candidate of candidates) {
+            try {
+                const fs = require('fs');
+                if (fs.existsSync(candidate)) {
+                    return candidate;
+                }
+            } catch {
+                // continue
+            }
+        }
+    }
+    return 'wren-dap';
 }
 
 function getRuntimePath(): string {

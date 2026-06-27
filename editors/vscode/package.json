@@ -17,6 +17,53 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "breakpoints": [
+      { "language": "wren" }
+    ],
+    "debuggers": [
+      {
+        "type": "wren",
+        "label": "Wren",
+        "languages": ["wren"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .wren file to debug.",
+                "default": "${file}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Break on the first line (currently a no-op).",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "wren",
+            "request": "launch",
+            "name": "Wren: Debug Current File",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Wren: Debug Current File",
+            "description": "Debug the active .wren file",
+            "body": {
+              "type": "wren",
+              "request": "launch",
+              "name": "Wren: Debug Current File",
+              "program": "^\"\\${file}\""
+            }
+          }
+        ]
+      }
+    ],
     "languages": [
       {
         "id": "wren",
@@ -74,6 +121,11 @@
           "type": "string",
           "default": "",
           "description": "Path to the Wren runtime binary. If empty, searches the workspace's target directory and then PATH."
+        },
+        "wren.dap.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the wren-dap debug adapter binary. If empty, searches the workspace's target directory and then PATH."
         }
       }
     }
@@ -83,7 +135,9 @@
     "compile": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
     "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
     "package": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --minify",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "pretest": "cargo build -p wren-dap --manifest-path ../../Cargo.toml",
+    "test": "tsc -p tsconfig.test.json && node --test out-test/test/*.js"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

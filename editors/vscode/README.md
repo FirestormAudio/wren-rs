@@ -57,3 +57,19 @@ npx vsce package
 ```
 
 This produces a `.vsix` file for distribution.
+
+## Debugging
+
+Debug a Wren script directly in VS Code:
+
+1. Build the debug adapter: `cargo build -p wren-dap` (or set `wren.dap.path`
+   to a `wren-dap` binary).
+2. Open a `.wren` file, set breakpoints in the gutter, and press **F5**
+   (zero-config: the active file is launched automatically).
+
+Supported: line breakpoints, call stack, in-scope local variables, step
+over/into/out, continue, and program output.
+
+Current limitations (experimental): single-file `launch` only (no attach);
+local-variable inspection covers in-scope stack locals, not module-level
+top-level `var`s. Configure the adapter binary with the `wren.dap.path` setting.

@@ -138,6 +138,10 @@ inspection, **stepping (over/into/out), and in-scope local-variable inspection**
 via `wren_core::vm::DebugSession`. Debug sessions compile unoptimized so stepping
 and variable scopes map cleanly to source. Build with `--features debug`.
 
+VS Code users can debug `.wren` files directly: press **F5** with a `.wren` file
+open (zero-config) using the `wren-language` extension and `wren-dap` adapter.
+See [`editors/vscode/README.md`](editors/vscode/README.md) for setup details.
+
 ## Testing
 
 ```sh
