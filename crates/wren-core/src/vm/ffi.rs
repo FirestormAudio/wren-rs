@@ -350,6 +350,24 @@ extern "C" {
     /// Value (opaque u64 handle) of module variable `i` in the module bound
     /// to frame `index`. Returns NULL_VAL if any argument is out of bounds.
     pub fn shimDebugModuleVarValue(fiber: *mut ObjFiber, index: c_int, i: c_int) -> u64;
+
+    // ── Primitive-value extraction ──────────────────────────────────────────
+
+    /// Returns 1 if `value` is Wren `null`, 0 otherwise.
+    pub fn shimDebugValueIsNull(value: u64) -> c_int;
+    /// Returns 1 if `value` is a Wren number, 0 otherwise.
+    pub fn shimDebugValueIsNum(value: u64) -> c_int;
+    /// Returns 1 if `value` is a Wren bool, 0 otherwise.
+    pub fn shimDebugValueIsBool(value: u64) -> c_int;
+    /// Returns 1 if `value` is a Wren string, 0 otherwise.
+    pub fn shimDebugValueIsString(value: u64) -> c_int;
+    /// Extract the f64 from a Wren number value. Only call if `shimDebugValueIsNum` != 0.
+    pub fn shimDebugValueAsNum(value: u64) -> c_double;
+    /// Returns 1 if `value` is Wren `true`, 0 if `false`. Only call if `shimDebugValueIsBool` != 0.
+    pub fn shimDebugValueAsBool(value: u64) -> c_int;
+    /// Returns the C string pointer for a Wren string value. Valid while VM is parked.
+    /// Only call if `shimDebugValueIsString` != 0.
+    pub fn shimDebugValueAsCStr(value: u64) -> *const c_char;
 }
 
 // ── Optional module bindings ───────────────────────────────────────────

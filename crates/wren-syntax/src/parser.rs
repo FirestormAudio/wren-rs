@@ -38,6 +38,22 @@ pub fn parse(source: &str) -> ParseResult {
     }
 }
 
+/// Parse a single expression. Returns the `Expr` AST, or an error message on a
+/// parse failure or trailing input. Used by the debugger's `evaluate`.
+pub fn parse_expression(source: &str) -> Result<Expr, String> {
+    let mut parser = Parser::new(source);
+    let expr = parser.expression();
+    if let Some(diag) = parser.diagnostics.first() {
+        return Err(diag.message.clone());
+    }
+    // The pratt parser stops at the first token it can't consume; if that isn't
+    // EOF, there was trailing input.
+    if parser.current.token_type != TokenType::Eof {
+        return Err("unexpected trailing input after expression".to_string());
+    }
+    Ok(expr)
+}
+
 // ---- Precedence ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -1212,6 +1212,24 @@ fn test_class_with_only_comment() {
 // §8  Snapshot / golden tests against real source files
 // ════════════════════════════════════════════════════════════════════════════
 
+// ════════════════════════════════════════════════════════════════════════════
+// §9  parse_expression — single-expression entry point
+// ════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn parse_expression_parses_a_binary_expr() {
+    use wren_syntax::parser::parse_expression;
+    let e = parse_expression("a + b").expect("parses");
+    assert!(matches!(e.kind, ExprKind::Binary { .. }));
+}
+
+#[test]
+fn parse_expression_rejects_trailing_garbage_and_statements() {
+    use wren_syntax::parser::parse_expression;
+    assert!(parse_expression("a + ").is_err());
+    assert!(parse_expression("var x = 1").is_err());
+}
+
 /// Parse wren_core.wren (the Wren standard library) — should have zero diagnostics.
 #[test]
 fn test_snapshot_wren_core_wren() {

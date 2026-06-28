@@ -73,7 +73,13 @@ program output. Variable inspection covers both in-scope **locals** and
 are **expandable** in the variables tree — instance fields show their Wren
 source names (e.g. `_x`, `_y`); map entries appear in hash-table order.
 
+**Watch panel and hover** evaluate Wren expressions while stopped at a
+breakpoint. Supported forms: identifiers (`n`), field access (`x.foo`),
+subscript indexing (`list[0]`), and operators (`x > 5`, `n + 1`). Structured
+results are expandable just like variables. Limits: method/getter calls,
+ranges, and assignment are not supported (they report an error inline);
+evaluation is read-only with no side effects.
+
 Current limitations (experimental): single-file `launch` only (no attach);
-`evaluate`/watch expressions not yet supported (Phase 6); conditional
-breakpoints deferred. Configure the adapter binary with the `wren.dap.path`
-setting.
+conditional breakpoints deferred. Configure the adapter binary with the
+`wren.dap.path` setting.

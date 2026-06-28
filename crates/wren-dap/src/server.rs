@@ -41,7 +41,8 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
         match req_command(&message) {
             "initialize" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({
-                    "supportsConfigurationDoneRequest": true
+                    "supportsConfigurationDoneRequest": true,
+                    "supportsEvaluateForHovers": true
                 })));
                 write(&writer, &event(&seq, "initialized", Value::Null));
             }
@@ -74,6 +75,7 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             "stackTrace" => { let _ = driver.send(DriverCommand::StackTrace { request: message.clone() }); }
             "scopes" => { let _ = driver.send(DriverCommand::Scopes { request: message.clone() }); }
             "variables" => { let _ = driver.send(DriverCommand::Variables { request: message.clone() }); }
+            "evaluate" => { let _ = driver.send(DriverCommand::Evaluate { request: message.clone() }); }
             "next" => { let _ = driver.send(DriverCommand::Next { request: message.clone() }); }
             "stepIn" => { let _ = driver.send(DriverCommand::StepIn { request: message.clone() }); }
             "stepOut" => { let _ = driver.send(DriverCommand::StepOut { request: message.clone() }); }

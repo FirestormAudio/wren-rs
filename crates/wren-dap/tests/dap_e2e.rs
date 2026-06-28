@@ -327,6 +327,127 @@ fn disconnect_while_paused_terminates_cleanly() {
     server.join().unwrap();
 }
 
+/// End-to-end test for the `evaluate` DAP request.
+///
+/// Fixture (`evaluate.wren`, line map):
+///  1  {
+///  2    var n = 41
+///  3    System.print(n)   ← breakpoint
+///  4  }
+///
+/// Asserts (over the DAP wire):
+///  - `initialize` response advertises `supportsEvaluateForHovers: true`
+///  - evaluate `"n + 1"` at the stopped frame → `body.result == "42"`
+///  - evaluate `"bogus("` at the stopped frame → `success == false`
+#[test]
+fn evaluate_at_a_stop() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("evaluate.wren");
+
+    // initialize → setBreakpoints (line 3) → configurationDone → launch
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":3}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+
+    let mut saw_hover_cap = false;
+    let mut eval_result: Option<String> = None;
+    let mut eval_error_success: Option<bool> = None;
+
+    // seq 20: evaluate "n + 1"
+    // seq 21: evaluate "bogus("
+    let mut sent_eval1 = false;
+    let mut sent_eval2 = false;
+
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        // Check supportsEvaluateForHovers in initialize response
+        if m["command"] == "initialize" && m["type"] == "response" {
+            if m["body"]["supportsEvaluateForHovers"] == true {
+                saw_hover_cap = true;
+            }
+        }
+
+        // Stopped → request the stack
+        if m["event"] == "stopped" {
+            client.write_all(&frame(serde_json::json!({
+                "seq":10,"type":"request","command":"stackTrace",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+
+        // stackTrace → evaluate with the top frame's id
+        if m["command"] == "stackTrace" && m["type"] == "response" {
+            let frames = m["body"]["stackFrames"].as_array().unwrap();
+            assert!(!frames.is_empty(), "expected at least one stack frame");
+            let frame_id = frames[0]["id"].as_i64().unwrap();
+
+            // seq 20: valid expression
+            client.write_all(&frame(serde_json::json!({
+                "seq":20,"type":"request","command":"evaluate",
+                "arguments":{"expression":"n + 1","frameId":frame_id}
+            }))).unwrap();
+            sent_eval1 = true;
+
+            // seq 21: parse-error expression
+            client.write_all(&frame(serde_json::json!({
+                "seq":21,"type":"request","command":"evaluate",
+                "arguments":{"expression":"bogus(","frameId":frame_id}
+            }))).unwrap();
+            sent_eval2 = true;
+        }
+
+        // evaluate responses, keyed by request_seq
+        if m["command"] == "evaluate" && m["type"] == "response" {
+            let req_seq = m["request_seq"].as_i64().unwrap_or(-1);
+            match req_seq {
+                20 => {
+                    // Successful evaluation: n + 1 = 42
+                    assert_eq!(m["success"], true, "evaluate 'n + 1' should succeed: {m}");
+                    eval_result = Some(m["body"]["result"].as_str().unwrap_or("").to_string());
+                }
+                21 => {
+                    // Parse error: success must be false
+                    eval_error_success = Some(m["success"].as_bool().unwrap_or(true));
+                    // Both evaluate responses received; continue to termination
+                    client.write_all(&frame(serde_json::json!({
+                        "seq":30,"type":"request","command":"continue",
+                        "arguments":{"threadId":1}
+                    }))).unwrap();
+                }
+                _ => {}
+            }
+        }
+
+        if m["event"] == "terminated" {
+            break;
+        }
+    }
+
+    assert!(sent_eval1, "should have sent evaluate request 1");
+    assert!(sent_eval2, "should have sent evaluate request 2");
+    assert!(saw_hover_cap, "initialize response must advertise supportsEvaluateForHovers: true");
+    assert_eq!(
+        eval_result.as_deref(),
+        Some("42"),
+        "evaluate 'n + 1' should produce '42', got: {eval_result:?}"
+    );
+    assert_eq!(
+        eval_error_success,
+        Some(false),
+        "evaluate 'bogus(' should have success=false"
+    );
+
+    to_server.close();
+    server.join().unwrap();
+}
+
 /// End-to-end test for expandable structured variables and the Module scope.
 ///
 /// Fixture (`expand_structured.wren`, line map):

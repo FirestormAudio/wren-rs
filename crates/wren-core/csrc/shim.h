@@ -163,4 +163,21 @@ const char* shimDebugModuleVarName(ObjFiber* fiber, int index, int i);
 // to frame [index]. Returns NULL_VAL if any argument is out of bounds.
 uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i);
 
+// ── Primitive-value extraction ─────────────────────────────────────────────
+//
+// These shims expose IS_* / AS_* macros through the FFI boundary so Rust can
+// inspect and extract primitive values from opaque u64 handles without ever
+// dereferencing the NaN-tagged payload itself.
+
+// Type tests (return 1 if true, 0 if false).
+int    shimDebugValueIsNull(uint64_t value);
+int    shimDebugValueIsNum(uint64_t value);
+int    shimDebugValueIsBool(uint64_t value);
+int    shimDebugValueIsString(uint64_t value);
+
+// Value extractors.
+double      shimDebugValueAsNum(uint64_t value);
+int         shimDebugValueAsBool(uint64_t value);
+const char* shimDebugValueAsCStr(uint64_t value);
+
 #endif // SHIM_H

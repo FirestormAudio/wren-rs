@@ -573,3 +573,13 @@ uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i)
     if (module == NULL || i < 0 || i >= (int)module->variables.count) return (uint64_t)NULL_VAL;
     return (uint64_t)module->variables.data[i];
 }
+
+// ── Primitive-value extraction ─────────────────────────────────────────────
+
+int    shimDebugValueIsNull(uint64_t value)   { return IS_NULL((Value)value) ? 1 : 0; }
+int    shimDebugValueIsNum(uint64_t value)    { return IS_NUM((Value)value) ? 1 : 0; }
+int    shimDebugValueIsBool(uint64_t value)   { return IS_BOOL((Value)value) ? 1 : 0; }
+int    shimDebugValueIsString(uint64_t value) { return IS_STRING((Value)value) ? 1 : 0; }
+double shimDebugValueAsNum(uint64_t value)    { return AS_NUM((Value)value); }
+int    shimDebugValueAsBool(uint64_t value)   { return ((Value)value == TRUE_VAL) ? 1 : 0; }
+const char* shimDebugValueAsCStr(uint64_t value) { return AS_CSTRING((Value)value); }

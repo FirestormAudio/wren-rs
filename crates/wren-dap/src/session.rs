@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use wren_core::vm::{Breakpoints, CWrenVm, DebugSession};
 
-use crate::protocol::{event, response_with_seq, Seq};
+use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
 
 /// Commands the reader thread forwards to the driver.
@@ -16,6 +16,7 @@ pub enum DriverCommand {
     StackTrace { request: Value },
     Scopes { request: Value },
     Variables { request: Value },
+    Evaluate { request: Value },
     Next { request: Value },
     StepIn { request: Value },
     StepOut { request: Value },
@@ -76,6 +77,20 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints) -> 
                         "name": v.name, "value": v.value, "variablesReference": v.var_ref
                     })).collect();
                     write(&writer, &response_with_seq(&seq, &request, json!({ "variables": arr })));
+                }
+                DriverCommand::Evaluate { request } => {
+                    let args = &request["arguments"];
+                    let expr = args["expression"].as_str().unwrap_or("");
+                    let frame_id = args["frameId"].as_i64().unwrap_or(0) as i32;
+                    let resp = match session.as_ref().map(|s| s.evaluate(frame_id, expr)) {
+                        Some(Ok(out)) => response_with_seq(&seq, &request, json!({
+                            "result": out.result,
+                            "variablesReference": out.var_ref,
+                        })),
+                        Some(Err(msg)) => error_response(&seq, &request, &msg),
+                        None => error_response(&seq, &request, "no active session"),
+                    };
+                    write(&writer, &resp);
                 }
                 DriverCommand::Next { request } => {
                     write(&writer, &response_with_seq(&seq, &request, json!({})));
