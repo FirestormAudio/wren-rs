@@ -35,7 +35,7 @@ pub mod serialize;
 #[cfg(feature = "debug")]
 pub mod debug;
 #[cfg(feature = "debug")]
-pub use self::debug::{Breakpoints, DebugSession, FrameInfo, LocalVar};
+pub use self::debug::{Breakpoints, DebugSession, FrameInfo, Scope, Variable};
 mod trampolines;
 
 use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};
@@ -330,7 +330,7 @@ unsafe extern "C" fn compile_module_trampoline(
     let ctx = unsafe { CBackendContext::new(vm, c_module) };
 
     // Compile with the Rust compiler.
-    let (instructions, constants, spans, debug_locals) = match Compiler::compile(&ctx, source_str) {
+    let (instructions, constants, spans, debug_locals, _debug_classes) = match Compiler::compile(&ctx, source_str) {
         Ok(result) => result,
         Err(e) => {
             log::error!("Rust compile error in imported module: {e}");
@@ -789,7 +789,8 @@ impl CWrenVm {
         let ctx = unsafe { CBackendContext::new(self.vm, c_module) };
 
         // 3. Compile with the Rust frontend.
-        let (instructions, constants, spans, debug_locals) = Compiler::compile(&ctx, source).map_err(|e| {
+        #[allow(unused_variables)]
+        let (instructions, constants, spans, debug_locals, debug_classes) = Compiler::compile(&ctx, source).map_err(|e| {
             // Preserve structured diagnostics when available.
             if let crate::WrenError::Compile {
                 diagnostics,
@@ -816,6 +817,9 @@ impl CWrenVm {
         })?;
 
         // 4. Build a temporary ObjFunction for serialization.
+        #[cfg(feature = "debug")]
+        debug::register_class_fields(debug_classes);
+
         let function = ObjFunction {
             arity: 0,
             upvalue_count: 0,

@@ -166,6 +166,13 @@ pub struct DebugLocal {
     pub end: u32,
 }
 
+/// Debug info for one class: its name and field names (by slot index).
+#[derive(Debug, Clone)]
+pub struct DebugClass {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
 // ── Attribute map (plain Rust, replaces ObjMap/ObjList arena objects) ────
 
 /// A single attribute group: `group → {key → [values]}`.

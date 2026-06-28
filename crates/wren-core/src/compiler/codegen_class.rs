@@ -106,6 +106,19 @@ impl Compiler<'_> {
             }
         }
 
+        #[cfg(feature = "debug")]
+        {
+            if crate::vm::debug::is_attached() {
+                if let Some(class_info) = self.enclosing_class.as_ref() {
+                    let fields = class_info.borrow().fields.clone();
+                    self.debug_classes.push(DebugClass {
+                        name: class.name.clone(),
+                        fields,
+                    });
+                }
+            }
+        }
+
         // End static fields scope
         self.end_scope();
 

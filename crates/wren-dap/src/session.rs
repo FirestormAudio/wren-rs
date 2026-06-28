@@ -62,27 +62,20 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints) -> 
                     })));
                 }
                 DriverCommand::Scopes { request } => {
-                    let frame_id = request["arguments"]["frameId"].as_i64().unwrap_or(0);
-                    write(&writer, &response_with_seq(&seq, &request, json!({
-                        "scopes": [{
-                            "name": "Locals",
-                            "variablesReference": frame_id + 1,
-                            "expensive": false,
-                        }],
-                    })));
+                    let frame_id = request["arguments"]["frameId"].as_i64().unwrap_or(0) as i32;
+                    let scopes = session.as_ref().map(|s| s.scopes(frame_id)).unwrap_or_default();
+                    let arr: Vec<Value> = scopes.iter().map(|sc| json!({
+                        "name": sc.name, "variablesReference": sc.var_ref, "expensive": false
+                    })).collect();
+                    write(&writer, &response_with_seq(&seq, &request, json!({ "scopes": arr })));
                 }
                 DriverCommand::Variables { request } => {
                     let reference = request["arguments"]["variablesReference"].as_i64().unwrap_or(0);
-                    let frame_index = (reference - 1) as i32;
-                    let locals = session.as_ref().map(|s| s.locals(frame_index)).unwrap_or_default();
-                    let vars: Vec<Value> = locals.iter().map(|l| json!({
-                        "name": l.name,
-                        "value": l.value,
-                        "variablesReference": 0,
+                    let vars = session.as_ref().map(|s| s.variables(reference)).unwrap_or_default();
+                    let arr: Vec<Value> = vars.iter().map(|v| json!({
+                        "name": v.name, "value": v.value, "variablesReference": v.var_ref
                     })).collect();
-                    write(&writer, &response_with_seq(&seq, &request, json!({
-                        "variables": vars,
-                    })));
+                    write(&writer, &response_with_seq(&seq, &request, json!({ "variables": arr })));
                 }
                 DriverCommand::Next { request } => {
                     write(&writer, &response_with_seq(&seq, &request, json!({})));

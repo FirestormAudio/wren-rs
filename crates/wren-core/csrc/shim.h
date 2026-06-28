@@ -115,8 +115,52 @@ const void* shimDebugFrameFn(ObjFiber* fiber, int index);
 // Byte offset of frame [index]'s current instruction within its bytecode, or -1.
 int shimDebugFrameIp(ObjFiber* fiber, int index);
 
-// Render the value in frame [index]'s local slot [slot] to a string. The result
-// points into a thread-local buffer valid until the next call on this thread.
+// Render an arbitrary Wren Value (passed as its opaque uint64_t handle) to a
+// string. The result points into a thread-local buffer valid until the next
+// call on this thread. The VM must be parked (not executing) while the handle
+// is used; Rust must never dereference the u64 directly.
+const char* shimDebugRenderValue(WrenVM* vm, uint64_t value);
+
+// Render the value in frame [index]'s local slot [slot] to a string. Delegates
+// to shimDebugRenderValue after bounds-checking. The result points into a
+// thread-local buffer valid until the next call on this thread.
 const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot);
+
+// Return the raw Value (as an opaque uint64_t handle) from frame [index]'s
+// local slot [slot]. Returns NULL_VAL if any argument is out of bounds.
+// The handle is valid only while the VM is parked.
+uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot);
+
+// ── Value-kind classification and structured expansion ─────────────────────
+//
+// Returns 0=leaf, 1=list, 2=map, 3=instance.
+int shimDebugValueKind(WrenVM* vm, uint64_t value);
+
+// List: element count and indexed element access.
+int      shimDebugListLen(uint64_t value);
+uint64_t shimDebugListAt(uint64_t value, int i);
+
+// Map: allocated capacity, live entry count, and per-slot access.
+// Entries with IS_UNDEFINED key are empty or tombstones and must be skipped.
+int      shimDebugMapCapacity(uint64_t value);
+int      shimDebugMapCount(uint64_t value);
+int      shimDebugMapEntryInUse(uint64_t value, int i);
+uint64_t shimDebugMapEntryKey(uint64_t value, int i);
+uint64_t shimDebugMapEntryValue(uint64_t value, int i);
+
+// Instance: class name, field count, and indexed field access.
+const char* shimDebugInstanceClassName(WrenVM* vm, uint64_t value);
+int         shimDebugInstanceFieldCount(uint64_t value);
+uint64_t    shimDebugInstanceFieldAt(uint64_t value, int i);
+
+// Number of module-level variables in the module bound to frame [index].
+int shimDebugModuleVarCount(ObjFiber* fiber, int index);
+
+// Name of module variable [i] in the module bound to frame [index], or "".
+const char* shimDebugModuleVarName(ObjFiber* fiber, int index, int i);
+
+// Value (opaque uint64_t handle) of module variable [i] in the module bound
+// to frame [index]. Returns NULL_VAL if any argument is out of bounds.
+uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i);
 
 #endif // SHIM_H

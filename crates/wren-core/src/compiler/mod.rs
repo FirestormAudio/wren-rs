@@ -99,6 +99,9 @@ pub struct Compiler<'src> {
     /// Currently-open locals: (name, slot, start_ip) awaiting a scope close.
     pub(crate) open_locals: Vec<(String, u8, u32)>,
 
+    /// Module-wide debug info for classes (accumulated across all classes, not swapped on push/pop).
+    pub(crate) debug_classes: Vec<DebugClass>,
+
     /// True if compiling inside a function/block body (where slot 0 holds closure/receiver)
     pub(crate) in_function: bool,
 
@@ -142,6 +145,7 @@ impl<'src> Compiler<'src> {
             source_spans: Vec::new(),
             debug_locals: Vec::new(),
             open_locals: Vec::new(),
+            debug_classes: Vec::new(),
             in_function: false,
             num_attributes: 0,
             attributes: None,
@@ -316,7 +320,7 @@ impl<'src> Compiler<'src> {
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<(Vec<Instruction>, Vec<Value>, Vec<Span>, Vec<DebugLocal>)> {
+    ) -> WrenResult<(Vec<Instruction>, Vec<Value>, Vec<Span>, Vec<DebugLocal>, Vec<DebugClass>)> {
         use wren_syntax::parser::parse;
 
         log::debug!("Starting compile, source length = {} bytes", source.len());
@@ -405,6 +409,7 @@ impl<'src> Compiler<'src> {
                 compiler.constants,
                 compiler.source_spans,
                 core::mem::take(&mut compiler.debug_locals),
+                core::mem::take(&mut compiler.debug_classes),
             ))
         }
     }

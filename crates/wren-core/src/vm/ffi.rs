@@ -314,6 +314,42 @@ extern "C" {
         index: c_int,
         slot: c_int,
     ) -> *const c_char;
+    /// Render an arbitrary Wren Value (opaque u64 handle) to a C string.
+    /// The handle is valid only while the VM is parked; Rust must not
+    /// dereference it. Result is a pointer into a thread-local C buffer.
+    pub fn shimDebugRenderValue(vm: *mut WrenVM, value: u64) -> *const c_char;
+    /// Read the raw Value (opaque u64 handle) from frame `index`'s local
+    /// slot `slot`. Returns NULL_VAL (NaN-tagged null) if out of bounds.
+    pub fn shimDebugSlotValue(fiber: *mut ObjFiber, index: c_int, slot: c_int) -> u64;
+    /// Classify a value: 0=leaf, 1=list, 2=map, 3=instance.
+    pub fn shimDebugValueKind(vm: *mut WrenVM, value: u64) -> c_int;
+    /// Number of elements in a list value.
+    pub fn shimDebugListLen(value: u64) -> c_int;
+    /// Element at index `i` in a list value (NULL_VAL if out of bounds).
+    pub fn shimDebugListAt(value: u64, i: c_int) -> u64;
+    /// Allocated slot count of a map value.
+    pub fn shimDebugMapCapacity(value: u64) -> c_int;
+    /// Live entry count of a map value.
+    pub fn shimDebugMapCount(value: u64) -> c_int;
+    /// Whether slot `i` of a map holds a live (non-undefined) entry.
+    pub fn shimDebugMapEntryInUse(value: u64, i: c_int) -> c_int;
+    /// Key at slot `i` of a map (caller must check `shimDebugMapEntryInUse` first).
+    pub fn shimDebugMapEntryKey(value: u64, i: c_int) -> u64;
+    /// Value at slot `i` of a map (caller must check `shimDebugMapEntryInUse` first).
+    pub fn shimDebugMapEntryValue(value: u64, i: c_int) -> u64;
+    /// Class name of an instance value (never NULL; "" if unknown).
+    pub fn shimDebugInstanceClassName(vm: *mut WrenVM, value: u64) -> *const c_char;
+    /// Number of instance fields (from the class's numFields).
+    pub fn shimDebugInstanceFieldCount(value: u64) -> c_int;
+    /// Field value at index `i` of an instance (NULL_VAL if out of bounds).
+    pub fn shimDebugInstanceFieldAt(value: u64, i: c_int) -> u64;
+    /// Number of module-level variables in the module bound to frame `index`.
+    pub fn shimDebugModuleVarCount(fiber: *mut ObjFiber, index: c_int) -> c_int;
+    /// Name of module variable `i` in the module bound to frame `index`, or "".
+    pub fn shimDebugModuleVarName(fiber: *mut ObjFiber, index: c_int, i: c_int) -> *const c_char;
+    /// Value (opaque u64 handle) of module variable `i` in the module bound
+    /// to frame `index`. Returns NULL_VAL if any argument is out of bounds.
+    pub fn shimDebugModuleVarValue(fiber: *mut ObjFiber, index: c_int, i: c_int) -> u64;
 }
 
 // ── Optional module bindings ───────────────────────────────────────────

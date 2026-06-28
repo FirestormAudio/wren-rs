@@ -67,9 +67,13 @@ Debug a Wren script directly in VS Code:
 2. Open a `.wren` file, set breakpoints in the gutter, and press **F5**
    (zero-config: the active file is launched automatically).
 
-Supported: line breakpoints, call stack, in-scope local variables, step
-over/into/out, continue, and program output.
+Supported: line breakpoints, call stack, step over/into/out, continue, and
+program output. Variable inspection covers both in-scope **locals** and
+**module-level variables** (two scopes per frame). Lists, maps, and instances
+are **expandable** in the variables tree — instance fields show their Wren
+source names (e.g. `_x`, `_y`); map entries appear in hash-table order.
 
 Current limitations (experimental): single-file `launch` only (no attach);
-local-variable inspection covers in-scope stack locals, not module-level
-top-level `var`s. Configure the adapter binary with the `wren.dap.path` setting.
+`evaluate`/watch expressions not yet supported (Phase 6); conditional
+breakpoints deferred. Configure the adapter binary with the `wren.dap.path`
+setting.

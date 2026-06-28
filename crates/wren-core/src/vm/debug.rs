@@ -9,12 +9,12 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
-use std::os::raw::c_uchar;
+use std::os::raw::{c_char, c_int, c_uchar};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use super::ffi::{self, ObjFiber, WrenVM};
-use crate::compiler::types::DebugLocal;
+use crate::compiler::types::{DebugClass, DebugLocal};
 
 /// A shared, mutable set of breakpoint lines. Cloneable: the hook holds one
 /// clone (read each line) and a controller (e.g. the DAP reader thread) holds
@@ -43,6 +43,8 @@ thread_local! {
     static HOOK: RefCell<Option<DebugHook>> = const { RefCell::new(None) };
     static DEBUG_INFO: RefCell<HashMap<usize, Vec<DebugLocal>>> =
         RefCell::new(HashMap::new());
+    static CLASS_FIELDS: RefCell<HashMap<String, Vec<String>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Register a function's (byte-offset) local debug info, keyed by its C `ObjFn*`.
@@ -50,6 +52,22 @@ pub(crate) fn register_debug_info(fn_ptr: usize, locals: Vec<DebugLocal>) {
     DEBUG_INFO.with(|d| {
         d.borrow_mut().insert(fn_ptr, locals);
     });
+}
+
+/// Register class field-name debug info (keyed by class name).
+pub(crate) fn register_class_fields(classes: Vec<DebugClass>) {
+    CLASS_FIELDS.with(|c| {
+        let mut map = c.borrow_mut();
+        for class in classes {
+            map.insert(class.name, class.fields);
+        }
+    });
+}
+
+/// Field names for a class, if registered.
+#[allow(dead_code)]
+pub(crate) fn class_fields(name: &str) -> Option<Vec<String>> {
+    CLASS_FIELDS.with(|c| c.borrow().get(name).cloned())
 }
 
 /// One call-stack frame captured at a pause.
@@ -61,13 +79,40 @@ pub struct FrameInfo {
     pub line: i32,
 }
 
-/// One local variable captured at a stop.
+/// A variable with a name, rendered value, and variablesReference.
+/// `var_ref == 0` means the variable is a leaf (not expandable).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalVar {
+pub struct Variable {
     /// The variable's source name.
     pub name: String,
     /// The variable's rendered value (e.g. `"10"`, `"true"`, `"null"`, `"[Foo]"`).
     pub value: String,
+    /// DAP variablesReference: 0 = leaf, >0 = expandable (filled in Task 4).
+    pub var_ref: i64,
+}
+
+/// A debug scope (e.g. "Locals" or "Module") with its variablesReference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    /// Human-readable scope name ("Locals", "Module", …).
+    pub name: String,
+    /// DAP variablesReference — pass to `variables()` to get the contents.
+    pub var_ref: i64,
+}
+
+/// Internal per-stop ref-table entry. Lives inside `DebugHook.ref_table`.
+enum RefTarget {
+    Locals { frame: i32 },
+    Module { frame: i32 },
+    Object { value: u64 },
+}
+
+/// Local copy of a ref-table target, used to drop the `&mut DebugHook`
+/// borrow before calling helpers that read C state (borrow discipline).
+enum Target {
+    Locals(i32),
+    Module(i32),
+    Object(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -85,7 +130,8 @@ struct StepMode {
 
 enum DebugCommand {
     StackTrace,
-    Locals { frame_index: i32 },
+    Scopes { frame_index: i32 },
+    Variables { var_ref: i64 },
     Continue,
     StepOver,
     StepIn,
@@ -95,7 +141,8 @@ enum DebugCommand {
 enum DebugEvent {
     Stopped { line: i32 },
     StackTrace(Vec<FrameInfo>),
-    Locals(Vec<LocalVar>),
+    Scopes(Vec<Scope>),
+    Variables(Vec<Variable>),
     Terminated,
 }
 
@@ -114,6 +161,11 @@ pub struct DebugHook {
     step: Option<StepMode>,
     cmd_rx: Receiver<DebugCommand>,
     event_tx: Sender<DebugEvent>,
+    /// Per-stop variablesReference table. Cleared and reset to 1 at the
+    /// start of each pause so cached Value handles (valid only while parked)
+    /// are never reused across stops.
+    ref_table: HashMap<i64, RefTarget>,
+    next_ref: i64,
 }
 
 /// Controller side of a debug session. Lives on the driver thread.
@@ -142,6 +194,8 @@ impl DebugSession {
                 step: None,
                 cmd_rx,
                 event_tx,
+                ref_table: HashMap::new(),
+                next_ref: 1,
             },
         )
     }
@@ -164,11 +218,22 @@ impl DebugSession {
         }
     }
 
-    /// Local variables in scope at `frame_index` (0 = innermost). Valid while stopped.
-    pub fn locals(&self, frame_index: i32) -> Vec<LocalVar> {
-        let _ = self.cmd_tx.send(DebugCommand::Locals { frame_index });
+    /// Scopes available at `frame_index` (0 = innermost). Returns [Locals, Module].
+    /// Valid while stopped.
+    pub fn scopes(&self, frame_index: i32) -> Vec<Scope> {
+        let _ = self.cmd_tx.send(DebugCommand::Scopes { frame_index });
         match self.event_rx.recv() {
-            Ok(DebugEvent::Locals(v)) => v,
+            Ok(DebugEvent::Scopes(s)) => s,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Variables under the given `var_ref` (obtained from a prior `scopes` call).
+    /// Valid while stopped.
+    pub fn variables(&self, var_ref: i64) -> Vec<Variable> {
+        let _ = self.cmd_tx.send(DebugCommand::Variables { var_ref });
+        match self.event_rx.recv() {
+            Ok(DebugEvent::Variables(v)) => v,
             _ => Vec::new(),
         }
     }
@@ -237,6 +302,10 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         }
         hook.step = None; // any stop clears an in-progress step
 
+        // Reset the variablesReference table — handles are only valid for this stop.
+        hook.ref_table.clear();
+        hook.next_ref = 1;
+
         // Pause: notify the controller and service commands until resumed.
         let _ = hook.event_tx.send(DebugEvent::Stopped { line });
         loop {
@@ -245,9 +314,13 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
                     let frames = collect_frames(fiber);
                     let _ = hook.event_tx.send(DebugEvent::StackTrace(frames));
                 }
-                Ok(DebugCommand::Locals { frame_index }) => {
-                    let locals = collect_locals(vm, fiber, frame_index);
-                    let _ = hook.event_tx.send(DebugEvent::Locals(locals));
+                Ok(DebugCommand::Scopes { frame_index }) => {
+                    let scopes = build_scopes(hook, frame_index);
+                    let _ = hook.event_tx.send(DebugEvent::Scopes(scopes));
+                }
+                Ok(DebugCommand::Variables { var_ref }) => {
+                    let vars = build_variables(vm, fiber, hook, var_ref);
+                    let _ = hook.event_tx.send(DebugEvent::Variables(vars));
                 }
                 Ok(DebugCommand::StepOver) => {
                     hook.step = Some(StepMode { kind: StepKind::Over, start_depth: depth });
@@ -304,22 +377,159 @@ pub fn uninstall() {
     // reuse an address. Clearing on detach prevents stale entries from
     // mislabeling a future session's locals.
     DEBUG_INFO.with(|d| d.borrow_mut().clear());
+    CLASS_FIELDS.with(|c| c.borrow_mut().clear());
 }
 
-/// Collect in-scope locals for `frame_index` (0 = innermost). VM-thread only.
-fn collect_locals(vm: *mut WrenVM, fiber: *mut ObjFiber, frame_index: i32) -> Vec<LocalVar> {
+// ── Ref-table helpers ──────────────────────────────────────────────────────
+
+/// Allocate a new variablesReference in the hook's per-stop table.
+fn alloc_ref(hook: &mut DebugHook, target: RefTarget) -> i64 {
+    let r = hook.next_ref;
+    hook.next_ref += 1;
+    hook.ref_table.insert(r, target);
+    r
+}
+
+/// Build the two standard scopes for a frame: Locals and Module.
+fn build_scopes(hook: &mut DebugHook, frame: i32) -> Vec<Scope> {
+    vec![
+        Scope {
+            name: "Locals".into(),
+            var_ref: alloc_ref(hook, RefTarget::Locals { frame }),
+        },
+        Scope {
+            name: "Module".into(),
+            var_ref: alloc_ref(hook, RefTarget::Module { frame }),
+        },
+    ]
+}
+
+/// Look up the ref target (copying the small enum to drop the `hook` borrow),
+/// then delegate to the appropriate helper.
+fn build_variables(
+    vm: *mut WrenVM,
+    fiber: *mut ObjFiber,
+    hook: &mut DebugHook,
+    var_ref: i64,
+) -> Vec<Variable> {
+    // Copy the target out so the borrow on hook.ref_table ends here.
+    let target = match hook.ref_table.get(&var_ref) {
+        Some(RefTarget::Locals { frame }) => Target::Locals(*frame),
+        Some(RefTarget::Module { frame }) => Target::Module(*frame),
+        Some(RefTarget::Object { value }) => Target::Object(*value),
+        None => return Vec::new(),
+    };
+    // hook borrow is now gone — safe to mutate hook via helpers.
+    match target {
+        Target::Locals(frame) => locals_of(vm, fiber, hook, frame),
+        Target::Module(frame) => module_of(vm, fiber, hook, frame),
+        Target::Object(value) => object_children(vm, hook, value),
+    }
+}
+
+/// Decide a value's variablesReference: allocates an `Object` ref when the
+/// value is expandable (list/map/instance with children), returns 0 otherwise.
+fn value_ref(vm: *mut WrenVM, hook: &mut DebugHook, value: u64) -> i64 {
+    let kind = unsafe { ffi::shimDebugValueKind(vm, value) };
+    let has_children = match kind {
+        1 => (unsafe { ffi::shimDebugListLen(value) }) > 0,
+        2 => (unsafe { ffi::shimDebugMapCount(value) }) > 0,
+        3 => (unsafe { ffi::shimDebugInstanceFieldCount(value) }) > 0,
+        _ => false,
+    };
+    if has_children { alloc_ref(hook, RefTarget::Object { value }) } else { 0 }
+}
+
+/// Enumerate the children of an expandable value (list, map, or instance).
+///
+/// Two-pass: gather `(name, child_value)` pairs from pure C reads first,
+/// then allocate refs (mutating `hook`) in a second pass.
+fn object_children(vm: *mut WrenVM, hook: &mut DebugHook, value: u64) -> Vec<Variable> {
+    let kind = unsafe { ffi::shimDebugValueKind(vm, value) };
+    // Pass 1: pure C reads — no hook mutation.
+    let mut pairs: Vec<(String, u64)> = Vec::new();
+    match kind {
+        1 => {
+            // List: elements indexed as [0], [1], …
+            let n = unsafe { ffi::shimDebugListLen(value) };
+            for i in 0..n {
+                let cv = unsafe { ffi::shimDebugListAt(value, i) };
+                pairs.push((format!("[{i}]"), cv));
+            }
+        }
+        2 => {
+            // Map: skip empty/tombstone slots (IS_UNDEFINED key).
+            let cap = unsafe { ffi::shimDebugMapCapacity(value) };
+            for i in 0..cap {
+                if unsafe { ffi::shimDebugMapEntryInUse(value, i) } != 0 {
+                    let k = unsafe { ffi::shimDebugMapEntryKey(value, i) };
+                    let v = unsafe { ffi::shimDebugMapEntryValue(value, i) };
+                    let key_s = cstr(unsafe { ffi::shimDebugRenderValue(vm, k) });
+                    pairs.push((key_s, v));
+                }
+            }
+        }
+        3 => {
+            // Instance: named fields from CLASS_FIELDS registry.
+            //
+            // The C VM lays out instance fields with INHERITED fields at the
+            // LOW indices and the subclass's OWN fields at the HIGH indices
+            // (each class's field indices are shifted up by superclass->numFields
+            // in wrenBindMethodCode). CLASS_FIELDS only holds the subclass's OWN
+            // field names (indexed from 0), so we must offset into names by the
+            // count of inherited slots.
+            let class = cstr(unsafe { ffi::shimDebugInstanceClassName(vm, value) });
+            let names = class_fields(&class).unwrap_or_default();
+            let n = unsafe { ffi::shimDebugInstanceFieldCount(value) };
+            let inherited = (n as usize).saturating_sub(names.len());
+            for i in 0..n {
+                let name = if (i as usize) < inherited {
+                    format!("field {i}")
+                } else {
+                    names
+                        .get(i as usize - inherited)
+                        .cloned()
+                        .unwrap_or_else(|| format!("field {i}"))
+                };
+                let cv = unsafe { ffi::shimDebugInstanceFieldAt(value, i) };
+                pairs.push((name, cv));
+            }
+        }
+        _ => {}
+    }
+    // Pass 2: render + allocate refs (mutates hook).
+    pairs
+        .into_iter()
+        .map(|(name, cv)| {
+            let rendered = cstr(unsafe { ffi::shimDebugRenderValue(vm, cv) });
+            let child_ref = value_ref(vm, hook, cv);
+            Variable { name, value: rendered, var_ref: child_ref }
+        })
+        .collect()
+}
+
+/// Locals in scope at `frame_index` (0 = innermost), rendered as `Variable`s.
+/// Two-pass: gather `(name, value_u64)` pairs (pure C reads), then render +
+/// allocate refs (may mutate `hook`).
+fn locals_of(
+    vm: *mut WrenVM,
+    fiber: *mut ObjFiber,
+    hook: &mut DebugHook,
+    frame_index: i32,
+) -> Vec<Variable> {
     let count = unsafe { ffi::shimDebugFrameCount(fiber) };
     if frame_index < 0 || frame_index >= count {
         return Vec::new();
     }
-    let raw = count - 1 - frame_index; // display index -> raw C frame index
+    let raw = count - 1 - frame_index; // display index → raw C frame index
     let fn_ptr = unsafe { ffi::shimDebugFrameFn(fiber, raw) } as usize;
     let ip = unsafe { ffi::shimDebugFrameIp(fiber, raw) };
     if fn_ptr == 0 || ip < 0 {
         return Vec::new();
     }
     let ip = ip as u32;
-    DEBUG_INFO.with(|d| {
+    // Pass 1: gather (name, value_u64) from pure C reads.
+    let pairs: Vec<(String, u64)> = DEBUG_INFO.with(|d| {
         let map = d.borrow();
         let Some(locals) = map.get(&fn_ptr) else {
             return Vec::new();
@@ -328,23 +538,62 @@ fn collect_locals(vm: *mut WrenVM, fiber: *mut ObjFiber, frame_index: i32) -> Ve
             .iter()
             .filter(|l| ip >= l.start && ip < l.end)
             .map(|l| {
-                let ptr = unsafe {
-                    ffi::shimDebugRenderSlot(vm, fiber, raw, l.slot as std::os::raw::c_int)
-                };
-                let value = if ptr.is_null() {
-                    String::new()
-                } else {
-                    unsafe { CStr::from_ptr(ptr) }
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                LocalVar {
-                    name: l.name.clone(),
-                    value,
-                }
+                let value = unsafe { ffi::shimDebugSlotValue(fiber, raw, l.slot as c_int) };
+                (l.name.clone(), value)
             })
             .collect()
-    })
+    });
+    // Pass 2: render + allocate refs (may mutate hook).
+    pairs
+        .into_iter()
+        .map(|(name, value)| {
+            let s = unsafe { ffi::shimDebugRenderValue(vm, value) };
+            let var_ref = value_ref(vm, hook, value);
+            Variable { name, value: cstr(s), var_ref }
+        })
+        .collect()
+}
+
+/// Module-level variables for the module bound to `frame_index`.
+/// Two-pass: gather `(name, value_u64)` pairs (pure C reads), then render +
+/// allocate refs (may mutate `hook`).
+fn module_of(
+    vm: *mut WrenVM,
+    fiber: *mut ObjFiber,
+    hook: &mut DebugHook,
+    frame_index: i32,
+) -> Vec<Variable> {
+    let count = unsafe { ffi::shimDebugFrameCount(fiber) };
+    if frame_index < 0 || frame_index >= count {
+        return Vec::new();
+    }
+    let raw = count - 1 - frame_index;
+    let n = unsafe { ffi::shimDebugModuleVarCount(fiber, raw) };
+    // Pass 1: gather (name, value_u64) from pure C reads.
+    let pairs: Vec<(String, u64)> = (0..n)
+        .map(|i| {
+            let name = unsafe { ffi::shimDebugModuleVarName(fiber, raw, i) };
+            let value = unsafe { ffi::shimDebugModuleVarValue(fiber, raw, i) };
+            (cstr(name), value)
+        })
+        .collect();
+    // Pass 2: render + allocate refs (may mutate hook).
+    pairs
+        .into_iter()
+        .map(|(name, value)| {
+            let s = unsafe { ffi::shimDebugRenderValue(vm, value) };
+            let var_ref = value_ref(vm, hook, value);
+            Variable { name, value: cstr(s), var_ref }
+        })
+        .collect()
+}
+
+/// Copy a C string pointer into an owned `String`. Returns `""` on null.
+fn cstr(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
 }
 
 /// Snapshot all frames of `fiber`, top frame first. Must run on the VM thread.
@@ -553,7 +802,9 @@ System.print(\"after\")
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(3));
-        let locals = session.locals(0);
+        let scopes = session.scopes(0);
+        let locals_ref = scopes[0].var_ref;
+        let locals = session.variables(locals_ref);
         let names: Vec<&str> = locals.iter().map(|l| l.name.as_str()).collect();
         assert!(names.contains(&"a"), "expected `a` in scope, got {names:?}");
         assert!(!names.contains(&"b"), "`b` must not be in scope, got {names:?}");
@@ -610,6 +861,179 @@ Foo.bar()
         let frames = session.stack_trace();
         assert!(frames.len() >= 2, "expected >=2 frames, got {frames:?}");
         assert_eq!(frames[0].line, 3, "top frame should be at the breakpoint line");
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn expands_list_map_and_instance() {
+        use std::collections::HashSet;
+        // Line map (1-indexed):
+        //  1  class Point {
+        //  2    construct new(x, y) {
+        //  3      _x = x
+        //  4      _y = y
+        //  5    }
+        //  6  }
+        //  7  {
+        //  8    var list = [10, 20]
+        //  9    var p = Point.new(1, 2)
+        // 10    System.print(list)
+        // 11  }
+        let src = "\
+class Point {
+  construct new(x, y) {
+    _x = x
+    _y = y
+  }
+}
+{
+  var list = [10, 20]
+  var p = Point.new(1, 2)
+  System.print(list)
+}
+";
+        // Breakpoint at the System.print line (line 10), list+p in scope.
+        let (session, hook) = DebugSession::new(HashSet::from([10]));
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        assert_eq!(session.wait_stopped(), Some(10));
+        let locals = session.variables(session.scopes(0)[0].var_ref);
+
+        let list = locals.iter().find(|v| v.name == "list").expect("list local");
+        assert!(list.var_ref > 0, "list should be expandable");
+        let elems = session.variables(list.var_ref);
+        assert_eq!(
+            elems.iter().map(|e| e.value.as_str()).collect::<Vec<_>>(),
+            vec!["10", "20"]
+        );
+
+        let p = locals.iter().find(|v| v.name == "p").expect("p local");
+        assert!(p.var_ref > 0, "instance should be expandable");
+        let fields = session.variables(p.var_ref);
+        assert!(fields.iter().any(|f| f.name == "_x" && f.value == "1"), "fields: {fields:?}");
+        assert!(fields.iter().any(|f| f.name == "_y" && f.value == "2"), "fields: {fields:?}");
+
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn instance_fields_correctly_labeled_with_inherited_fields() {
+        use std::collections::HashSet;
+        // Animal has 1 field (_name, index 0).
+        // Dog inherits Animal and adds _breed (index 1).
+        // The C VM lays out Dog fields as: [0]=_name (inherited), [1]=_breed (own).
+        // CLASS_FIELDS["Dog"] = ["_breed"] (own fields only, indexed from 0).
+        // Before the fix: names.get(0)=>"_breed" paired with fields[0]=_name value,
+        //                 names.get(1)=>None => "field 1" paired with fields[1]=_breed value.
+        // After the fix:  inherited=2-1=1, so fields[0] => "field 0",
+        //                 fields[1] => names[0] = "_breed".
+        //
+        // Line map (1-indexed):
+        //  1  class Animal {
+        //  2    construct new(name) {
+        //  3      _name = name
+        //  4    }
+        //  5  }
+        //  6  class Dog is Animal {
+        //  7    construct new(name, breed) {
+        //  8      super(name)
+        //  9      _breed = breed
+        // 10    }
+        // 11  }
+        // 12  {
+        // 13    var d = Dog.new("Rex", "Lab")
+        // 14    System.print(d)
+        // 15  }
+        let src = "\
+class Animal {
+  construct new(name) {
+    _name = name
+  }
+}
+class Dog is Animal {
+  construct new(name, breed) {
+    super(name)
+    _breed = breed
+  }
+}
+{
+  var d = Dog.new(\"Rex\", \"Lab\")
+  System.print(d)
+}
+";
+        // Breakpoint at System.print(d) line (line 14), d in scope.
+        let (session, hook) = DebugSession::new(HashSet::from([14]));
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        assert_eq!(session.wait_stopped(), Some(14));
+        let locals = session.variables(session.scopes(0)[0].var_ref);
+
+        let d = locals.iter().find(|v| v.name == "d").expect("d local");
+        assert!(d.var_ref > 0, "Dog instance should be expandable");
+        let fields = session.variables(d.var_ref);
+
+        // After the fix: own field _breed must be labelled "_breed" with value "Lab".
+        assert!(
+            fields.iter().any(|f| f.name == "_breed" && f.value == "\"Lab\""),
+            "own field _breed must be labelled correctly; fields: {fields:?}"
+        );
+
+        // After the fix: the inherited slot (index 0) must NOT be labelled "_breed"
+        // (pre-fix it would be mislabelled as "_breed" with value "\"Rex\"").
+        assert!(
+            !fields.iter().any(|f| f.name == "_breed" && f.value == "\"Rex\""),
+            "inherited slot must not be mislabelled as _breed; fields: {fields:?}"
+        );
+
+        // The inherited slot should be shown with the generic "field 0" label.
+        assert!(
+            fields.iter().any(|f| f.name == "field 0"),
+            "inherited slot should be labelled 'field 0'; fields: {fields:?}"
+        );
+
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn scopes_list_locals_and_module() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        // Module var `g`, a block with local `a`; breakpoint inside the block.
+        let src = "var g = 7\n{\n  var a = 1\n  System.print(a)\n}\n";
+        let (session, hook) = DebugSession::new(HashSet::from([4]));
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        assert_eq!(session.wait_stopped(), Some(4));
+        let scopes = session.scopes(0);
+        let names: Vec<&str> = scopes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Locals", "Module"]);
+
+        let locals_ref = scopes[0].var_ref;
+        let locals = session.variables(locals_ref);
+        assert!(locals.iter().any(|v| v.name == "a" && v.value == "1"));
+
+        let module_ref = scopes[1].var_ref;
+        let module = session.variables(module_ref);
+        assert!(module.iter().any(|v| v.name == "g" && v.value == "7"));
+
         session.resume();
         assert!(handle.join().unwrap());
     }

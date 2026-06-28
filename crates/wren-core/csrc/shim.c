@@ -443,22 +443,10 @@ int shimDebugFrameIp(ObjFiber* fiber, int index)
     return (int)(frame->ip - frame->closure->fn->code.data);
 }
 
-const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot)
+const char* shimDebugRenderValue(WrenVM* vm, uint64_t value)
 {
     static _Thread_local char buf[256];
-    if (fiber == NULL || index < 0 || index >= fiber->numFrames)
-    {
-        buf[0] = '\0';
-        return buf;
-    }
-    CallFrame* frame = &fiber->frames[index];
-    ObjFn* fn = frame->closure->fn;
-    if (slot < 0 || slot >= fn->maxSlots)
-    {
-        buf[0] = '\0';
-        return buf;
-    }
-    Value v = frame->stackStart[slot];
+    Value v = (Value)value;
     if (IS_NULL(v))        snprintf(buf, sizeof buf, "null");
     else if (IS_BOOL(v))   snprintf(buf, sizeof buf, "%s", (v == TRUE_VAL) ? "true" : "false");
     else if (IS_NUM(v))    snprintf(buf, sizeof buf, "%.14g", AS_NUM(v));
@@ -470,4 +458,118 @@ const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot
         snprintf(buf, sizeof buf, "[%s]", name);
     }
     return buf;
+}
+
+const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot)
+{
+    static _Thread_local char empty[1];
+    empty[0] = '\0';
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return empty;
+    CallFrame* frame = &fiber->frames[index];
+    ObjFn* fn = frame->closure->fn;
+    if (slot < 0 || slot >= fn->maxSlots) return empty;
+    return shimDebugRenderValue(vm, (uint64_t)frame->stackStart[slot]);
+}
+
+uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;
+    CallFrame* frame = &fiber->frames[index];
+    ObjFn* fn = frame->closure->fn;
+    if (slot < 0 || slot >= fn->maxSlots) return (uint64_t)NULL_VAL;
+    return (uint64_t)frame->stackStart[slot];
+}
+
+// ── Value-kind + structured expansion ─────────────────────────────────────
+
+// 0=leaf, 1=list, 2=map, 3=instance
+int shimDebugValueKind(WrenVM* vm, uint64_t value)
+{
+    Value v = (Value)value;
+    if (IS_LIST(v))     return 1;
+    if (IS_MAP(v))      return 2;
+    if (IS_INSTANCE(v)) return 3;
+    (void)vm;
+    return 0;
+}
+
+int shimDebugListLen(uint64_t value)
+{
+    return (int)AS_LIST((Value)value)->elements.count;
+}
+
+uint64_t shimDebugListAt(uint64_t value, int i)
+{
+    ObjList* list = AS_LIST((Value)value);
+    if (i < 0 || i >= (int)list->elements.count) return (uint64_t)NULL_VAL;
+    return (uint64_t)list->elements.data[i];
+}
+
+int shimDebugMapCapacity(uint64_t value)
+{
+    return (int)AS_MAP((Value)value)->capacity;
+}
+
+int shimDebugMapCount(uint64_t value)
+{
+    return (int)AS_MAP((Value)value)->count;
+}
+
+int shimDebugMapEntryInUse(uint64_t value, int i)
+{
+    ObjMap* map = AS_MAP((Value)value);
+    if (i < 0 || i >= (int)map->capacity) return 0;
+    return IS_UNDEFINED(map->entries[i].key) ? 0 : 1;
+}
+
+uint64_t shimDebugMapEntryKey(uint64_t value, int i)
+{
+    return (uint64_t)AS_MAP((Value)value)->entries[i].key;
+}
+
+uint64_t shimDebugMapEntryValue(uint64_t value, int i)
+{
+    return (uint64_t)AS_MAP((Value)value)->entries[i].value;
+}
+
+const char* shimDebugInstanceClassName(WrenVM* vm, uint64_t value)
+{
+    ObjClass* cls = wrenGetClass(vm, (Value)value);
+    return (cls != NULL && cls->name != NULL) ? cls->name->value : "";
+}
+
+int shimDebugInstanceFieldCount(uint64_t value)
+{
+    return AS_INSTANCE((Value)value)->obj.classObj->numFields;
+}
+
+uint64_t shimDebugInstanceFieldAt(uint64_t value, int i)
+{
+    ObjInstance* inst = AS_INSTANCE((Value)value);
+    if (i < 0 || i >= inst->obj.classObj->numFields) return (uint64_t)NULL_VAL;
+    return (uint64_t)inst->fields[i];
+}
+
+int shimDebugModuleVarCount(ObjFiber* fiber, int index)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return 0;
+    ObjModule* module = fiber->frames[index].closure->fn->module;
+    return module == NULL ? 0 : (int)module->variables.count;
+}
+
+const char* shimDebugModuleVarName(ObjFiber* fiber, int index, int i)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return "";
+    ObjModule* module = fiber->frames[index].closure->fn->module;
+    if (module == NULL || i < 0 || i >= (int)module->variableNames.count) return "";
+    ObjString* name = module->variableNames.data[i];
+    return name == NULL ? "" : name->value;
+}
+
+uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;
+    ObjModule* module = fiber->frames[index].closure->fn->module;
+    if (module == NULL || i < 0 || i >= (int)module->variables.count) return (uint64_t)NULL_VAL;
+    return (uint64_t)module->variables.data[i];
 }

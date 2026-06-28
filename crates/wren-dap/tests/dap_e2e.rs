@@ -326,3 +326,169 @@ fn disconnect_while_paused_terminates_cleanly() {
     // disconnect-while-paused unpark path is broken.
     server.join().unwrap();
 }
+
+/// End-to-end test for expandable structured variables and the Module scope.
+///
+/// Fixture (`expand_structured.wren`, line map):
+///  1  class Point {
+///  2    construct new(x, y) {
+///  3      _x = x
+///  4      _y = y
+///  5    }
+///  6  }
+///  7  {
+///  8    var list = [10, 20]
+///  9    var p = Point.new(1, 2)
+/// 10    System.print(list)     ← breakpoint
+/// 11  }
+///
+/// Asserts (over the DAP wire):
+///  - scopes(frame 0) returns exactly ["Locals", "Module"]
+///  - variables(locals_ref) contains `list` (variablesReference > 0) and
+///    `p` (variablesReference > 0)
+///  - variables(list_ref) elements are ["10", "20"]
+///  - variables(p_ref) fields include _x="1" and _y="2"
+#[test]
+#[allow(unused_assignments)] // list_var_ref/p_var_ref: 0 is a safe default; real values set before each use
+fn dap_expands_structured_variables() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("expand_structured.wren");
+
+    // Send initialize → setBreakpoints (line 10) → configurationDone → launch
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":10}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+
+    // var_refs captured from the locals response and forwarded to expansion requests
+    let mut list_var_ref: i64 = 0;
+    let mut p_var_ref: i64 = 0;
+
+    // Assertions witnessed
+    let mut found_two_scopes = false;
+    let mut found_list_elems = false;
+    let mut found_p_fields = false;
+
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        // Stopped → request the call stack
+        if m["event"] == "stopped" {
+            client.write_all(&frame(serde_json::json!({
+                "seq":10,"type":"request","command":"stackTrace",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+
+        // stackTrace response → request scopes for the top frame
+        if m["command"] == "stackTrace" && m["type"] == "response" {
+            let frames = m["body"]["stackFrames"].as_array().unwrap();
+            assert!(!frames.is_empty(), "expected at least one stack frame");
+            let frame_id = frames[0]["id"].as_i64().unwrap();
+            client.write_all(&frame(serde_json::json!({
+                "seq":11,"type":"request","command":"scopes",
+                "arguments":{"frameId":frame_id}
+            }))).unwrap();
+        }
+
+        // scopes response → assert Locals + Module, then request locals
+        if m["command"] == "scopes" && m["type"] == "response" {
+            let scopes = m["body"]["scopes"].as_array().unwrap();
+            assert_eq!(
+                scopes.len(), 2,
+                "expected exactly 2 scopes (Locals + Module), got {:?}",
+                scopes.iter().map(|s| &s["name"]).collect::<Vec<_>>()
+            );
+            assert_eq!(scopes[0]["name"], "Locals", "first scope should be Locals");
+            assert_eq!(scopes[1]["name"], "Module", "second scope should be Module");
+            found_two_scopes = true;
+
+            let locals_ref = scopes[0]["variablesReference"].as_i64().unwrap();
+            assert!(locals_ref > 0, "Locals scope must have a positive variablesReference");
+            // seq 12 → locals
+            client.write_all(&frame(serde_json::json!({
+                "seq":12,"type":"request","command":"variables",
+                "arguments":{"variablesReference":locals_ref}
+            }))).unwrap();
+        }
+
+        // variables responses — distinguished by request_seq
+        if m["command"] == "variables" && m["type"] == "response" {
+            let req_seq = m["request_seq"].as_i64().unwrap_or(0);
+            let vars = m["body"]["variables"].as_array().unwrap();
+
+            match req_seq {
+                12 => {
+                    // Locals: find `list` and `p`, both must be expandable
+                    let list_var = vars
+                        .iter()
+                        .find(|v| v["name"] == "list")
+                        .expect("expected `list` in local variables");
+                    list_var_ref = list_var["variablesReference"].as_i64().unwrap();
+                    assert!(list_var_ref > 0, "list must be expandable (variablesReference > 0)");
+
+                    let p_var = vars
+                        .iter()
+                        .find(|v| v["name"] == "p")
+                        .expect("expected `p` in local variables");
+                    p_var_ref = p_var["variablesReference"].as_i64().unwrap();
+                    assert!(p_var_ref > 0, "p must be expandable (variablesReference > 0)");
+
+                    // seq 13 → expand list
+                    client.write_all(&frame(serde_json::json!({
+                        "seq":13,"type":"request","command":"variables",
+                        "arguments":{"variablesReference":list_var_ref}
+                    }))).unwrap();
+                }
+                13 => {
+                    // List elements: [10, 20]
+                    let values: Vec<&str> =
+                        vars.iter().map(|v| v["value"].as_str().unwrap_or("")).collect();
+                    assert_eq!(values, vec!["10", "20"], "list elements mismatch: {values:?}");
+                    found_list_elems = true;
+
+                    // seq 14 → expand instance p
+                    client.write_all(&frame(serde_json::json!({
+                        "seq":14,"type":"request","command":"variables",
+                        "arguments":{"variablesReference":p_var_ref}
+                    }))).unwrap();
+                }
+                14 => {
+                    // Instance fields: _x=1, _y=2 (leading underscore is part of the name)
+                    assert!(
+                        vars.iter().any(|v| v["name"] == "_x" && v["value"] == "1"),
+                        "expected field _x=\"1\", got: {vars:?}"
+                    );
+                    assert!(
+                        vars.iter().any(|v| v["name"] == "_y" && v["value"] == "2"),
+                        "expected field _y=\"2\", got: {vars:?}"
+                    );
+                    found_p_fields = true;
+
+                    // Done — continue to termination
+                    client.write_all(&frame(serde_json::json!({
+                        "seq":15,"type":"request","command":"continue",
+                        "arguments":{"threadId":1}
+                    }))).unwrap();
+                }
+                _ => {}
+            }
+        }
+
+        if m["event"] == "terminated" {
+            break;
+        }
+    }
+
+    assert!(found_two_scopes, "should have seen two scopes: Locals + Module");
+    assert!(found_list_elems, "list elements [10, 20] were not confirmed");
+    assert!(found_p_fields, "instance fields _x=1, _y=2 were not confirmed");
+
+    to_server.close();
+    server.join().unwrap();
+}
