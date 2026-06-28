@@ -80,6 +80,18 @@ results are expandable just like variables. Limits: method/getter calls,
 ranges, and assignment are not supported (they report an error inline);
 evaluation is read-only with no side effects.
 
+**Conditional breakpoints**: right-click a breakpoint in the gutter and add a
+condition (e.g. `i == 2`); the program only stops when the expression is truthy.
+A condition that errors at runtime warns once in the Debug Console and does not
+stop again for that line.
+
+**Logpoints**: set a log message (e.g. `x={x}`) instead of a condition;
+`{expr}` placeholders are evaluated and the result is printed to the Debug
+Console without stopping the program.
+
+**Pause**: use the pause button (or the Command Palette's "Debug: Pause") to
+interrupt a running program at the next source line.
+
 Current limitations (experimental): single-file `launch` only (no attach);
-conditional breakpoints deferred. Configure the adapter binary with the
-`wren.dap.path` setting.
+`hitCondition` and exception breakpoints are not yet supported. Configure the
+adapter binary with the `wren.dap.path` setting.

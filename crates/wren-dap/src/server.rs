@@ -1,11 +1,10 @@
 //! DAP server: reads requests, answers stateless ones, forwards the rest.
 
-use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use wren_core::vm::Breakpoints;
+use wren_core::vm::{BreakpointSpec, Breakpoints, Pause};
 
 use crate::protocol::{event, req_command, response_with_seq, Seq};
 use crate::session::{spawn_driver, DriverCommand};
@@ -23,8 +22,9 @@ pub fn write(writer: &Writer, message: &Value) {
 pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
     let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
     let seq = Arc::new(Seq::new());
-    let breakpoints = Breakpoints::new(HashSet::new());
-    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone());
+    let breakpoints = Breakpoints::new(std::collections::HashSet::new());
+    let pause = Pause::new();
+    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone());
 
     loop {
         let message = match crate::codec::read_message(&mut reader) {
@@ -42,7 +42,9 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             "initialize" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({
                     "supportsConfigurationDoneRequest": true,
-                    "supportsEvaluateForHovers": true
+                    "supportsEvaluateForHovers": true,
+                    "supportsConditionalBreakpoints": true,
+                    "supportsLogPoints": true,
                 })));
                 write(&writer, &event(&seq, "initialized", Value::Null));
             }
@@ -56,14 +58,24 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             }
             "setBreakpoints" => {
                 let args = &message["arguments"];
-                let lines: Vec<i64> = args["breakpoints"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|b| b["line"].as_i64()).collect())
+                let specs = args["breakpoints"].as_array().map(|a| a.iter().filter_map(|b| {
+                    let line = b["line"].as_i64()? as i32;
+                    let spec = if let Some(log) = b["logMessage"].as_str() {
+                        BreakpointSpec::with_log(log)
+                    } else if let Some(cond) = b["condition"].as_str().filter(|c| !c.is_empty()) {
+                        BreakpointSpec::with_condition(cond)
+                    } else {
+                        BreakpointSpec::plain()
+                    };
+                    Some((line, spec))
+                }).collect()).unwrap_or_default();
+                let verified: Vec<Value> = args["breakpoints"].as_array()
+                    .map(|a| a.iter().filter_map(|b| {
+                        let line = b["line"].as_i64()?;
+                        Some(json!({"verified": true, "line": line}))
+                    }).collect())
                     .unwrap_or_default();
-                breakpoints.set(lines.iter().map(|l| *l as i32).collect());
-                let verified: Vec<Value> = lines.iter()
-                    .map(|l| json!({"verified": true, "line": l}))
-                    .collect();
+                breakpoints.set(specs);
                 write(&writer, &response_with_seq(&seq, &message, json!({"breakpoints": verified})));
             }
             "launch" => {
@@ -81,6 +93,10 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             "stepOut" => { let _ = driver.send(DriverCommand::StepOut { request: message.clone() }); }
             "continue" => {
                 let _ = driver.send(DriverCommand::Continue { request: message.clone() });
+            }
+            "pause" => {
+                pause.request();
+                write(&writer, &response_with_seq(&seq, &message, json!({})));
             }
             "disconnect" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));

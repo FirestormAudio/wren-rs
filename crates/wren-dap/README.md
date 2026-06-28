@@ -11,8 +11,7 @@ structured values (lists, maps, instances) are expandable with named fields
 is available in the watch panel and on hover. Communicates over stdio using
 DAP's `Content-Length` framing.
 
-Status: experimental MVP. Single-file `launch` only (no `attach` or conditional
-breakpoints yet).
+Status: experimental MVP. Single-file `launch` only (no `attach`).
 
 ## Status / Limitations
 
@@ -31,7 +30,16 @@ breakpoints yet).
   expandable just like variables.
   **Limits:** method/getter calls, ranges (`..`, `...`), and assignment are not
   supported and report an error inline. Evaluation is read-only; no side effects.
+- **Conditional breakpoints** (`supportsConditionalBreakpoints: true`): add a
+  condition expression (e.g. `i == 2`) to a breakpoint; the VM only stops when
+  the expression is truthy. A condition that errors at runtime warns once via an
+  `output` event and does not stop again for that line.
+- **Logpoints** (`supportsLogPoints: true`): set a `logMessage` (e.g. `x={x}`)
+  instead of a condition; `{expr}` placeholders are interpolated and emitted as
+  `output` events without stopping the program.
+- **Pause**: send a `pause` request to interrupt a running program at the very
+  next source line. The VM emits a `stopped` event with `reason: "pause"`.
 - Stepping (`next`, `stepIn`, `stepOut`) is supported for single-threaded
   programs; fiber-based concurrency is not yet modelled as separate DAP threads.
 - Only `launch` is supported; `attach` is not implemented.
-- Conditional breakpoints are deferred.
+- `hitCondition` and exception breakpoints are not yet supported.

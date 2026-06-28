@@ -4,7 +4,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use wren_core::vm::{Breakpoints, CWrenVm, DebugSession};
+use wren_core::vm::{Breakpoints, CWrenVm, DebugSession, Pause};
 
 use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
@@ -24,7 +24,7 @@ pub enum DriverCommand {
 }
 
 /// Spawn the driver thread. Owns the `DebugSession` once a program is launched.
-pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints) -> Sender<DriverCommand> {
+pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pause: Pause) -> Sender<DriverCommand> {
     let (tx, rx) = channel::<DriverCommand>();
     std::thread::spawn(move || {
         let mut session: Option<DebugSession> = None;
@@ -38,14 +38,14 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints) -> 
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DriverCommand::Launch { program } => {
-                    session = Some(launch(&writer, &seq, &breakpoints, &program));
-                    run_until_stop(&writer, &seq, session.as_ref().unwrap(), "breakpoint");
+                    session = Some(launch(&writer, &seq, &breakpoints, &pause, &program));
+                    run_until_stop(&writer, &seq, session.as_ref().unwrap());
                 }
                 DriverCommand::Continue { request } => {
                     write(&writer, &response_with_seq(&seq, &request, json!({})));
                     if let Some(s) = session.as_ref() {
                         s.resume();
-                        run_until_stop(&writer, &seq, s, "breakpoint");
+                        run_until_stop(&writer, &seq, s);
                     }
                 }
                 DriverCommand::StackTrace { request } => {
@@ -96,21 +96,21 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints) -> 
                     write(&writer, &response_with_seq(&seq, &request, json!({})));
                     if let Some(s) = session.as_ref() {
                         s.step_over();
-                        run_until_stop(&writer, &seq, s, "step");
+                        run_until_stop(&writer, &seq, s);
                     }
                 }
                 DriverCommand::StepIn { request } => {
                     write(&writer, &response_with_seq(&seq, &request, json!({})));
                     if let Some(s) = session.as_ref() {
                         s.step_in();
-                        run_until_stop(&writer, &seq, s, "step");
+                        run_until_stop(&writer, &seq, s);
                     }
                 }
                 DriverCommand::StepOut { request } => {
                     write(&writer, &response_with_seq(&seq, &request, json!({})));
                     if let Some(s) = session.as_ref() {
                         s.step_out();
-                        run_until_stop(&writer, &seq, s, "step");
+                        run_until_stop(&writer, &seq, s);
                     }
                 }
                 DriverCommand::Disconnect => break,
@@ -121,14 +121,14 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints) -> 
 }
 
 /// Spawn the VM thread for `program` and return the controller session.
-fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, program: &str) -> DebugSession {
+fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pause, program: &str) -> DebugSession {
     let source = std::fs::read_to_string(program).unwrap_or_default();
     let module = std::path::Path::new(program)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "main".to_string());
 
-    let (session, hook) = DebugSession::new_with_breakpoints(breakpoints.clone());
+    let (session, hook) = DebugSession::new_with_handles(breakpoints.clone(), pause.clone());
 
     let out_writer = writer.clone();
     let out_seq = seq.clone();
@@ -148,21 +148,26 @@ fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, program: &
     session
 }
 
-/// Block until the next stop. Emits `stopped` with the given `reason` or, on
-/// termination, `terminated` + `exited`.
-fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession, reason: &str) {
-    match session.wait_stopped() {
-        Some(line) => {
-            write(writer, &event(seq, "stopped", json!({
-                "reason": reason,
-                "threadId": 1,
-                "line": line,
-                "allThreadsStopped": true,
-            })));
-        }
-        None => {
-            write(writer, &event(seq, "terminated", json!({})));
-            write(writer, &event(seq, "exited", json!({"exitCode": 0})));
+/// Pump the event stream until a stop or termination. Forwards `Output` events
+/// to the DAP client as `output` events; emits `stopped` (with reason from the
+/// event) on a breakpoint/step hit; emits `terminated` + `exited` on program end.
+fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession) {
+    loop {
+        match session.wait_event() {
+            wren_core::vm::DebugStop::Output { text, category } => {
+                write(writer, &event(seq, "output", json!({ "category": category, "output": text })));
+            }
+            wren_core::vm::DebugStop::Stopped { line, reason } => {
+                write(writer, &event(seq, "stopped", json!({
+                    "reason": reason, "threadId": 1, "line": line, "allThreadsStopped": true,
+                })));
+                return;
+            }
+            wren_core::vm::DebugStop::Terminated => {
+                write(writer, &event(seq, "terminated", json!({})));
+                write(writer, &event(seq, "exited", json!({ "exitCode": 0 })));
+                return;
+            }
         }
     }
 }

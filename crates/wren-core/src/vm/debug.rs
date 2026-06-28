@@ -16,28 +16,90 @@ use std::sync::{Arc, Mutex};
 use super::ffi::{self, ObjFiber, WrenVM};
 use crate::compiler::types::{DebugClass, DebugLocal};
 
-/// A shared, mutable set of breakpoint lines. Cloneable: the hook holds one
-/// clone (read each line) and a controller (e.g. the DAP reader thread) holds
-/// another to update breakpoints at any time.
-#[derive(Clone)]
-pub struct Breakpoints(Arc<Mutex<HashSet<i32>>>);
+/// A parsed condition / log message attached to a breakpoint line.
+#[derive(Debug, Clone)]
+pub struct BreakpointSpec {
+    /// Parsed condition (`Ok` = AST, `Err` = parse error message). `None` = unconditional.
+    pub(crate) condition: Option<Result<wren_syntax::ast::Expr, String>>,
+    /// Parsed log-message segments. `Some` = a logpoint (does not stop).
+    pub(crate) log_segments: Option<Vec<LogSeg>>,
+}
 
-impl Breakpoints {
-    /// Create a handle seeded with the given lines.
-    pub fn new(lines: HashSet<i32>) -> Self {
-        Breakpoints(Arc::new(Mutex::new(lines)))
+#[derive(Debug, Clone)]
+pub(crate) enum LogSeg {
+    Text(String),
+    Expr(wren_syntax::ast::Expr),
+}
+
+impl BreakpointSpec {
+    /// A plain breakpoint (no condition, not a logpoint).
+    pub fn plain() -> Self {
+        BreakpointSpec { condition: None, log_segments: None }
     }
 
-    /// Replace the breakpoint set.
-    pub fn set(&self, lines: HashSet<i32>) {
-        *self.0.lock().unwrap() = lines;
+    /// A conditional breakpoint: parse `expr` and store the result.
+    /// Used by tests and the DAP layer (Task 6).
+    pub fn with_condition(expr: &str) -> Self {
+        BreakpointSpec {
+            condition: Some(wren_syntax::parser::parse_expression(expr)),
+            log_segments: None,
+        }
     }
 
-    /// Whether `line` is a breakpoint. Called by the hook on each line.
-    pub(crate) fn contains(&self, line: i32) -> bool {
-        self.0.lock().unwrap().contains(&line)
+    /// A logpoint: parse `message` into literal/expression segments.
+    /// On hit, the segments are evaluated and emitted as a single `Output` event;
+    /// execution does NOT stop.
+    pub fn with_log(message: &str) -> Self {
+        BreakpointSpec { condition: None, log_segments: Some(parse_log_message(message)) }
     }
 }
+
+/// A shared, mutable map of breakpoint lines to specs. Cloneable: the hook
+/// holds one clone (read each line) and a controller (e.g. the DAP reader
+/// thread) holds another to update breakpoints at any time.
+#[derive(Clone)]
+pub struct Breakpoints(Arc<Mutex<HashMap<i32, BreakpointSpec>>>);
+
+impl Breakpoints {
+    /// Create a handle seeded with the given lines (each gets a plain spec).
+    pub fn new(lines: HashSet<i32>) -> Self {
+        Breakpoints(Arc::new(Mutex::new(Self::from_lines(lines))))
+    }
+
+    /// Build a plain spec map from bare lines.
+    pub fn from_lines(lines: HashSet<i32>) -> HashMap<i32, BreakpointSpec> {
+        lines.into_iter().map(|l| (l, BreakpointSpec::plain())).collect()
+    }
+
+    /// Replace the breakpoint map.
+    pub fn set(&self, specs: HashMap<i32, BreakpointSpec>) {
+        *self.0.lock().unwrap() = specs;
+    }
+
+    /// The spec at `line`, cloned out of the lock (so the hook doesn't hold
+    /// the lock across evaluation). Called by the hook on each candidate line.
+    pub(crate) fn spec(&self, line: i32) -> Option<BreakpointSpec> {
+        self.0.lock().unwrap().get(&line).cloned()
+    }
+}
+
+/// A cloneable pause handle. The DAP layer calls [`Pause::request`] to make
+/// the debugger stop at the very next source line with reason `"pause"`.
+/// The hook consumes the flag atomically (swap-to-false) so each request
+/// stops exactly once.
+#[derive(Clone)]
+pub struct Pause(Arc<std::sync::atomic::AtomicBool>);
+
+impl Pause {
+    /// Create a new, un-requested pause handle.
+    pub fn new() -> Self { Pause(Arc::new(std::sync::atomic::AtomicBool::new(false))) }
+    /// Request a pause (consumed at the next line).
+    pub fn request(&self) { self.0.store(true, std::sync::atomic::Ordering::SeqCst); }
+    /// Consume a pending pause (returns true and clears the flag if one was pending).
+    pub(crate) fn take(&self) -> bool { self.0.swap(false, std::sync::atomic::Ordering::SeqCst) }
+}
+
+impl Default for Pause { fn default() -> Self { Self::new() } }
 
 thread_local! {
     static HOOK: RefCell<Option<DebugHook>> = const { RefCell::new(None) };
@@ -159,11 +221,34 @@ enum DebugCommand {
 }
 
 enum DebugEvent {
-    Stopped { line: i32 },
+    Stopped { line: i32, reason: &'static str },
+    Output { text: String, category: &'static str },
     StackTrace(Vec<FrameInfo>),
     Scopes(Vec<Scope>),
     Variables(Vec<Variable>),
     Evaluate(Result<EvalOutcome, String>),
+    Terminated,
+}
+
+/// An outcome from pumping the debug event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugStop {
+    /// The VM stopped at a breakpoint or step; `line` is the source line,
+    /// `reason` is `"breakpoint"` or `"step"`.
+    Stopped {
+        /// Source line where execution stopped.
+        line: i32,
+        /// Stop reason (`"breakpoint"` or `"step"`).
+        reason: &'static str,
+    },
+    /// An asynchronous diagnostic message (e.g. a condition-error warning).
+    Output {
+        /// The message text (may include a trailing newline).
+        text: String,
+        /// DAP output category (`"stdout"`, `"stderr"`, `"console"`, …).
+        category: &'static str,
+    },
+    /// The program finished; no more events will be delivered.
     Terminated,
 }
 
@@ -187,6 +272,11 @@ pub struct DebugHook {
     /// are never reused across stops.
     ref_table: HashMap<i64, RefTarget>,
     next_ref: i64,
+    /// Lines for which a condition-error warning has already been emitted.
+    /// `insert` returns true only the first time for each line → one warning.
+    warned_lines: HashSet<i32>,
+    /// Shared pause flag; set by the controller via [`Pause::request`].
+    pause: Pause,
 }
 
 /// Controller side of a debug session. Lives on the driver thread.
@@ -203,7 +293,15 @@ impl DebugSession {
 
     /// Create a controller + hook pair sharing an existing `Breakpoints` handle,
     /// so breakpoints can be updated at runtime through that handle.
+    /// Uses a fresh [`Pause`] handle (not exposed to the caller).
     pub fn new_with_breakpoints(breakpoints: Breakpoints) -> (DebugSession, DebugHook) {
+        Self::new_with_handles(breakpoints, Pause::new())
+    }
+
+    /// Full constructor: create a controller + hook pair with the given breakpoints
+    /// *and* a caller-supplied [`Pause`] handle. The caller retains a clone of
+    /// `pause` and calls [`Pause::request`] to interrupt the VM at any time.
+    pub fn new_with_handles(breakpoints: Breakpoints, pause: Pause) -> (DebugSession, DebugHook) {
         let (cmd_tx, cmd_rx) = channel();
         let (event_tx, event_rx) = channel();
         (
@@ -217,16 +315,32 @@ impl DebugSession {
                 event_tx,
                 ref_table: HashMap::new(),
                 next_ref: 1,
+                warned_lines: HashSet::new(),
+                pause,
             },
         )
     }
 
+    /// Pump the next debug event (stop / async output / termination).
+    pub fn wait_event(&self) -> DebugStop {
+        match self.event_rx.recv() {
+            Ok(DebugEvent::Stopped { line, reason }) => DebugStop::Stopped { line, reason },
+            Ok(DebugEvent::Output { text, category }) => DebugStop::Output { text, category },
+            _ => DebugStop::Terminated,
+        }
+    }
+
     /// Block until the VM stops at a breakpoint. Returns the line, or `None`
     /// if the program terminated without stopping again.
+    /// Loops past `Output` events (e.g. condition-error warnings) so Phase 1–6
+    /// callers are unaffected.
     pub fn wait_stopped(&self) -> Option<i32> {
-        match self.event_rx.recv() {
-            Ok(DebugEvent::Stopped { line }) => Some(line),
-            _ => None,
+        loop {
+            match self.event_rx.recv() {
+                Ok(DebugEvent::Stopped { line, .. }) => return Some(line),
+                Ok(DebugEvent::Output { .. }) => continue, // ignore async output
+                _ => return None,
+            }
         }
     }
 
@@ -323,7 +437,25 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         }
         hook.last_lines[depth - 1] = line;
 
-        let bp_hit = hook.breakpoints.contains(line);
+        // Read the spec for this line once (one lock + one clone per hit).
+        let spec = hook.breakpoints.spec(line);
+        let bp_hit = match &spec {
+            None => false,
+            // Logpoint: format + emit output, never stop (a logpoint never sets bp_hit).
+            Some(spec) if spec.log_segments.is_some() => {
+                let text = format_logpoint(vm, fiber, spec.log_segments.as_ref().unwrap());
+                let _ = hook.event_tx.send(DebugEvent::Output { text, category: "stdout" });
+                false
+            }
+            Some(spec) => match &spec.condition {
+                None => true,
+                Some(Err(msg)) => { warn_condition_once(hook, line, msg); false }
+                Some(Ok(ast)) => match eval_node(vm, fiber, 0, ast).and_then(to_prim) {
+                    Ok(p) => truthy(&p),
+                    Err(msg) => { warn_condition_once(hook, line, &msg); false }
+                },
+            },
+        };
         let step_hit = match hook.step {
             Some(s) => match s.kind {
                 StepKind::Over => depth <= s.start_depth,
@@ -332,17 +464,19 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
             },
             None => false,
         };
-        if !bp_hit && !step_hit {
+        let pause_hit = hook.pause.take();
+        if !bp_hit && !step_hit && !pause_hit {
             return;
         }
         hook.step = None; // any stop clears an in-progress step
+        let reason = if bp_hit { "breakpoint" } else if pause_hit { "pause" } else { "step" };
 
         // Reset the variablesReference table — handles are only valid for this stop.
         hook.ref_table.clear();
         hook.next_ref = 1;
 
         // Pause: notify the controller and service commands until resumed.
-        let _ = hook.event_tx.send(DebugEvent::Stopped { line });
+        let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason });
         loop {
             match hook.cmd_rx.recv() {
                 Ok(DebugCommand::StackTrace) => {
@@ -417,6 +551,56 @@ pub fn uninstall() {
     // mislabeling a future session's locals.
     DEBUG_INFO.with(|d| d.borrow_mut().clear());
     CLASS_FIELDS.with(|c| c.borrow_mut().clear());
+}
+
+/// Emit a one-time condition-error warning for `line` via the hook's event channel.
+/// Uses `warned_lines` to ensure each line emits at most one warning per session.
+fn warn_condition_once(hook: &mut DebugHook, line: i32, msg: &str) {
+    if hook.warned_lines.insert(line) {
+        let text = format!("breakpoint condition error at line {line}: {msg}\n");
+        let _ = hook.event_tx.send(DebugEvent::Output { text, category: "stderr" });
+    }
+}
+
+/// Split a logMessage on `{ ... }` into literal text and parsed expressions.
+/// An unparseable `{expr}` becomes a `Text` segment of the raw `{expr}`.
+fn parse_log_message(msg: &str) -> Vec<LogSeg> {
+    let mut segs = Vec::new();
+    let mut rest = msg;
+    while let Some(open) = rest.find('{') {
+        if open > 0 { segs.push(LogSeg::Text(rest[..open].to_string())); }
+        if let Some(close) = rest[open + 1..].find('}') {
+            let inner = &rest[open + 1..open + 1 + close];
+            match wren_syntax::parser::parse_expression(inner) {
+                Ok(ast) => segs.push(LogSeg::Expr(ast)),
+                Err(_) => segs.push(LogSeg::Text(format!("{{{inner}}}"))),
+            }
+            rest = &rest[open + 1 + close + 1..];
+        } else {
+            segs.push(LogSeg::Text(rest[open..].to_string()));
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() { segs.push(LogSeg::Text(rest.to_string())); }
+    segs
+}
+
+/// Evaluate all segments of a logpoint message and concatenate into a single
+/// string ending in `\n`. Expression eval errors render as `<error: msg>`.
+fn format_logpoint(vm: *mut WrenVM, fiber: *mut ObjFiber, segs: &[LogSeg]) -> String {
+    let mut out = String::new();
+    for seg in segs {
+        match seg {
+            LogSeg::Text(t) => out.push_str(t),
+            LogSeg::Expr(ast) => match eval_node(vm, fiber, 0, ast) {
+                Ok(v) => out.push_str(&eval_value_to_string(vm, &v)),
+                Err(msg) => out.push_str(&format!("<error: {msg}>")),
+            },
+        }
+    }
+    out.push('\n');
+    out
 }
 
 // ── Ref-table helpers ──────────────────────────────────────────────────────
@@ -1002,6 +1186,18 @@ fn expect_handle(v: EvalValue) -> Result<u64, String> {
     }
 }
 
+/// Render an `EvalValue` as a plain string (no hook, no var_ref allocation).
+/// Used by logpoint formatting and as the string half of `render_eval`.
+fn eval_value_to_string(vm: *mut WrenVM, value: &EvalValue) -> String {
+    match value {
+        EvalValue::Handle(h) => cstr(unsafe { ffi::shimDebugRenderValue(vm, *h) }),
+        EvalValue::Num(n) => format_wren_num(*n),
+        EvalValue::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        EvalValue::Str(s) => format!("\"{}\"", s),
+        EvalValue::Null => "null".to_string(),
+    }
+}
+
 /// Render an `EvalValue` into an `EvalOutcome`.
 /// For handles: renders via `shimDebugRenderValue` and allocates a var_ref if
 /// the value is expandable (list/map/instance).
@@ -1010,16 +1206,11 @@ fn expect_handle(v: EvalValue) -> Result<u64, String> {
 fn render_eval(vm: *mut WrenVM, hook: &mut DebugHook, value: EvalValue) -> EvalOutcome {
     match value {
         EvalValue::Handle(h) => {
-            let result = cstr(unsafe { ffi::shimDebugRenderValue(vm, h) });
+            let result = eval_value_to_string(vm, &EvalValue::Handle(h));
             let vr = value_ref(vm, hook, h);
             EvalOutcome { result, var_ref: vr }
         }
-        EvalValue::Num(n) => EvalOutcome { result: format_wren_num(n), var_ref: 0 },
-        EvalValue::Bool(b) => {
-            EvalOutcome { result: if b { "true".to_string() } else { "false".to_string() }, var_ref: 0 }
-        }
-        EvalValue::Str(s) => EvalOutcome { result: format!("\"{}\"", s), var_ref: 0 },
-        EvalValue::Null => EvalOutcome { result: "null".to_string(), var_ref: 0 },
+        other => EvalOutcome { result: eval_value_to_string(vm, &other), var_ref: 0 },
     }
 }
 
@@ -1250,7 +1441,7 @@ System.print(\"after\")
         // Start with NO breakpoints; add line 2 via the shared handle before running.
         let bps = Breakpoints::new(HashSet::new());
         let (session, hook) = DebugSession::new_with_breakpoints(bps.clone());
-        bps.set(HashSet::from([2]));
+        bps.set(Breakpoints::from_lines(HashSet::from([2])));
 
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
@@ -1655,6 +1846,53 @@ class Dog is Animal {
     }
 
     #[test]
+    fn plain_breakpoint_still_stops_with_reason() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        let (session, hook) = DebugSession::new(HashSet::from([2]));
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", "var a = 1\nvar b = 2\nvar c = 3");
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        assert_eq!(session.wait_stopped(), Some(2));
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn conditional_breakpoint_stops_only_when_true() {
+        use super::{BreakpointSpec, Breakpoints};
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        // Loop body line 2; condition `i == 2` should stop only when i==2.
+        let src = "for (i in 0..4) {\n  System.print(i)\n}\n";
+        // Build a spec map with a condition on line 2.
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<i32, BreakpointSpec> = HashMap::new();
+        map.insert(2, BreakpointSpec::with_condition("i == 2"));
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        // First (and only) stop is the i==2 iteration.
+        assert_eq!(session.wait_stopped(), Some(2));
+        // Confirm the value of i is 2 there.
+        let s = session.scopes(0);
+        let vars = session.variables(s[0].var_ref);
+        assert!(vars.iter().any(|v| v.name == "i" && v.value == "2"));
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
     fn evaluate_operators() {
         use crate::vm::CWrenVm;
         use std::collections::HashSet;
@@ -1683,6 +1921,99 @@ class Dog is Animal {
         assert_eq!(session.evaluate(0, "s == \"hi\"").unwrap().result, "true");
         assert!(session.evaluate(0, "n + s").is_err()); // type mismatch
 
+        session.resume();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn logpoint_emits_output_and_does_not_stop() {
+        use super::{BreakpointSpec, Breakpoints, DebugStop};
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        let src = "for (i in 0..2) {\n  System.print(i)\n}\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map = HashMap::new();
+        map.insert(2, BreakpointSpec::with_log("i is {i}"));
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        let mut logs: Vec<String> = Vec::new();
+        let mut stops = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Output { text, .. } => logs.push(text),
+                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Terminated => break,
+            }
+        }
+        assert_eq!(stops, 0, "logpoint must not stop");
+        assert!(logs.iter().any(|l| l.contains("i is 0")));
+        assert!(logs.iter().any(|l| l.contains("i is 1")));
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn broken_condition_warns_once_and_does_not_stop() {
+        use super::{BreakpointSpec, Breakpoints, DebugStop};
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        let src = "for (i in 0..3) {\n  System.print(i)\n}\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map = HashMap::new();
+        map.insert(2, BreakpointSpec::with_condition("nope > 0")); // unknown var
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        // Pump events: expect exactly one Output (the warning), then Terminated; never Stopped.
+        let mut warnings = 0;
+        let mut stops = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Output { text, .. } => {
+                    if text.contains("condition") { warnings += 1; }
+                }
+                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Terminated => break,
+            }
+        }
+        assert_eq!(stops, 0, "broken condition must not stop");
+        assert_eq!(warnings, 1, "must warn exactly once");
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn pause_stops_at_next_line() {
+        use super::{Breakpoints, DebugStop, Pause};
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        let bps = Breakpoints::new(HashSet::new());
+        let pause = Pause::new();
+        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone());
+        // Request a pause up front; the first line should stop with reason "pause".
+        pause.request();
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", "var a = 1\nvar b = 2\nvar c = 3");
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        match session.wait_event() {
+            DebugStop::Stopped { reason, .. } => assert_eq!(reason, "pause"),
+            other => panic!("expected pause stop, got {other:?}"),
+        }
         session.resume();
         assert!(handle.join().unwrap());
     }

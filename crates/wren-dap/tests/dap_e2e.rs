@@ -448,6 +448,217 @@ fn evaluate_at_a_stop() {
     server.join().unwrap();
 }
 
+/// End-to-end test for conditional breakpoints.
+///
+/// Fixture (`loop_cond.wren`, line map):
+///  1  for (i in 0..4) {
+///  2    System.print(i)    ← conditional breakpoint (condition: "i == 2")
+///  3  }
+///
+/// Asserts (over the DAP wire):
+///  - `initialize` response advertises `supportsConditionalBreakpoints: true`
+///  - program stops at line 2 with reason "breakpoint"
+///  - variable `i` at that stop == "2" (i.e., only the i==2 iteration triggers)
+///  - continue → terminated (no more stops)
+#[test]
+fn conditional_breakpoint_stops_only_when_true() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("loop_cond.wren");
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"condition":"i == 2"}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut saw_cond_cap = false;
+    let mut stopped_at_line2 = false;
+    let mut i_value_is_2 = false;
+    let mut stop_count = 0;
+    let mut terminated = false;
+
+    // State machine: stopped → stackTrace → scopes → variables → continue
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["command"] == "initialize" && m["type"] == "response" {
+            if m["body"]["supportsConditionalBreakpoints"] == true {
+                saw_cond_cap = true;
+            }
+        }
+        if m["event"] == "stopped" {
+            stop_count += 1;
+            if m["body"]["line"] == 2 && m["body"]["reason"] == "breakpoint" {
+                stopped_at_line2 = true;
+            }
+            // Request the stack to get the frame id.
+            client.write_all(&frame(serde_json::json!({
+                "seq":10,"type":"request","command":"stackTrace",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+        if m["command"] == "stackTrace" && m["type"] == "response" {
+            let frames = m["body"]["stackFrames"].as_array().unwrap();
+            let frame_id = frames[0]["id"].as_i64().unwrap();
+            client.write_all(&frame(serde_json::json!({
+                "seq":11,"type":"request","command":"scopes",
+                "arguments":{"frameId":frame_id}
+            }))).unwrap();
+        }
+        if m["command"] == "scopes" && m["type"] == "response" {
+            let var_ref = m["body"]["scopes"][0]["variablesReference"].as_i64().unwrap();
+            client.write_all(&frame(serde_json::json!({
+                "seq":12,"type":"request","command":"variables",
+                "arguments":{"variablesReference":var_ref}
+            }))).unwrap();
+        }
+        if m["command"] == "variables" && m["type"] == "response" {
+            let vars = m["body"]["variables"].as_array().unwrap();
+            if vars.iter().any(|v| v["name"] == "i" && v["value"] == "2") {
+                i_value_is_2 = true;
+            }
+            client.write_all(&frame(serde_json::json!({
+                "seq":13,"type":"request","command":"continue",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+        if m["event"] == "terminated" {
+            terminated = true;
+            break;
+        }
+    }
+
+    assert!(saw_cond_cap, "initialize must advertise supportsConditionalBreakpoints: true");
+    assert!(stopped_at_line2, "conditional breakpoint should stop at line 2");
+    assert!(i_value_is_2, "variable i should be 2 at the conditional stop");
+    assert_eq!(stop_count, 1, "should stop exactly once (only when i==2)");
+    assert!(terminated, "should terminate after continue");
+
+    to_server.close();
+    server.join().unwrap();
+}
+
+/// End-to-end test for logpoints.
+///
+/// Fixture (`loop_log.wren`, line map):
+///  1  for (i in 0..3) {
+///  2    System.print(i)    ← logpoint (logMessage: "i={i}")
+///  3  }
+///
+/// Asserts (over the DAP wire):
+///  - `initialize` response advertises `supportsLogPoints: true`
+///  - one or more `output` events contain "i=" (from the logpoint template)
+///  - NO `stopped` event occurs before `terminated`
+#[test]
+fn logpoint_emits_output_without_stopping() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("loop_log.wren");
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"logMessage":"i={i}"}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut saw_log_cap = false;
+    let mut log_outputs: Vec<String> = Vec::new();
+    let mut saw_stopped = false;
+    let mut terminated = false;
+
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["command"] == "initialize" && m["type"] == "response" {
+            if m["body"]["supportsLogPoints"] == true {
+                saw_log_cap = true;
+            }
+        }
+        if m["event"] == "output" {
+            let text = m["body"]["output"].as_str().unwrap_or("").to_string();
+            if text.contains("i=") {
+                log_outputs.push(text);
+            }
+        }
+        if m["event"] == "stopped" {
+            saw_stopped = true;
+        }
+        if m["event"] == "terminated" {
+            terminated = true;
+            break;
+        }
+    }
+
+    assert!(saw_log_cap, "initialize must advertise supportsLogPoints: true");
+    assert!(!saw_stopped, "logpoint must NOT produce a stopped event");
+    assert!(!log_outputs.is_empty(), "logpoint should emit output events containing 'i='");
+    assert!(terminated, "should terminate normally");
+
+    to_server.close();
+    server.join().unwrap();
+}
+
+/// End-to-end test for the DAP `pause` request.
+///
+/// Fixture (`loop_pause.wren`): a long loop printing 0..10000.
+///
+/// Sends `pause` after launch; the result is lenient — either:
+///   - a `stopped` event with `reason: "pause"` (and then continue), OR
+///   - a clean `terminated` (program finished before pause arrived — timing)
+///
+/// The core-level `pause_stops_at_next_line` test is the authoritative
+/// functional test; this e2e merely checks the DAP wire is connected.
+/// Flakiness should be reported but is not a blocking failure.
+#[test]
+fn pause_request_stops_or_terminates() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("loop_pause.wren");
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
+    // No breakpoints — let the program run freely.
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+    // Send pause immediately after launch to catch the program still running.
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"pause","arguments":{"threadId":1}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut saw_pause_stopped = false;
+    let mut terminated = false;
+
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" && m["body"]["reason"] == "pause" {
+            saw_pause_stopped = true;
+            // Continue to let the program finish.
+            client.write_all(&frame(serde_json::json!({
+                "seq":10,"type":"request","command":"continue",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+        if m["event"] == "terminated" {
+            terminated = true;
+            break;
+        }
+    }
+
+    // Lenient: accept either a pause stop OR clean termination (timing).
+    assert!(
+        saw_pause_stopped || terminated,
+        "expected either a pause-stopped event or clean termination"
+    );
+
+    to_server.close();
+    server.join().unwrap();
+}
+
 /// End-to-end test for expandable structured variables and the Module scope.
 ///
 /// Fixture (`expand_structured.wren`, line map):
