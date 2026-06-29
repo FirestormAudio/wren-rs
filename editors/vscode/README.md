@@ -99,6 +99,12 @@ and read the error message in the Debug Console via the "Exception Info" hover.
 Resuming (`F5`) lets the error propagate — caught by a `Fiber.try`, or the
 program terminates.
 
-Current limitations (experimental): single-file `launch` only (no attach);
+**Multi-file programs**: `import`ed modules run under the debugger. Set
+breakpoints in any imported `.wren` file; the call stack shows the correct
+source file for each frame. Note: modules are identified by file **stem** (the
+filename without `.wren`), so two files with the same basename in different
+directories are not distinguished. Flat project layouts are unaffected.
+
+Current limitations (experimental): `launch` only (no attach);
 `hitCondition` and function/data breakpoints are not yet supported. Configure
 the adapter binary with the `wren.dap.path` setting.

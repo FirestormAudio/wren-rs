@@ -54,32 +54,40 @@ impl BreakpointSpec {
     }
 }
 
-/// A shared, mutable map of breakpoint lines to specs. Cloneable: the hook
+/// A shared, mutable map of breakpoint `(module, line)` pairs to specs. Cloneable: the hook
 /// holds one clone (read each line) and a controller (e.g. the DAP reader
 /// thread) holds another to update breakpoints at any time.
 #[derive(Clone)]
-pub struct Breakpoints(Arc<Mutex<HashMap<i32, BreakpointSpec>>>);
+pub struct Breakpoints(Arc<Mutex<HashMap<(String, i32), BreakpointSpec>>>);
 
 impl Breakpoints {
-    /// Create a handle seeded with the given lines (each gets a plain spec).
+    /// Create a handle seeded with the given lines (each gets a plain spec under "main").
     pub fn new(lines: HashSet<i32>) -> Self {
         Breakpoints(Arc::new(Mutex::new(Self::from_lines(lines))))
     }
 
-    /// Build a plain spec map from bare lines.
-    pub fn from_lines(lines: HashSet<i32>) -> HashMap<i32, BreakpointSpec> {
-        lines.into_iter().map(|l| (l, BreakpointSpec::plain())).collect()
+    /// Build a plain spec map from bare lines, keyed under the default module "main".
+    pub fn from_lines(lines: HashSet<i32>) -> HashMap<(String, i32), BreakpointSpec> {
+        lines.into_iter().map(|l| (("main".to_string(), l), BreakpointSpec::plain())).collect()
     }
 
-    /// Replace the breakpoint map.
-    pub fn set(&self, specs: HashMap<i32, BreakpointSpec>) {
+    /// Replace the entire breakpoint map.
+    pub fn set(&self, specs: HashMap<(String, i32), BreakpointSpec>) {
         *self.0.lock().unwrap() = specs;
     }
 
-    /// The spec at `line`, cloned out of the lock (so the hook doesn't hold
-    /// the lock across evaluation). Called by the hook on each candidate line.
-    pub(crate) fn spec(&self, line: i32) -> Option<BreakpointSpec> {
-        self.0.lock().unwrap().get(&line).cloned()
+    /// Replace breakpoints for `module` only, leaving other modules intact.
+    pub fn set_for_module(&self, module: String, lines: HashMap<i32, BreakpointSpec>) {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|(m, _), _| m != &module);
+        for (line, spec) in lines {
+            map.insert((module.clone(), line), spec);
+        }
+    }
+
+    /// The spec at `(module, line)`, cloned out of the lock. Called by the hook.
+    pub(crate) fn spec(&self, module: &str, line: i32) -> Option<BreakpointSpec> {
+        self.0.lock().unwrap().get(&(module.to_string(), line)).cloned()
     }
 }
 
@@ -174,6 +182,8 @@ pub struct FrameInfo {
     pub name: String,
     /// Source line of the frame's current instruction.
     pub line: i32,
+    /// Name of the module this frame's function belongs to ("" for core).
+    pub module: String,
 }
 
 /// A variable with a name, rendered value, and variablesReference.
@@ -540,7 +550,9 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         hook.last_lines[depth - 1] = line;
 
         // Read the spec for this line once (one lock + one clone per hit).
-        let spec = hook.breakpoints.spec(line);
+        // Use the top frame's module so breakpoints are per-(module, line).
+        let module = cstr(unsafe { ffi::shimDebugFrameModule(fiber, depth as i32 - 1) });
+        let spec = hook.breakpoints.spec(&module, line);
         let bp_hit = match &spec {
             None => false,
             // Logpoint: format + emit output, never stop (a logpoint never sets bp_hit).
@@ -1341,7 +1353,8 @@ fn collect_frames(fiber: *mut ObjFiber) -> Vec<FrameInfo> {
                     .to_string_lossy()
                     .into_owned()
             };
-            FrameInfo { name, line }
+            let module = cstr(unsafe { ffi::shimDebugFrameModule(fiber, i) });
+            FrameInfo { name, line, module }
         })
         .collect()
 }
@@ -1994,8 +2007,8 @@ class Dog is Animal {
         let src = "for (i in 0..4) {\n  System.print(i)\n}\n";
         // Build a spec map with a condition on line 2.
         let bps = Breakpoints::new(HashSet::new());
-        let mut map: HashMap<i32, BreakpointSpec> = HashMap::new();
-        map.insert(2, BreakpointSpec::with_condition("i == 2"));
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::with_condition("i == 2"));
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2055,8 +2068,8 @@ class Dog is Animal {
         use std::collections::{HashMap, HashSet};
         let src = "for (i in 0..2) {\n  System.print(i)\n}\n";
         let bps = Breakpoints::new(HashSet::new());
-        let mut map = HashMap::new();
-        map.insert(2, BreakpointSpec::with_log("i is {i}"));
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::with_log("i is {i}"));
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2088,8 +2101,8 @@ class Dog is Animal {
         use std::collections::{HashMap, HashSet};
         let src = "for (i in 0..3) {\n  System.print(i)\n}\n";
         let bps = Breakpoints::new(HashSet::new());
-        let mut map = HashMap::new();
-        map.insert(2, BreakpointSpec::with_condition("nope > 0")); // unknown var
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::with_condition("nope > 0")); // unknown var
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2290,6 +2303,82 @@ class Dog is Animal {
         }
         assert_eq!(stops, 0, "filters off must never stop on an error");
         assert!(!handle.join().unwrap(), "the uncaught error still terminates the program");
+    }
+
+    #[test]
+    fn frame_info_carries_module_name() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        let src = "var a = 1\nvar b = 2\nvar c = 3\n";
+        let bps = Breakpoints::new(HashSet::from([2]));
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        assert_eq!(session.wait_stopped(), Some(2));
+        let frames = session.stack_trace();
+        assert!(!frames.is_empty());
+        assert_eq!(frames[0].module, "main", "top frame module should be the program module");
+        session.resume();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn breakpoint_in_imported_module_stops_there() {
+        use super::BreakpointSpec;
+        use crate::vm::CWrenVm;
+        use std::collections::HashMap;
+        // main imports lib; lib's module body runs during import. A breakpoint
+        // keyed to module "lib" line 2 must fire inside lib.
+        let lib_src = "System.print(\"in lib\")\nvar z = 1 + 1\n";
+        let main_src = "import \"lib\"\nSystem.print(\"in main\")\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("lib".to_string(), 2), BreakpointSpec::plain());
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::with_modules(
+                |_| {},
+                |_importer: &str, name: &str| Some(name.to_string()),
+                move |name: &str| {
+                    if name == "lib" { Some("System.print(\"in lib\")\nvar z = 1 + 1\n".to_string()) }
+                    else { None }
+                },
+            );
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", main_src);
+            vm.detach_debugger();
+            let _ = lib_src; // keep the reference local for clarity
+        });
+        assert_eq!(session.wait_stopped(), Some(2));
+        let frames = session.stack_trace();
+        assert_eq!(frames[0].module, "lib", "should be stopped inside lib");
+        session.resume();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn set_for_module_replaces_only_that_module() {
+        use super::BreakpointSpec;
+        use std::collections::HashMap;
+        let bps = Breakpoints::new(HashSet::new());
+        let mut a: HashMap<i32, BreakpointSpec> = HashMap::new();
+        a.insert(10, BreakpointSpec::plain());
+        bps.set_for_module("a".to_string(), a);
+        let mut b: HashMap<i32, BreakpointSpec> = HashMap::new();
+        b.insert(20, BreakpointSpec::plain());
+        bps.set_for_module("b".to_string(), b);
+        // Replacing "a" must not touch "b".
+        let mut a2: HashMap<i32, BreakpointSpec> = HashMap::new();
+        a2.insert(11, BreakpointSpec::plain());
+        bps.set_for_module("a".to_string(), a2);
+        assert!(bps.spec("a", 11).is_some());
+        assert!(bps.spec("a", 10).is_none(), "old 'a' line removed");
+        assert!(bps.spec("b", 20).is_some(), "'b' untouched");
     }
 
 }

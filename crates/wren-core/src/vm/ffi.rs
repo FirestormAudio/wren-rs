@@ -311,6 +311,7 @@ extern "C" {
     pub fn shimDebugFrameCount(fiber: *mut ObjFiber) -> c_int;
     pub fn shimDebugFrameLine(fiber: *mut ObjFiber, index: c_int) -> c_int;
     pub fn shimDebugFrameName(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
+    pub fn shimDebugFrameModule(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
     pub fn shimDebugFrameFn(fiber: *mut ObjFiber, index: c_int) -> *const c_void;
     pub fn shimDebugFrameIp(fiber: *mut ObjFiber, index: c_int) -> c_int;
     pub fn shimDebugRenderSlot(

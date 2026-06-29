@@ -566,6 +566,16 @@ const char* shimDebugModuleVarName(ObjFiber* fiber, int index, int i)
     return name == NULL ? "" : name->value;
 }
 
+// Module name of the function at frame `index`. Returns "" for the core module
+// (no name) or on error. Read-only; valid only while the VM is parked.
+const char* shimDebugFrameModule(ObjFiber* fiber, int index)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return "";
+    ObjModule* module = fiber->frames[index].closure->fn->module;
+    if (module == NULL || module->name == NULL) return "";
+    return module->name->value;
+}
+
 uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i)
 {
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;

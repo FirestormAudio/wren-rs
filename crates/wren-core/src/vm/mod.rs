@@ -356,12 +356,12 @@ unsafe extern "C" fn compile_module_trampoline(
         debug_locals,
     };
 
-    // Serialize to C bytecode.
-    // This path (compile_module_trampoline) does not thread `source_str` through
-    // to a LineTable in this task — scope is limited to the `interpret` path.
+    // Serialize to C bytecode with correct source line numbers.
+    // Using LineTable::new(source_str) ensures shimDebugCurrentLine returns
+    // meaningful line numbers for imported modules, enabling breakpoints there.
     let function_pool = ctx.function_pool_inner();
     let serialized =
-        serialize::serialize(&function, &function_pool, &serialize::LineTable::empty());
+        serialize::serialize(&function, &function_pool, &serialize::LineTable::new(source_str));
 
     // Build the C ObjFn tree.
     let string_pool = ctx.string_pool_inner();

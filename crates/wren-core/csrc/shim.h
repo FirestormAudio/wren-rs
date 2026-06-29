@@ -109,6 +109,9 @@ int shimDebugFrameLine(ObjFiber* fiber, int index);
 // Debug name of frame [index]'s function (never NULL; "" if unavailable).
 const char* shimDebugFrameName(ObjFiber* fiber, int index);
 
+// Module name of the function at frame [index] ("" for core or on error).
+const char* shimDebugFrameModule(ObjFiber* fiber, int index);
+
 // The ObjFn* backing frame [index] (as an opaque pointer / registry key), or NULL.
 const void* shimDebugFrameFn(ObjFiber* fiber, int index);
 

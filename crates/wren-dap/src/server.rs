@@ -25,7 +25,8 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
     let breakpoints = Breakpoints::new(std::collections::HashSet::new());
     let pause = Pause::new();
     let exc_filters = ExceptionFilters::new();
-    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone());
+    let registry = crate::session::ModuleRegistry::new();
+    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone(), registry.clone());
 
     loop {
         let message = match crate::codec::read_message(&mut reader) {
@@ -64,24 +65,38 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             }
             "setBreakpoints" => {
                 let args = &message["arguments"];
-                let specs = args["breakpoints"].as_array().map(|a| a.iter().filter_map(|b| {
-                    let line = b["line"].as_i64()? as i32;
-                    let spec = if let Some(log) = b["logMessage"].as_str() {
-                        BreakpointSpec::with_log(log)
-                    } else if let Some(cond) = b["condition"].as_str().filter(|c| !c.is_empty()) {
-                        BreakpointSpec::with_condition(cond)
-                    } else {
-                        BreakpointSpec::plain()
-                    };
-                    Some((line, spec))
-                }).collect()).unwrap_or_default();
+                let path = args["source"]["path"].as_str().unwrap_or("");
+                let module = std::path::Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !path.is_empty() && !module.is_empty() {
+                    let abs = std::fs::canonicalize(path)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| path.to_string());
+                    registry.record(&module, &abs);
+                }
+                let specs: std::collections::HashMap<i32, BreakpointSpec> = args["breakpoints"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|b| {
+                        let line = b["line"].as_i64()? as i32;
+                        let spec = if let Some(log) = b["logMessage"].as_str() {
+                            BreakpointSpec::with_log(log)
+                        } else if let Some(cond) = b["condition"].as_str().filter(|c| !c.is_empty()) {
+                            BreakpointSpec::with_condition(cond)
+                        } else {
+                            BreakpointSpec::plain()
+                        };
+                        Some((line, spec))
+                    }).collect())
+                    .unwrap_or_default();
                 let verified: Vec<Value> = args["breakpoints"].as_array()
                     .map(|a| a.iter().filter_map(|b| {
                         let line = b["line"].as_i64()?;
                         Some(json!({"verified": true, "line": line}))
                     }).collect())
                     .unwrap_or_default();
-                breakpoints.set(specs);
+                breakpoints.set_for_module(module, specs);
                 write(&writer, &response_with_seq(&seq, &message, json!({"breakpoints": verified})));
             }
             "launch" => {

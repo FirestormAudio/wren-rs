@@ -11,7 +11,7 @@ structured values (lists, maps, instances) are expandable with named fields
 is available in the watch panel and on hover. Communicates over stdio using
 DAP's `Content-Length` framing.
 
-Status: experimental MVP. Single-file `launch` only (no `attach`).
+Status: experimental MVP. `launch` only (no `attach`). Multi-file programs via `import` are fully supported.
 
 ## Status / Limitations
 
@@ -56,3 +56,9 @@ Status: experimental MVP. Single-file `launch` only (no `attach`).
   Resuming via `continue` lets the error propagate: if caught by `Fiber.try`
   the program recovers; otherwise it terminates.
 - `hitCondition` and function/data breakpoints are not yet supported.
+- **Multi-file support**: `import`ed modules run under the debugger. Breakpoints
+  can be set in imported files, and `stackTrace` frames report the correct source
+  file (`source.path`). **Limitation**: modules are identified by file **stem**
+  (the filename without the `.wren` extension), so two files with the same
+  basename in different directories are not distinguished. Flat directory layouts
+  (all sources in one directory) are unaffected.

@@ -9,6 +9,24 @@ use wren_core::vm::{Breakpoints, CWrenVm, DebugSession, ExceptionFilters, Pause}
 use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
 
+/// Shared map from Wren module name to the absolute source path it loaded from.
+/// Filled on launch (main module) and on each import load; read by
+/// `setBreakpoints` (path→name) and `stackTrace` (name→path).
+#[derive(Clone, Default)]
+pub struct ModuleRegistry(Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>);
+
+impl ModuleRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn record(&self, name: &str, path: &str) {
+        self.0.lock().unwrap().insert(name.to_string(), path.to_string());
+    }
+    pub fn path_for(&self, name: &str) -> Option<String> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+}
+
 /// Commands the reader thread forwards to the driver.
 pub enum DriverCommand {
     Launch { program: String },
@@ -25,7 +43,7 @@ pub enum DriverCommand {
 }
 
 /// Spawn the driver thread. Owns the `DebugSession` once a program is launched.
-pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pause: Pause, exc_filters: ExceptionFilters) -> Sender<DriverCommand> {
+pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pause: Pause, exc_filters: ExceptionFilters, registry: ModuleRegistry) -> Sender<DriverCommand> {
     let (tx, rx) = channel::<DriverCommand>();
     std::thread::spawn(move || {
         let mut session: Option<DebugSession> = None;
@@ -39,7 +57,7 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DriverCommand::Launch { program } => {
-                    session = Some(launch(&writer, &seq, &breakpoints, &pause, &exc_filters, &program));
+                    session = Some(launch(&writer, &seq, &breakpoints, &pause, &exc_filters, &registry, &program));
                     run_until_stop(&writer, &seq, session.as_ref().unwrap());
                 }
                 DriverCommand::Continue { request } => {
@@ -51,12 +69,19 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                 }
                 DriverCommand::StackTrace { request } => {
                     let frames = session.as_ref().map(|s| s.stack_trace()).unwrap_or_default();
-                    let stack_frames: Vec<Value> = frames.iter().enumerate().map(|(i, f)| json!({
-                        "id": i as i64,
-                        "name": f.name,
-                        "line": f.line,
-                        "column": 0,
-                    })).collect();
+                    let stack_frames: Vec<Value> = frames.iter().enumerate().map(|(i, f)| {
+                        let source = match registry.path_for(&f.module) {
+                            Some(path) => json!({ "name": format!("{}.wren", f.module), "path": path }),
+                            None => json!({ "name": f.module }),
+                        };
+                        json!({
+                            "id": i as i64,
+                            "name": f.name,
+                            "line": f.line,
+                            "column": 0,
+                            "source": source,
+                        })
+                    }).collect();
                     let total = stack_frames.len();
                     write(&writer, &response_with_seq(&seq, &request, json!({
                         "stackFrames": stack_frames,
@@ -133,12 +158,24 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
 }
 
 /// Spawn the VM thread for `program` and return the controller session.
-fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pause, exc_filters: &ExceptionFilters, program: &str) -> DebugSession {
+fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pause, exc_filters: &ExceptionFilters, registry: &ModuleRegistry, program: &str) -> DebugSession {
     let source = std::fs::read_to_string(program).unwrap_or_default();
     let module = std::path::Path::new(program)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "main".to_string());
+
+    // Record the main module's path so stackTrace can resolve it.
+    let prog_abs = std::fs::canonicalize(program)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| program.to_string());
+    registry.record(&module, &prog_abs);
+
+    // Imports resolve relative to the program's directory.
+    let base_dir = std::path::Path::new(program)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
 
     let (session, hook) = DebugSession::new_with_handles(
         breakpoints.clone(),
@@ -148,6 +185,7 @@ fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pa
 
     let out_writer = writer.clone();
     let out_seq = seq.clone();
+    let reg = registry.clone();
     std::thread::spawn(move || {
         let write_fn = move |text: &str| {
             write(&out_writer, &event(&out_seq, "output", json!({
@@ -155,7 +193,38 @@ fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pa
                 "output": text,
             })));
         };
-        let mut vm = CWrenVm::new(write_fn);
+        let resolve_dir = base_dir.clone();
+        let load_dir = base_dir.clone();
+        let load_reg = reg.clone();
+        let mut vm = CWrenVm::with_modules(
+            write_fn,
+            move |importer: &str, name: &str| {
+                // Mirror the CLI: ./ and ../ resolve relative to the importer dir;
+                // bare names pass through (loaded relative to the program dir).
+                if name.starts_with("./") || name.starts_with("../") {
+                    let importer_dir = std::path::Path::new(importer)
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| resolve_dir.clone());
+                    Some(importer_dir.join(name).to_string_lossy().into_owned())
+                } else {
+                    Some(name.to_string())
+                }
+            },
+            move |name: &str| {
+                let path = load_dir.join(format!("{name}.wren"));
+                match std::fs::read_to_string(&path) {
+                    Ok(src) => {
+                        let abs = std::fs::canonicalize(&path)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                        load_reg.record(name, &abs);
+                        Some(src)
+                    }
+                    Err(_) => None,
+                }
+            },
+        );
         vm.attach_debugger(hook);
         let _ = vm.interpret(&module, &source);
         vm.detach_debugger();

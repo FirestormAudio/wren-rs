@@ -800,6 +800,35 @@ fn pause_request_stops_or_terminates() {
     server.join().unwrap();
 }
 
+#[test]
+fn import_runs_under_debugger() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("multi_main.wren");
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut helper_output = false;
+    let mut terminated = false;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "output" && m["body"]["output"].as_str().unwrap_or("").contains("hello from helper") {
+            helper_output = true;
+        }
+        if m["event"] == "terminated" { terminated = true; break; }
+    }
+    assert!(helper_output, "the imported module did not run (no helper output)");
+    assert!(terminated);
+
+    to_server.close();
+    server.join().unwrap();
+}
+
 /// End-to-end test for expandable structured variables and the Module scope.
 ///
 /// Fixture (`expand_structured.wren`, line map):
@@ -961,6 +990,45 @@ fn dap_expands_structured_variables() {
     assert!(found_two_scopes, "should have seen two scopes: Locals + Module");
     assert!(found_list_elems, "list elements [10, 20] were not confirmed");
     assert!(found_p_fields, "instance fields _x=1, _y=2 were not confirmed");
+
+    to_server.close();
+    server.join().unwrap();
+}
+
+#[test]
+fn breakpoint_in_imported_file_reports_helper_source() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let main_prog = fixture("multi_main.wren");
+    let helper = fixture("multi_helper.wren");
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    // Breakpoint on line 1 of the helper file (its module body).
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":helper},"breakpoints":[{"line":1}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":main_prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut stopped = false;
+    let mut source_ok = false;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            stopped = true;
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"stackTrace","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["command"] == "stackTrace" && m["type"] == "response" {
+            let path = m["body"]["stackFrames"][0]["source"]["path"].as_str().unwrap_or("");
+            source_ok = path.ends_with("multi_helper.wren");
+            client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" { break; }
+    }
+    assert!(stopped, "expected a stop inside the imported helper");
+    assert!(source_ok, "stackTrace top frame should point at multi_helper.wren");
 
     to_server.close();
     server.join().unwrap();
