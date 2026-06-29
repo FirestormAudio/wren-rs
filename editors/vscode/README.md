@@ -99,6 +99,14 @@ and read the error message in the Debug Console via the "Exception Info" hover.
 Resuming (`F5`) lets the error propagate — caught by a `Fiber.try`, or the
 program terminates.
 
+**Fibers as threads**: when stopped inside a `Fiber.call`/`Fiber.try` worker,
+the Threads and Call Stack panels list the current fiber and its suspended
+callers as separate threads. You can select any listed fiber and inspect its
+stack frames, locals, module variables, and evaluate expressions in them.
+Limitations: only the current fiber and its direct caller chain are listed —
+arbitrary suspended fibers held in variables are not enumerable. The
+continue/step buttons advance the whole VM (all fibers), not a single fiber.
+
 **Multi-file programs**: `import`ed modules run under the debugger. Set
 breakpoints in any imported `.wren` file; the call stack shows the correct
 source file for each frame. Note: modules are identified by file **stem** (the

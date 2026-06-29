@@ -175,6 +175,15 @@ pub(crate) fn class_fields(name: &str) -> Option<Vec<String>> {
     CLASS_FIELDS.with(|c| c.borrow().get(name).cloned())
 }
 
+/// One DAP "thread" — a live Wren fiber (current or a suspended caller).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadInfo {
+    /// DAP thread id (1-based; the current fiber is always id 1).
+    pub id: i64,
+    /// Human-readable fiber name (e.g. `"fiber 1"`, `"fiber 2"`).
+    pub name: String,
+}
+
 /// One call-stack frame captured at a pause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameInfo {
@@ -184,6 +193,8 @@ pub struct FrameInfo {
     pub line: i32,
     /// Name of the module this frame's function belongs to ("" for core).
     pub module: String,
+    /// DAP frame id, assigned per stop by stack_trace; resolves to (fiber, frame).
+    pub id: i64,
 }
 
 /// A variable with a name, rendered value, and variablesReference.
@@ -228,16 +239,16 @@ enum EvalValue {
 
 /// Internal per-stop ref-table entry. Lives inside `DebugHook.ref_table`.
 enum RefTarget {
-    Locals { frame: i32 },
-    Module { frame: i32 },
+    Locals { fiber: u64, frame: i32 },
+    Module { fiber: u64, frame: i32 },
     Object { value: u64 },
 }
 
 /// Local copy of a ref-table target, used to drop the `&mut DebugHook`
 /// borrow before calling helpers that read C state (borrow discipline).
 enum Target {
-    Locals(i32),
-    Module(i32),
+    Locals(u64, i32),
+    Module(u64, i32),
     Object(u64),
 }
 
@@ -255,10 +266,11 @@ struct StepMode {
 }
 
 enum DebugCommand {
-    StackTrace,
-    Scopes { frame_index: i32 },
+    Threads,
+    StackTrace { thread_id: i64 },
+    Scopes { frame_id: i64 },
     Variables { var_ref: i64 },
-    Evaluate { frame_index: i32, expr: String },
+    Evaluate { frame_id: i64, expr: String },
     ExceptionInfo,
     Continue,
     StepOver,
@@ -269,6 +281,7 @@ enum DebugCommand {
 enum DebugEvent {
     Stopped { line: i32, reason: &'static str },
     Output { text: String, category: &'static str },
+    Threads(Vec<ThreadInfo>),
     StackTrace(Vec<FrameInfo>),
     Scopes(Vec<Scope>),
     Variables(Vec<Variable>),
@@ -319,6 +332,12 @@ pub struct DebugHook {
     /// are never reused across stops.
     ref_table: HashMap<i64, RefTarget>,
     next_ref: i64,
+    /// Per-stop enumeration of the current fiber + its caller chain.
+    /// Thread id = index + 1 (the current fiber is always id 1). Reset each stop.
+    threads: Vec<u64>,
+    /// Per-stop map of DAP frameId -> (fiber pointer, frame index). Reset each stop.
+    frame_table: HashMap<i64, (u64, i32)>,
+    next_frame_id: i64,
     /// Lines for which a condition-error warning has already been emitted.
     /// `insert` returns true only the first time for each line → one warning.
     warned_lines: HashSet<i32>,
@@ -368,6 +387,9 @@ impl DebugSession {
                 event_tx,
                 ref_table: HashMap::new(),
                 next_ref: 1,
+                threads: Vec::new(),
+                frame_table: HashMap::new(),
+                next_frame_id: 0,
                 warned_lines: HashSet::new(),
                 pause,
                 exc_filters,
@@ -399,19 +421,31 @@ impl DebugSession {
         }
     }
 
-    /// Request the current call stack (top frame first). Valid while stopped.
-    pub fn stack_trace(&self) -> Vec<FrameInfo> {
-        let _ = self.cmd_tx.send(DebugCommand::StackTrace);
+    /// The live fibers as DAP threads (current + caller chain). Valid while stopped.
+    pub fn threads(&self) -> Vec<ThreadInfo> {
+        let _ = self.cmd_tx.send(DebugCommand::Threads);
+        match self.event_rx.recv() {
+            Ok(DebugEvent::Threads(t)) => t,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Request the call stack for the given DAP thread id (1-based; 1 = current fiber).
+    /// Populates the per-stop frame table so subsequent `scopes`/`evaluate` calls can
+    /// resolve frame ids. Valid while stopped.
+    pub fn stack_trace(&self, thread_id: i64) -> Vec<FrameInfo> {
+        let _ = self.cmd_tx.send(DebugCommand::StackTrace { thread_id });
         match self.event_rx.recv() {
             Ok(DebugEvent::StackTrace(frames)) => frames,
             _ => Vec::new(),
         }
     }
 
-    /// Scopes available at `frame_index` (0 = innermost). Returns [Locals, Module].
-    /// Valid while stopped.
-    pub fn scopes(&self, frame_index: i32) -> Vec<Scope> {
-        let _ = self.cmd_tx.send(DebugCommand::Scopes { frame_index });
+    /// Scopes available at `frame_id` (a DAP frame id returned by `stack_trace`).
+    /// Returns [Locals, Module]. Valid while stopped; requires a preceding `stack_trace`
+    /// call this stop to populate the frame table.
+    pub fn scopes(&self, frame_id: i64) -> Vec<Scope> {
+        let _ = self.cmd_tx.send(DebugCommand::Scopes { frame_id });
         match self.event_rx.recv() {
             Ok(DebugEvent::Scopes(s)) => s,
             _ => Vec::new(),
@@ -429,11 +463,12 @@ impl DebugSession {
     }
 
     /// Evaluate a Wren path expression in the given frame while stopped.
+    /// `frame_id` is a DAP frame id returned by a prior `stack_trace` call this stop.
     /// Only path expressions are supported (identifier, field, subscript, this,
     /// literals); operators return an error ("operators not yet supported").
-    pub fn evaluate(&self, frame_index: i32, expr: &str) -> Result<EvalOutcome, String> {
+    pub fn evaluate(&self, frame_id: i64, expr: &str) -> Result<EvalOutcome, String> {
         let _ = self.cmd_tx.send(DebugCommand::Evaluate {
-            frame_index,
+            frame_id,
             expr: expr.to_string(),
         });
         match self.event_rx.recv() {
@@ -476,23 +511,50 @@ impl DebugSession {
 /// Service inspection/step commands while parked at a stop. Returns when the
 /// controller resumes (Continue / a step / channel close). `depth` is the
 /// current call depth, used to seed step modes.
-fn serve_commands(vm: *mut WrenVM, fiber: *mut ObjFiber, hook: &mut DebugHook, depth: usize) {
+fn serve_commands(vm: *mut WrenVM, _fiber: *mut ObjFiber, hook: &mut DebugHook, depth: usize) {
     loop {
         match hook.cmd_rx.recv() {
-            Ok(DebugCommand::StackTrace) => {
-                let frames = collect_frames(fiber);
+            Ok(DebugCommand::Threads) => {
+                // A lone fiber is the main fiber — keep the long-standing "main"
+                // label; only label fibers "fiber N" when there is a caller chain.
+                let single = hook.threads.len() == 1;
+                let threads: Vec<ThreadInfo> = (0..hook.threads.len())
+                    .map(|i| ThreadInfo {
+                        id: (i + 1) as i64,
+                        name: if single { "main".to_string() } else { format!("fiber {}", i + 1) },
+                    })
+                    .collect();
+                let _ = hook.event_tx.send(DebugEvent::Threads(threads));
+            }
+            Ok(DebugCommand::StackTrace { thread_id }) => {
+                let frames = match thread_fiber(hook, thread_id) {
+                    Some(fp) => {
+                        let mut frames = collect_frames(fp as *mut ObjFiber);
+                        for (i, fr) in frames.iter_mut().enumerate() {
+                            fr.id = alloc_frame_id(hook, fp, i as i32);
+                        }
+                        frames
+                    }
+                    None => Vec::new(),
+                };
                 let _ = hook.event_tx.send(DebugEvent::StackTrace(frames));
             }
-            Ok(DebugCommand::Scopes { frame_index }) => {
-                let scopes = build_scopes(hook, frame_index);
+            Ok(DebugCommand::Scopes { frame_id }) => {
+                let scopes = match hook.frame_table.get(&frame_id).copied() {
+                    Some((fp, frame)) => build_scopes(hook, fp, frame),
+                    None => Vec::new(),
+                };
                 let _ = hook.event_tx.send(DebugEvent::Scopes(scopes));
             }
             Ok(DebugCommand::Variables { var_ref }) => {
-                let vars = build_variables(vm, fiber, hook, var_ref);
+                let vars = build_variables(vm, hook, var_ref);
                 let _ = hook.event_tx.send(DebugEvent::Variables(vars));
             }
-            Ok(DebugCommand::Evaluate { frame_index, expr }) => {
-                let r = eval_expression(vm, fiber, hook, frame_index, &expr);
+            Ok(DebugCommand::Evaluate { frame_id, expr }) => {
+                let r = match hook.frame_table.get(&frame_id).copied() {
+                    Some((fp, frame)) => eval_expression(vm, fp as *mut ObjFiber, hook, frame, &expr),
+                    None => Err("unknown frame".to_string()),
+                };
                 let _ = hook.event_tx.send(DebugEvent::Evaluate(r));
             }
             Ok(DebugCommand::ExceptionInfo) => {
@@ -585,9 +647,8 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         hook.step = None; // any stop clears an in-progress step
         let reason = if bp_hit { "breakpoint" } else if pause_hit { "pause" } else { "step" };
 
-        // Reset the variablesReference table — handles are only valid for this stop.
-        hook.ref_table.clear();
-        hook.next_ref = 1;
+        // Reset per-stop inspection state (ref table + fiber enumeration).
+        reset_stop_state(hook, fiber);
 
         // Pause: notify the controller and service commands until resumed.
         let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason });
@@ -622,9 +683,8 @@ extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber)
         let line = unsafe { ffi::shimDebugCurrentLine(fiber) };
         let depth = unsafe { ffi::shimDebugFrameCount(fiber) } as usize;
 
-        // Reset the per-stop reference table (handles valid only this stop).
-        hook.ref_table.clear();
-        hook.next_ref = 1;
+        // Reset per-stop inspection state (ref table + fiber enumeration).
+        reset_stop_state(hook, fiber);
         hook.error_value = Some(unsafe { ffi::shimDebugFiberError(fiber) });
 
         let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason: "exception" });
@@ -729,6 +789,37 @@ fn format_logpoint(vm: *mut WrenVM, fiber: *mut ObjFiber, segs: &[LogSeg]) -> St
 
 // ── Ref-table helpers ──────────────────────────────────────────────────────
 
+/// Reset all per-stop inspection state and enumerate the fiber list.
+/// Called at the start of every stop (line hook and error hook).
+fn reset_stop_state(hook: &mut DebugHook, fiber: *mut ObjFiber) {
+    hook.ref_table.clear();
+    hook.next_ref = 1;
+    hook.threads.clear();
+    let mut f = fiber;
+    let mut guard = 0;
+    while !f.is_null() && guard < 1024 {
+        hook.threads.push(f as u64);
+        f = unsafe { ffi::shimDebugFiberCaller(f) };
+        guard += 1;
+    }
+    hook.frame_table.clear();
+    hook.next_frame_id = 0;
+}
+
+/// Resolve a DAP thread id (1-based) to its fiber pointer.
+fn thread_fiber(hook: &DebugHook, thread_id: i64) -> Option<u64> {
+    if thread_id < 1 { return None; }
+    hook.threads.get((thread_id - 1) as usize).copied()
+}
+
+/// Allocate a frameId for (fiber, frame) and remember it for this stop.
+fn alloc_frame_id(hook: &mut DebugHook, fiber: u64, frame: i32) -> i64 {
+    let id = hook.next_frame_id;
+    hook.next_frame_id += 1;
+    hook.frame_table.insert(id, (fiber, frame));
+    id
+}
+
 /// Allocate a new variablesReference in the hook's per-stop table.
 fn alloc_ref(hook: &mut DebugHook, target: RefTarget) -> i64 {
     let r = hook.next_ref;
@@ -738,38 +829,33 @@ fn alloc_ref(hook: &mut DebugHook, target: RefTarget) -> i64 {
 }
 
 /// Build the two standard scopes for a frame: Locals and Module.
-fn build_scopes(hook: &mut DebugHook, frame: i32) -> Vec<Scope> {
+fn build_scopes(hook: &mut DebugHook, fiber: u64, frame: i32) -> Vec<Scope> {
     vec![
         Scope {
             name: "Locals".into(),
-            var_ref: alloc_ref(hook, RefTarget::Locals { frame }),
+            var_ref: alloc_ref(hook, RefTarget::Locals { fiber, frame }),
         },
         Scope {
             name: "Module".into(),
-            var_ref: alloc_ref(hook, RefTarget::Module { frame }),
+            var_ref: alloc_ref(hook, RefTarget::Module { fiber, frame }),
         },
     ]
 }
 
 /// Look up the ref target (copying the small enum to drop the `hook` borrow),
 /// then delegate to the appropriate helper.
-fn build_variables(
-    vm: *mut WrenVM,
-    fiber: *mut ObjFiber,
-    hook: &mut DebugHook,
-    var_ref: i64,
-) -> Vec<Variable> {
+fn build_variables(vm: *mut WrenVM, hook: &mut DebugHook, var_ref: i64) -> Vec<Variable> {
     // Copy the target out so the borrow on hook.ref_table ends here.
     let target = match hook.ref_table.get(&var_ref) {
-        Some(RefTarget::Locals { frame }) => Target::Locals(*frame),
-        Some(RefTarget::Module { frame }) => Target::Module(*frame),
+        Some(RefTarget::Locals { fiber, frame }) => Target::Locals(*fiber, *frame),
+        Some(RefTarget::Module { fiber, frame }) => Target::Module(*fiber, *frame),
         Some(RefTarget::Object { value }) => Target::Object(*value),
         None => return Vec::new(),
     };
     // hook borrow is now gone — safe to mutate hook via helpers.
     match target {
-        Target::Locals(frame) => locals_of(vm, fiber, hook, frame),
-        Target::Module(frame) => module_of(vm, fiber, hook, frame),
+        Target::Locals(fiber, frame) => locals_of(vm, fiber as *mut ObjFiber, hook, frame),
+        Target::Module(fiber, frame) => module_of(vm, fiber as *mut ObjFiber, hook, frame),
         Target::Object(value) => object_children(vm, hook, value),
     }
 }
@@ -1354,7 +1440,7 @@ fn collect_frames(fiber: *mut ObjFiber) -> Vec<FrameInfo> {
                     .into_owned()
             };
             let module = cstr(unsafe { ffi::shimDebugFrameModule(fiber, i) });
-            FrameInfo { name, line, module }
+            FrameInfo { name, line, module, id: 0 }
         })
         .collect()
 }
@@ -1556,7 +1642,9 @@ System.print(\"after\")
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(3));
-        let scopes = session.scopes(0);
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
+        let scopes = session.scopes(top);
         let locals_ref = scopes[0].var_ref;
         let locals = session.variables(locals_ref);
         let names: Vec<&str> = locals.iter().map(|l| l.name.as_str()).collect();
@@ -1612,7 +1700,7 @@ Foo.bar()
         });
 
         assert_eq!(session.wait_stopped(), Some(3));
-        let frames = session.stack_trace();
+        let frames = session.stack_trace(1);
         assert!(frames.len() >= 2, "expected >=2 frames, got {frames:?}");
         assert_eq!(frames[0].line, 3, "top frame should be at the breakpoint line");
         session.resume();
@@ -1657,7 +1745,9 @@ class Point {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(10));
-        let locals = session.variables(session.scopes(0)[0].var_ref);
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
+        let locals = session.variables(session.scopes(top)[0].var_ref);
 
         let list = locals.iter().find(|v| v.name == "list").expect("list local");
         assert!(list.var_ref > 0, "list should be expandable");
@@ -1732,7 +1822,9 @@ class Dog is Animal {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(14));
-        let locals = session.variables(session.scopes(0)[0].var_ref);
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
+        let locals = session.variables(session.scopes(top)[0].var_ref);
 
         let d = locals.iter().find(|v| v.name == "d").expect("d local");
         assert!(d.var_ref > 0, "Dog instance should be expandable");
@@ -1802,12 +1894,14 @@ class Point {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(11));
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
 
-        assert_eq!(session.evaluate(0, "n").unwrap().result, "41");
-        assert_eq!(session.evaluate(0, "list[0]").unwrap().result, "10");
-        assert_eq!(session.evaluate(0, "p.x").unwrap().result, "1"); // field _x
-        assert!(session.evaluate(0, "list").unwrap().var_ref > 0);   // expandable
-        assert!(session.evaluate(0, "nope").is_err());               // unknown ident
+        assert_eq!(session.evaluate(top, "n").unwrap().result, "41");
+        assert_eq!(session.evaluate(top, "list[0]").unwrap().result, "10");
+        assert_eq!(session.evaluate(top, "p.x").unwrap().result, "1"); // field _x
+        assert!(session.evaluate(top, "list").unwrap().var_ref > 0);   // expandable
+        assert!(session.evaluate(top, "nope").is_err());               // unknown ident
 
         session.resume();
         assert!(handle.join().unwrap());
@@ -1828,7 +1922,9 @@ class Point {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(4));
-        let scopes = session.scopes(0);
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
+        let scopes = session.scopes(top);
         let names: Vec<&str> = scopes.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["Locals", "Module"]);
 
@@ -1869,14 +1965,16 @@ class Point {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(3));
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
 
         assert_eq!(
-            session.evaluate(0, "z == null").unwrap().result,
+            session.evaluate(top, "z == null").unwrap().result,
             "true",
             "null handle == null literal must evaluate to true"
         );
         assert_eq!(
-            session.evaluate(0, "z != null").unwrap().result,
+            session.evaluate(top, "z != null").unwrap().result,
             "false",
             "null handle != null literal must evaluate to false"
         );
@@ -1936,8 +2034,10 @@ class Dog is Animal {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(14));
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
 
-        let outcome = session.evaluate(0, "d.breed").unwrap();
+        let outcome = session.evaluate(top, "d.breed").unwrap();
         assert_eq!(
             outcome.result, "\"Lab\"",
             "d.breed must return the own field _breed value"
@@ -1970,9 +2070,11 @@ class Dog is Animal {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(3));
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
 
         assert_eq!(
-            session.evaluate(0, "m[\"k\"]").unwrap().result,
+            session.evaluate(top, "m[\"k\"]").unwrap().result,
             "7",
             "map subscript with string key must return the value"
         );
@@ -2021,7 +2123,9 @@ class Dog is Animal {
         // First (and only) stop is the i==2 iteration.
         assert_eq!(session.wait_stopped(), Some(2));
         // Confirm the value of i is 2 there.
-        let s = session.scopes(0);
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
+        let s = session.scopes(top);
         let vars = session.variables(s[0].var_ref);
         assert!(vars.iter().any(|v| v.name == "i" && v.value == "2"));
         session.resume();
@@ -2049,13 +2153,15 @@ class Dog is Animal {
             r.is_ok()
         });
         assert_eq!(session.wait_stopped(), Some(5));
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
 
-        assert_eq!(session.evaluate(0, "n + 1").unwrap().result, "42");
-        assert_eq!(session.evaluate(0, "n > 5").unwrap().result, "true");
-        assert_eq!(session.evaluate(0, "n == 41").unwrap().result, "true");
-        assert_eq!(session.evaluate(0, "!flag").unwrap().result, "true");
-        assert_eq!(session.evaluate(0, "s == \"hi\"").unwrap().result, "true");
-        assert!(session.evaluate(0, "n + s").is_err()); // type mismatch
+        assert_eq!(session.evaluate(top, "n + 1").unwrap().result, "42");
+        assert_eq!(session.evaluate(top, "n > 5").unwrap().result, "true");
+        assert_eq!(session.evaluate(top, "n == 41").unwrap().result, "true");
+        assert_eq!(session.evaluate(top, "!flag").unwrap().result, "true");
+        assert_eq!(session.evaluate(top, "s == \"hi\"").unwrap().result, "true");
+        assert!(session.evaluate(top, "n + s").is_err()); // type mismatch
 
         session.resume();
         assert!(handle.join().unwrap());
@@ -2153,7 +2259,7 @@ class Dog is Animal {
             other => panic!("expected exception stop, got {other:?}"),
         }
         // The error is inspectable: a non-empty stack and a rendered error message.
-        assert!(!session.stack_trace().is_empty());
+        assert!(!session.stack_trace(1).is_empty());
         let info = session.exception_info();
         assert!(info.contains("bounds"), "error message was: {info}");
         // Resume → the uncaught error terminates the program.
@@ -2319,7 +2425,7 @@ class Dog is Animal {
             vm.detach_debugger();
         });
         assert_eq!(session.wait_stopped(), Some(2));
-        let frames = session.stack_trace();
+        let frames = session.stack_trace(1);
         assert!(!frames.is_empty());
         assert_eq!(frames[0].module, "main", "top frame module should be the program module");
         session.resume();
@@ -2355,7 +2461,7 @@ class Dog is Animal {
             let _ = lib_src; // keep the reference local for clarity
         });
         assert_eq!(session.wait_stopped(), Some(2));
-        let frames = session.stack_trace();
+        let frames = session.stack_trace(1);
         assert_eq!(frames[0].module, "lib", "should be stopped inside lib");
         session.resume();
         handle.join().unwrap();
@@ -2379,6 +2485,121 @@ class Dog is Animal {
         assert!(bps.spec("a", 11).is_some());
         assert!(bps.spec("a", 10).is_none(), "old 'a' line removed");
         assert!(bps.spec("b", 20).is_some(), "'b' untouched");
+    }
+
+    #[test]
+    fn threads_lists_current_and_caller_fibers() {
+        use super::BreakpointSpec;
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        // worker.call() runs the worker fiber with main as its caller; the
+        // breakpoint on line 3 stops inside the worker.
+        let src = "var worker = Fiber.new {\n  var x = 42\n  System.print(x)\n}\nworker.call()\nSystem.print(\"done\")\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 3), BreakpointSpec::plain());
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        assert_eq!(session.wait_stopped(), Some(3));
+        let threads = session.threads();
+        assert_eq!(threads.len(), 2, "current worker (id 1) + caller main (id 2)");
+        assert_eq!(threads[0].id, 1);
+        assert_eq!(threads[1].id, 2);
+        session.resume();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn threads_single_fiber_returns_one() {
+        use super::BreakpointSpec;
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        let src = "var a = 1\nvar b = 2\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::plain());
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        assert_eq!(session.wait_stopped(), Some(2));
+        let threads = session.threads();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, 1);
+        session.resume();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn scopes_still_read_current_fiber_locals() {
+        use super::BreakpointSpec;
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        let src = "var a = 1\nvar b = 2\nSystem.print(a)\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 3), BreakpointSpec::plain());
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        assert_eq!(session.wait_stopped(), Some(3));
+        let frames = session.stack_trace(1);
+        let top = frames[0].id;
+        let scopes = session.scopes(top);
+        let module_ref = scopes.iter().find(|s| s.name == "Module").unwrap().var_ref;
+        let vars = session.variables(module_ref);
+        assert!(vars.iter().any(|v| v.name == "a"));
+        session.resume();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn caller_fiber_stack_and_locals_are_inspectable() {
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        let src = "var worker = Fiber.new {\n  var x = 42\n  System.print(x)\n}\nworker.call()\nSystem.print(\"done\")\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), super::BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 3), super::BreakpointSpec::plain());
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        assert_eq!(session.wait_stopped(), Some(3));
+        // Thread 1 = worker (current), thread 2 = main (caller).
+        let worker_frames = session.stack_trace(1);
+        assert!(!worker_frames.is_empty());
+        let main_frames = session.stack_trace(2);
+        assert!(!main_frames.is_empty(), "caller fiber must have frames");
+        // The caller (main) is suspended at the `worker.call()` line (5).
+        assert_eq!(main_frames[0].line, 5);
+        // Inspect the caller's Module scope — it holds `worker`.
+        let main_top = main_frames[0].id;
+        let scopes = session.scopes(main_top);
+        let module_ref = scopes.iter().find(|s| s.name == "Module").unwrap().var_ref;
+        let vars = session.variables(module_ref);
+        assert!(vars.iter().any(|v| v.name == "worker"), "caller's module var visible");
+        session.resume();
+        handle.join().unwrap();
     }
 
 }

@@ -17,7 +17,7 @@ fn breakpoint_pause_stack_resume_via_public_api() {
     });
 
     assert_eq!(session.wait_stopped(), Some(2));
-    let frames = session.stack_trace();
+    let frames = session.stack_trace(1);
     assert!(!frames.is_empty());
     assert_eq!(frames[0].line, 2);
     session.resume();

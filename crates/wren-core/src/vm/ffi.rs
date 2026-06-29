@@ -307,6 +307,9 @@ extern "C" {
     /// Returns 1 if the pending error on `fiber` would be caught by a `Fiber.try`
     /// in the caller chain, 0 otherwise. Read-only; valid only while VM is parked.
     pub fn shimDebugFiberErrorIsCaught(fiber: *mut ObjFiber) -> c_int;
+    /// The caller fiber of `fiber` (the fiber suspended waiting on it), or NULL.
+    /// Read-only; valid only while the VM is parked.
+    pub fn shimDebugFiberCaller(fiber: *mut ObjFiber) -> *mut ObjFiber;
     pub fn shimDebugCurrentLine(fiber: *mut ObjFiber) -> c_int;
     pub fn shimDebugFrameCount(fiber: *mut ObjFiber) -> c_int;
     pub fn shimDebugFrameLine(fiber: *mut ObjFiber, index: c_int) -> c_int;

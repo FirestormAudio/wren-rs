@@ -175,6 +175,10 @@ uint64_t shimDebugFiberError(ObjFiber* fiber);
 // chain walk in runtimeError(). Read-only; valid only while parked.
 int shimDebugFiberErrorIsCaught(ObjFiber* fiber);
 
+// The caller fiber of `fiber` (the fiber suspended waiting on it), or NULL.
+// Read-only; valid only while the VM is parked.
+ObjFiber* shimDebugFiberCaller(ObjFiber* fiber);
+
 // ── Primitive-value extraction ─────────────────────────────────────────────
 //
 // These shims expose IS_* / AS_* macros through the FFI boundary so Rust can

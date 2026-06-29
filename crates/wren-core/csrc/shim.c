@@ -592,6 +592,14 @@ uint64_t shimDebugFiberError(ObjFiber* fiber)
   return (uint64_t)fiber->error;
 }
 
+// The caller fiber of `fiber` (the fiber suspended waiting on it), or NULL.
+// Read-only; valid only while the VM is parked.
+ObjFiber* shimDebugFiberCaller(ObjFiber* fiber)
+{
+    if (fiber == NULL) return NULL;
+    return fiber->caller;
+}
+
 // Returns 1 if the current error would be caught by a `Fiber.try` somewhere in
 // the caller chain (any fiber in FIBER_TRY state), 0 otherwise. Replicates the
 // chain walk in runtimeError(). Read-only; valid only while parked.

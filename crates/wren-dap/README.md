@@ -39,8 +39,15 @@ Status: experimental MVP. `launch` only (no `attach`). Multi-file programs via `
   `output` events without stopping the program.
 - **Pause**: send a `pause` request to interrupt a running program at the very
   next source line. The VM emits a `stopped` event with `reason: "pause"`.
-- Stepping (`next`, `stepIn`, `stepOut`) is supported for single-threaded
-  programs; fiber-based concurrency is not yet modelled as separate DAP threads.
+- **Fibers as threads**: when stopped inside a `Fiber.call`/`Fiber.try` worker,
+  the Threads / Call-Stack view lists the current fiber and its suspended callers
+  as separate DAP threads. You can inspect each fiber's stack frames, scopes,
+  local variables, and evaluate expressions in them.
+  Limitations: only the current fiber and its direct caller chain are enumerable
+  (arbitrary suspended fibers held in variables are not listed); resume and step
+  commands (`continue`, `next`, `stepIn`, `stepOut`) are global — they advance
+  the whole VM, not a single fiber.
+- Stepping (`next`, `stepIn`, `stepOut`) is supported.
 - Only `launch` is supported; `attach` is not implemented.
 - **Exception breakpoints** (`supportsExceptionInfoRequest: true`): the
   debugger can break on runtime errors. Two filters are available in the

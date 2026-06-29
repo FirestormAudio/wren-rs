@@ -56,9 +56,7 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
                 write(&writer, &event(&seq, "initialized", Value::Null));
             }
             "threads" => {
-                write(&writer, &response_with_seq(&seq, &message, json!({
-                    "threads": [{"id": 1, "name": "main"}]
-                })));
+                let _ = driver.send(DriverCommand::Threads { request: message.clone() });
             }
             "configurationDone" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));

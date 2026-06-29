@@ -31,6 +31,7 @@ impl ModuleRegistry {
 pub enum DriverCommand {
     Launch { program: String },
     Continue { request: Value },
+    Threads { request: Value },
     StackTrace { request: Value },
     Scopes { request: Value },
     Variables { request: Value },
@@ -67,15 +68,25 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                         run_until_stop(&writer, &seq, s);
                     }
                 }
+                DriverCommand::Threads { request } => {
+                    let threads = session.as_ref().map(|s| s.threads()).unwrap_or_default();
+                    let arr: Vec<Value> = if threads.is_empty() {
+                        vec![json!({ "id": 1, "name": "main" })]
+                    } else {
+                        threads.iter().map(|t| json!({ "id": t.id, "name": t.name })).collect()
+                    };
+                    write(&writer, &response_with_seq(&seq, &request, json!({ "threads": arr })));
+                }
                 DriverCommand::StackTrace { request } => {
-                    let frames = session.as_ref().map(|s| s.stack_trace()).unwrap_or_default();
-                    let stack_frames: Vec<Value> = frames.iter().enumerate().map(|(i, f)| {
+                    let thread_id = request["arguments"]["threadId"].as_i64().unwrap_or(1);
+                    let frames = session.as_ref().map(|s| s.stack_trace(thread_id)).unwrap_or_default();
+                    let stack_frames: Vec<Value> = frames.iter().map(|f| {
                         let source = match registry.path_for(&f.module) {
                             Some(path) => json!({ "name": format!("{}.wren", f.module), "path": path }),
                             None => json!({ "name": f.module }),
                         };
                         json!({
-                            "id": i as i64,
+                            "id": f.id,
                             "name": f.name,
                             "line": f.line,
                             "column": 0,
@@ -89,7 +100,7 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                     })));
                 }
                 DriverCommand::Scopes { request } => {
-                    let frame_id = request["arguments"]["frameId"].as_i64().unwrap_or(0) as i32;
+                    let frame_id = request["arguments"]["frameId"].as_i64().unwrap_or(0);
                     let scopes = session.as_ref().map(|s| s.scopes(frame_id)).unwrap_or_default();
                     let arr: Vec<Value> = scopes.iter().map(|sc| json!({
                         "name": sc.name, "variablesReference": sc.var_ref, "expensive": false
@@ -107,7 +118,7 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                 DriverCommand::Evaluate { request } => {
                     let args = &request["arguments"];
                     let expr = args["expression"].as_str().unwrap_or("");
-                    let frame_id = args["frameId"].as_i64().unwrap_or(0) as i32;
+                    let frame_id = args["frameId"].as_i64().unwrap_or(0);
                     let resp = match session.as_ref().map(|s| s.evaluate(frame_id, expr)) {
                         Some(Ok(out)) => response_with_seq(&seq, &request, json!({
                             "result": out.result,

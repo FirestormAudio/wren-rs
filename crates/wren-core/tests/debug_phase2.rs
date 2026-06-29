@@ -50,7 +50,9 @@ fn locals_report_in_scope_values_via_public_api() {
     });
 
     assert_eq!(session.wait_stopped(), Some(4));
-    let scopes = session.scopes(0);
+    // stack_trace populates the per-stop frame table that scopes() resolves against.
+    let top = session.stack_trace(1)[0].id;
+    let scopes = session.scopes(top);
     let locals = session.variables(scopes[0].var_ref);
     let names: Vec<&str> = locals.iter().map(|l| l.name.as_str()).collect();
     assert!(names.contains(&"name"));

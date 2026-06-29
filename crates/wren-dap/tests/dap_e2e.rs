@@ -996,6 +996,46 @@ fn dap_expands_structured_variables() {
 }
 
 #[test]
+fn fibers_appear_as_threads_with_caller_stack() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("fiber_threads.wren");
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":3}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut thread_count = 0;
+    let mut caller_has_frames = false;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"threads"}))).unwrap();
+        }
+        if m["command"] == "threads" && m["type"] == "response" {
+            thread_count = m["body"]["threads"].as_array().map(|a| a.len()).unwrap_or(0);
+            // Request the caller fiber's stack (thread id 2).
+            client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"stackTrace","arguments":{"threadId":2}}))).unwrap();
+        }
+        if m["command"] == "stackTrace" && m["type"] == "response" {
+            caller_has_frames = m["body"]["stackFrames"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            client.write_all(&frame(serde_json::json!({"seq":12,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" { break; }
+    }
+    assert_eq!(thread_count, 2, "worker + caller main");
+    assert!(caller_has_frames, "caller fiber should have a non-empty stack");
+
+    to_server.close();
+    server.join().unwrap();
+}
+
+#[test]
 fn breakpoint_in_imported_file_reports_helper_source() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
