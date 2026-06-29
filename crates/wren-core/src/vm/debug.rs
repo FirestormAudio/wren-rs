@@ -101,6 +101,41 @@ impl Pause {
 
 impl Default for Pause { fn default() -> Self { Self::new() } }
 
+/// State of the two DAP exception-breakpoint filters.
+#[derive(Clone, Copy, Default)]
+struct ExcFilterState {
+    all: bool,
+    uncaught: bool,
+}
+
+/// Shared, cloneable handle to the exception-breakpoint filters. The DAP reader
+/// thread calls [`ExceptionFilters::set`]; the VM-thread error hook reads
+/// [`ExceptionFilters::snapshot`]. Mirrors [`Pause`].
+#[derive(Clone)]
+pub struct ExceptionFilters(Arc<Mutex<ExcFilterState>>);
+
+impl ExceptionFilters {
+    /// Create a handle with both filters off.
+    pub fn new() -> Self {
+        ExceptionFilters(Arc::new(Mutex::new(ExcFilterState::default())))
+    }
+    /// Replace the filter state (DAP `setExceptionBreakpoints`).
+    pub fn set(&self, all: bool, uncaught: bool) {
+        *self.0.lock().unwrap() = ExcFilterState { all, uncaught };
+    }
+    /// Read `(all, uncaught)` (error hook, on the VM thread while not parked).
+    pub(crate) fn snapshot(&self) -> (bool, bool) {
+        let s = *self.0.lock().unwrap();
+        (s.all, s.uncaught)
+    }
+}
+
+impl Default for ExceptionFilters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 thread_local! {
     static HOOK: RefCell<Option<DebugHook>> = const { RefCell::new(None) };
     static DEBUG_INFO: RefCell<HashMap<usize, Vec<DebugLocal>>> =
@@ -214,6 +249,7 @@ enum DebugCommand {
     Scopes { frame_index: i32 },
     Variables { var_ref: i64 },
     Evaluate { frame_index: i32, expr: String },
+    ExceptionInfo,
     Continue,
     StepOver,
     StepIn,
@@ -227,6 +263,7 @@ enum DebugEvent {
     Scopes(Vec<Scope>),
     Variables(Vec<Variable>),
     Evaluate(Result<EvalOutcome, String>),
+    ExceptionInfo(String),
     Terminated,
 }
 
@@ -277,6 +314,10 @@ pub struct DebugHook {
     warned_lines: HashSet<i32>,
     /// Shared pause flag; set by the controller via [`Pause::request`].
     pause: Pause,
+    /// Shared exception-breakpoint filters; read by the error hook.
+    exc_filters: ExceptionFilters,
+    /// The pending error Value handle while stopped at an exception (else None).
+    error_value: Option<u64>,
 }
 
 /// Controller side of a debug session. Lives on the driver thread.
@@ -295,13 +336,15 @@ impl DebugSession {
     /// so breakpoints can be updated at runtime through that handle.
     /// Uses a fresh [`Pause`] handle (not exposed to the caller).
     pub fn new_with_breakpoints(breakpoints: Breakpoints) -> (DebugSession, DebugHook) {
-        Self::new_with_handles(breakpoints, Pause::new())
+        Self::new_with_handles(breakpoints, Pause::new(), ExceptionFilters::new())
     }
 
-    /// Full constructor: create a controller + hook pair with the given breakpoints
-    /// *and* a caller-supplied [`Pause`] handle. The caller retains a clone of
-    /// `pause` and calls [`Pause::request`] to interrupt the VM at any time.
-    pub fn new_with_handles(breakpoints: Breakpoints, pause: Pause) -> (DebugSession, DebugHook) {
+    /// Full constructor: breakpoints + a [`Pause`] handle + [`ExceptionFilters`].
+    pub fn new_with_handles(
+        breakpoints: Breakpoints,
+        pause: Pause,
+        exc_filters: ExceptionFilters,
+    ) -> (DebugSession, DebugHook) {
         let (cmd_tx, cmd_rx) = channel();
         let (event_tx, event_rx) = channel();
         (
@@ -317,6 +360,8 @@ impl DebugSession {
                 next_ref: 1,
                 warned_lines: HashSet::new(),
                 pause,
+                exc_filters,
+                error_value: None,
             },
         )
     }
@@ -406,6 +451,63 @@ impl DebugSession {
     pub fn step_out(&self) {
         let _ = self.cmd_tx.send(DebugCommand::StepOut);
     }
+
+    /// Rendered description of the error at an exception stop (else "<no error>").
+    /// Valid while stopped.
+    pub fn exception_info(&self) -> String {
+        let _ = self.cmd_tx.send(DebugCommand::ExceptionInfo);
+        match self.event_rx.recv() {
+            Ok(DebugEvent::ExceptionInfo(s)) => s,
+            _ => "<no error>".to_string(),
+        }
+    }
+}
+
+/// Service inspection/step commands while parked at a stop. Returns when the
+/// controller resumes (Continue / a step / channel close). `depth` is the
+/// current call depth, used to seed step modes.
+fn serve_commands(vm: *mut WrenVM, fiber: *mut ObjFiber, hook: &mut DebugHook, depth: usize) {
+    loop {
+        match hook.cmd_rx.recv() {
+            Ok(DebugCommand::StackTrace) => {
+                let frames = collect_frames(fiber);
+                let _ = hook.event_tx.send(DebugEvent::StackTrace(frames));
+            }
+            Ok(DebugCommand::Scopes { frame_index }) => {
+                let scopes = build_scopes(hook, frame_index);
+                let _ = hook.event_tx.send(DebugEvent::Scopes(scopes));
+            }
+            Ok(DebugCommand::Variables { var_ref }) => {
+                let vars = build_variables(vm, fiber, hook, var_ref);
+                let _ = hook.event_tx.send(DebugEvent::Variables(vars));
+            }
+            Ok(DebugCommand::Evaluate { frame_index, expr }) => {
+                let r = eval_expression(vm, fiber, hook, frame_index, &expr);
+                let _ = hook.event_tx.send(DebugEvent::Evaluate(r));
+            }
+            Ok(DebugCommand::ExceptionInfo) => {
+                let text = match hook.error_value {
+                    Some(h) => cstr(unsafe { ffi::shimDebugRenderValue(vm, h) }),
+                    None => "<no error>".to_string(),
+                };
+                let _ = hook.event_tx.send(DebugEvent::ExceptionInfo(text));
+            }
+            Ok(DebugCommand::StepOver) => {
+                hook.step = Some(StepMode { kind: StepKind::Over, start_depth: depth });
+                break;
+            }
+            Ok(DebugCommand::StepIn) => {
+                hook.step = Some(StepMode { kind: StepKind::Into, start_depth: depth });
+                break;
+            }
+            Ok(DebugCommand::StepOut) => {
+                hook.step = Some(StepMode { kind: StepKind::Out, start_depth: depth });
+                break;
+            }
+            Ok(DebugCommand::Continue) => break,
+            Err(_) => break,
+        }
+    }
 }
 
 extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: *mut c_uchar) {
@@ -477,40 +579,49 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
 
         // Pause: notify the controller and service commands until resumed.
         let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason });
-        loop {
-            match hook.cmd_rx.recv() {
-                Ok(DebugCommand::StackTrace) => {
-                    let frames = collect_frames(fiber);
-                    let _ = hook.event_tx.send(DebugEvent::StackTrace(frames));
-                }
-                Ok(DebugCommand::Scopes { frame_index }) => {
-                    let scopes = build_scopes(hook, frame_index);
-                    let _ = hook.event_tx.send(DebugEvent::Scopes(scopes));
-                }
-                Ok(DebugCommand::Variables { var_ref }) => {
-                    let vars = build_variables(vm, fiber, hook, var_ref);
-                    let _ = hook.event_tx.send(DebugEvent::Variables(vars));
-                }
-                Ok(DebugCommand::Evaluate { frame_index, expr }) => {
-                    let r = eval_expression(vm, fiber, hook, frame_index, &expr);
-                    let _ = hook.event_tx.send(DebugEvent::Evaluate(r));
-                }
-                Ok(DebugCommand::StepOver) => {
-                    hook.step = Some(StepMode { kind: StepKind::Over, start_depth: depth });
-                    break;
-                }
-                Ok(DebugCommand::StepIn) => {
-                    hook.step = Some(StepMode { kind: StepKind::Into, start_depth: depth });
-                    break;
-                }
-                Ok(DebugCommand::StepOut) => {
-                    hook.step = Some(StepMode { kind: StepKind::Out, start_depth: depth });
-                    break;
-                }
-                Ok(DebugCommand::Continue) => break,
-                Err(_) => break,
-            }
+        serve_commands(vm, fiber, hook, depth);
+    });
+}
+
+/// Fires from the patched `RUNTIME_ERROR()` macro at a runtime error, before the
+/// fiber unwinds. Decides whether to break (per the filters) and, if so, parks
+/// exactly like a line stop. Reuses the same thread-local `HOOK`; the line hook
+/// has already returned by the time an instruction errors, so the borrows never
+/// nest.
+extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber) {
+    HOOK.with(|h| {
+        let mut guard = h.borrow_mut();
+        let Some(hook) = guard.as_mut() else { return };
+        let (all, uncaught) = hook.exc_filters.snapshot();
+        if !all && !uncaught {
+            return; // exceptions disabled → propagate normally
         }
+        let should_stop = if all {
+            true // `all` breaks on every runtime error
+        } else {
+            // `uncaught` only: break iff no Fiber.try would catch it.
+            let caught = unsafe { ffi::shimDebugFiberErrorIsCaught(fiber) } != 0;
+            !caught
+        };
+        if !should_stop {
+            return;
+        }
+
+        let line = unsafe { ffi::shimDebugCurrentLine(fiber) };
+        let depth = unsafe { ffi::shimDebugFrameCount(fiber) } as usize;
+
+        // Reset the per-stop reference table (handles valid only this stop).
+        hook.ref_table.clear();
+        hook.next_ref = 1;
+        hook.error_value = Some(unsafe { ffi::shimDebugFiberError(fiber) });
+
+        let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason: "exception" });
+        serve_commands(vm, fiber, hook, depth);
+
+        // Stepping at an exception stop is treated as resume; drop any step mode
+        // so it can't leak into a caught fiber that keeps running.
+        hook.step = None;
+        hook.error_value = None;
     });
 }
 
@@ -535,6 +646,7 @@ pub fn install(hook: DebugHook) {
         // no-ops unless the reading thread has its own `HOOK` set) — so the race
         // is benign. Only ever active under `--features debug`.
         ffi::shimSetDebugHook(Some(debug_hook_trampoline));
+        ffi::shimSetDebugErrorHook(Some(debug_error_hook_trampoline));
     }
 }
 
@@ -1236,9 +1348,20 @@ fn collect_frames(fiber: *mut ObjFiber) -> Vec<FrameInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::DebugSession;
+    use super::{Breakpoints, DebugSession, DebugStop, ExceptionFilters, Pause};
     use crate::vm::CWrenVm;
     use std::collections::HashSet;
+
+    #[test]
+    fn exception_filters_snapshot_roundtrip() {
+        let f = ExceptionFilters::new();
+        assert_eq!(f.snapshot(), (false, false));
+        f.set(true, false);
+        assert_eq!(f.snapshot(), (true, false));
+        let g = f.clone(); // shares the same state
+        g.set(false, true);
+        assert_eq!(f.snapshot(), (false, true));
+    }
 
     #[test]
     fn pauses_and_resumes_at_breakpoint() {
@@ -1994,13 +2117,45 @@ class Dog is Animal {
     }
 
     #[test]
+    fn uncaught_error_stops_with_exception_reason_when_all_filter_set() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        // List subscript out of bounds is a deterministic runtime error.
+        let src = "var a = [1, 2, 3]\na[10]\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let filters = ExceptionFilters::new();
+        filters.set(true, false); // `all`
+        let (session, hook) =
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        // The first event is an exception stop.
+        match session.wait_event() {
+            DebugStop::Stopped { reason, .. } => assert_eq!(reason, "exception"),
+            other => panic!("expected exception stop, got {other:?}"),
+        }
+        // The error is inspectable: a non-empty stack and a rendered error message.
+        assert!(!session.stack_trace().is_empty());
+        let info = session.exception_info();
+        assert!(info.contains("bounds"), "error message was: {info}");
+        // Resume → the uncaught error terminates the program.
+        session.resume();
+        assert!(!handle.join().unwrap(), "uncaught error should fail interpret");
+    }
+
+    #[test]
     fn pause_stops_at_next_line() {
         use super::{Breakpoints, DebugStop, Pause};
         use crate::vm::CWrenVm;
         use std::collections::HashSet;
         let bps = Breakpoints::new(HashSet::new());
         let pause = Pause::new();
-        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone());
+        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone(), ExceptionFilters::new());
         // Request a pause up front; the first line should stop with reason "pause".
         pause.request();
         let handle = std::thread::spawn(move || {
@@ -2016,6 +2171,125 @@ class Dog is Animal {
         }
         session.resume();
         assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn caught_error_does_not_stop_under_uncaught_filter() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        // The subscript error is caught by Fiber.try; the program then completes.
+        let src = "var f = Fiber.new {\n  var a = [1]\n  a[9]\n}\nf.try()\nSystem.print(\"recovered\")\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let filters = ExceptionFilters::new();
+        filters.set(false, true); // uncaught only
+        let (session, hook) =
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        // No stop — the caught error is filtered out; program runs to completion.
+        let mut stops = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Output { .. } => {}
+                DebugStop::Terminated => break,
+            }
+        }
+        assert_eq!(stops, 0, "caught error must not stop under uncaught filter");
+        assert!(handle.join().unwrap(), "caught error: program should succeed");
+    }
+
+    #[test]
+    fn caught_error_stops_under_all_filter() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        let src = "var f = Fiber.new {\n  var a = [1]\n  a[9]\n}\nf.try()\nSystem.print(\"recovered\")\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let filters = ExceptionFilters::new();
+        filters.set(true, false); // all
+        let (session, hook) =
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        match session.wait_event() {
+            DebugStop::Stopped { reason, .. } => assert_eq!(reason, "exception"),
+            other => panic!("expected exception stop, got {other:?}"),
+        }
+        session.resume();
+        // Drain to termination; the caught error means the program still succeeds.
+        loop {
+            match session.wait_event() {
+                DebugStop::Stopped { .. } => session.resume(),
+                DebugStop::Output { .. } => {}
+                DebugStop::Terminated => break,
+            }
+        }
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn uncaught_error_stops_under_uncaught_filter() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        let src = "var a = [1, 2, 3]\na[10]\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let filters = ExceptionFilters::new();
+        filters.set(false, true); // uncaught only
+        let (session, hook) =
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        match session.wait_event() {
+            DebugStop::Stopped { reason, .. } => assert_eq!(reason, "exception"),
+            other => panic!("expected exception stop, got {other:?}"),
+        }
+        session.resume();
+        assert!(!handle.join().unwrap());
+    }
+
+    #[test]
+    fn both_filters_off_never_stops_on_uncaught_error() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        // An uncaught runtime error with both exception filters off must NOT stop —
+        // the debugger is behaviorally transparent to errors when disabled.
+        let src = "var a = [1, 2, 3]\na[10]\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let filters = ExceptionFilters::new(); // both off (default)
+        let (session, hook) =
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        let mut stops = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Output { .. } => {}
+                DebugStop::Terminated => break,
+            }
+        }
+        assert_eq!(stops, 0, "filters off must never stop on an error");
+        assert!(!handle.join().unwrap(), "the uncaught error still terminates the program");
     }
 
 }

@@ -419,5 +419,33 @@ fn patch_wren_vm_debug(src: &str) -> String {
     );
     assert_ne!(d2.as_str(), d3.as_str(), "wren_vm.c dispatch call-site anchor not found");
 
-    d3
+    // D4: error-hook globals + setter, inserted alongside the D1 globals (before
+    // runInterpreter). A second insertion keeps the diff localized.
+    let err_globals = "// [patched by build.rs] Error hook (enabled by `debug` feature).\n\
+        typedef void (*WrenDebugErrorHookFn)(WrenVM* vm, ObjFiber* fiber);\n\
+        static WrenDebugErrorHookFn wrenDebugErrorHook = NULL;\n\
+        void shimSetDebugErrorHook(WrenDebugErrorHookFn fn) { wrenDebugErrorHook = fn; }\n\n";
+    let anchor =
+        "static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)";
+    let d4 = d3.replacen(anchor, &format!("{err_globals}{anchor}"), 1);
+    assert_ne!(d3.as_str(), d4.as_str(), "wren_vm.c error-hook globals anchor not found");
+
+    // D5: define DEBUG_ERROR_HOOK next to DEBUG_HOOK (after the no-trace branch).
+    let trace_anchor =
+        "    #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)\n  #endif";
+    let err_macro = format!(
+        "{trace_anchor}\n\n  \
+         // [patched by build.rs] Error hook fires at a runtime error, before unwind.\n  \
+         #define DEBUG_ERROR_HOOK() do {{ if (wrenDebugErrorHook != NULL) {{ \
+         wrenDebugErrorHook(vm, fiber); }} }} while (false)"
+    );
+    let d5 = d4.replacen(trace_anchor, &err_macro, 1);
+    assert_ne!(d4.as_str(), d5.as_str(), "wren_vm.c DEBUG_ERROR_HOOK macro anchor not found");
+
+    // D6: splice the hook call into RUNTIME_ERROR, after STORE_FRAME, before the
+    // unwind. `runtimeError(vm);` appears only in the RUNTIME_ERROR macro body.
+    let d6 = d5.replacen("runtimeError(vm);", "DEBUG_ERROR_HOOK(); runtimeError(vm);", 1);
+    assert_ne!(d5.as_str(), d6.as_str(), "wren_vm.c RUNTIME_ERROR splice target not found");
+
+    d6
 }

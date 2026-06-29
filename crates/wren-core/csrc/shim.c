@@ -574,6 +574,28 @@ uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i)
     return (uint64_t)module->variables.data[i];
 }
 
+// Returns the current fiber's pending error Value as an opaque handle, or
+// NULL_VAL if none. Read-only; valid only while the VM is parked.
+uint64_t shimDebugFiberError(ObjFiber* fiber)
+{
+  if (fiber == NULL) return (uint64_t)NULL_VAL;
+  return (uint64_t)fiber->error;
+}
+
+// Returns 1 if the current error would be caught by a `Fiber.try` somewhere in
+// the caller chain (any fiber in FIBER_TRY state), 0 otherwise. Replicates the
+// chain walk in runtimeError(). Read-only; valid only while parked.
+int shimDebugFiberErrorIsCaught(ObjFiber* fiber)
+{
+  ObjFiber* current = fiber;
+  while (current != NULL)
+  {
+    if (current->state == FIBER_TRY) return 1;
+    current = current->caller;
+  }
+  return 0;
+}
+
 // ── Primitive-value extraction ─────────────────────────────────────────────
 
 int    shimDebugValueIsNull(uint64_t value)   { return IS_NULL((Value)value) ? 1 : 0; }

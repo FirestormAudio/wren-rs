@@ -92,6 +92,13 @@ Console without stopping the program.
 **Pause**: use the pause button (or the Command Palette's "Debug: Pause") to
 interrupt a running program at the next source line.
 
+**Exception breakpoints**: open the Breakpoints panel and check **Uncaught
+Errors** (default) or **All Runtime Errors** to break on runtime errors. At an
+exception stop you can inspect the failing frame (stack, variables, evaluate)
+and read the error message in the Debug Console via the "Exception Info" hover.
+Resuming (`F5`) lets the error propagate — caught by a `Fiber.try`, or the
+program terminates.
+
 Current limitations (experimental): single-file `launch` only (no attach);
-`hitCondition` and exception breakpoints are not yet supported. Configure the
-adapter binary with the `wren.dap.path` setting.
+`hitCondition` and function/data breakpoints are not yet supported. Configure
+the adapter binary with the `wren.dap.path` setting.

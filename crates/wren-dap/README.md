@@ -42,4 +42,17 @@ Status: experimental MVP. Single-file `launch` only (no `attach`).
 - Stepping (`next`, `stepIn`, `stepOut`) is supported for single-threaded
   programs; fiber-based concurrency is not yet modelled as separate DAP threads.
 - Only `launch` is supported; `attach` is not implemented.
-- `hitCondition` and exception breakpoints are not yet supported.
+- **Exception breakpoints** (`supportsExceptionInfoRequest: true`): the
+  debugger can break on runtime errors. Two filters are available in the
+  editor's Breakpoints panel:
+  - **All Runtime Errors** (`filter: "all"`) — stops at every runtime error,
+    including those caught by `Fiber.try`.
+  - **Uncaught Errors** (`filter: "uncaught"`, default) — stops only when
+    the error is not caught by a `Fiber.try` call.
+
+  At an exception stop you can inspect the failing frame's call stack,
+  locals, and module variables, and evaluate expressions. The `exceptionInfo`
+  DAP request returns the error description (e.g. `"list index out of bounds"`).
+  Resuming via `continue` lets the error propagate: if caught by `Fiber.try`
+  the program recovers; otherwise it terminates.
+- `hitCondition` and function/data breakpoints are not yet supported.

@@ -163,6 +163,15 @@ const char* shimDebugModuleVarName(ObjFiber* fiber, int index, int i);
 // to frame [index]. Returns NULL_VAL if any argument is out of bounds.
 uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i);
 
+// Returns the current fiber's pending error Value as an opaque handle, or
+// NULL_VAL if none. Read-only; valid only while the VM is parked.
+uint64_t shimDebugFiberError(ObjFiber* fiber);
+
+// Returns 1 if the current error would be caught by a `Fiber.try` somewhere in
+// the caller chain (any fiber in FIBER_TRY state), 0 otherwise. Replicates the
+// chain walk in runtimeError(). Read-only; valid only while parked.
+int shimDebugFiberErrorIsCaught(ObjFiber* fiber);
+
 // ── Primitive-value extraction ─────────────────────────────────────────────
 //
 // These shims expose IS_* / AS_* macros through the FFI boundary so Rust can

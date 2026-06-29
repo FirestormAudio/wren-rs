@@ -603,6 +603,147 @@ fn logpoint_emits_output_without_stopping() {
     server.join().unwrap();
 }
 
+/// End-to-end test for exception breakpoints (uncaught filter).
+///
+/// Fixture (`error_uncaught.wren`):
+///  1  var a = [1, 2, 3]
+///  2  a[10]              ← out-of-bounds (uncaught)
+///
+/// Asserts (over the DAP wire):
+///  - `initialize` response advertises `supportsExceptionInfoRequest: true`
+///    and `exceptionBreakpointFilters` array
+///  - `setExceptionBreakpoints(["uncaught"])` → success
+///  - program emits `stopped` with `reason: "exception"`
+///  - `exceptionInfo` response `description` contains "bounds"
+///  - continue → `terminated`
+#[test]
+fn exception_uncaught_stops_and_reports_info() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("error_uncaught.wren");
+
+    // initialize
+    client.write_all(&frame(serde_json::json!({
+        "seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}
+    }))).unwrap();
+
+    // setExceptionBreakpoints with ["uncaught"]
+    client.write_all(&frame(serde_json::json!({
+        "seq":2,"type":"request","command":"setExceptionBreakpoints",
+        "arguments":{"filters":["uncaught"]}
+    }))).unwrap();
+
+    // configurationDone + launch
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+
+    let mut saw_exc_info_cap = false;
+    let mut saw_exc_filters_cap = false;
+    let mut saw_exception_stopped = false;
+    let mut exc_desc: Option<String> = None;
+    let mut terminated = false;
+
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        // Check capabilities in initialize response
+        if m["command"] == "initialize" && m["type"] == "response" {
+            if m["body"]["supportsExceptionInfoRequest"] == true {
+                saw_exc_info_cap = true;
+            }
+            if m["body"]["exceptionBreakpointFilters"].is_array() {
+                saw_exc_filters_cap = true;
+            }
+        }
+
+        // Stopped with reason "exception" → request exceptionInfo
+        if m["event"] == "stopped" && m["body"]["reason"] == "exception" {
+            saw_exception_stopped = true;
+            client.write_all(&frame(serde_json::json!({
+                "seq":10,"type":"request","command":"exceptionInfo",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+
+        // exceptionInfo response → capture description, then continue
+        if m["command"] == "exceptionInfo" && m["type"] == "response" {
+            exc_desc = Some(m["body"]["description"].as_str().unwrap_or("").to_string());
+            client.write_all(&frame(serde_json::json!({
+                "seq":11,"type":"request","command":"continue",
+                "arguments":{"threadId":1}
+            }))).unwrap();
+        }
+
+        if m["event"] == "terminated" {
+            terminated = true;
+            break;
+        }
+    }
+
+    assert!(saw_exc_info_cap, "initialize must advertise supportsExceptionInfoRequest: true");
+    assert!(saw_exc_filters_cap, "initialize must advertise exceptionBreakpointFilters array");
+    assert!(saw_exception_stopped, "program must emit stopped with reason=exception");
+    let desc = exc_desc.as_deref().unwrap_or("");
+    assert!(
+        desc.contains("bounds"),
+        "exceptionInfo description should contain 'bounds', got: {desc:?}"
+    );
+    assert!(terminated, "program should terminate after continue");
+
+    to_server.close();
+    server.join().unwrap();
+}
+
+/// End-to-end test for exception breakpoints — caught error does NOT stop.
+///
+/// Fixture (`error_caught.wren`): runs an out-of-bounds access inside
+/// `Fiber.new { … }.try()`, which catches the error.  Under the `uncaught`
+/// filter the VM must NOT emit a `stopped` event; the program should print
+/// "recovered" and terminate cleanly.
+#[test]
+fn exception_caught_does_not_stop_under_uncaught_filter() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let mut client = to_server.clone();
+    let prog = fixture("error_caught.wren");
+
+    // initialize → setExceptionBreakpoints(["uncaught"]) → configurationDone → launch
+    client.write_all(&frame(serde_json::json!({
+        "seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}
+    }))).unwrap();
+    client.write_all(&frame(serde_json::json!({
+        "seq":2,"type":"request","command":"setExceptionBreakpoints",
+        "arguments":{"filters":["uncaught"]}
+    }))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut saw_stopped = false;
+    let mut terminated = false;
+
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            saw_stopped = true;
+        }
+        if m["event"] == "terminated" {
+            terminated = true;
+            break;
+        }
+    }
+
+    assert!(!saw_stopped, "caught error under uncaught filter must NOT produce a stopped event");
+    assert!(terminated, "program should terminate cleanly");
+
+    to_server.close();
+    server.join().unwrap();
+}
+
 /// End-to-end test for the DAP `pause` request.
 ///
 /// Fixture (`loop_pause.wren`): a long loop printing 0..10000.

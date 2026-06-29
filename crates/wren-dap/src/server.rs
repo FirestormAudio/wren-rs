@@ -4,7 +4,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use wren_core::vm::{BreakpointSpec, Breakpoints, Pause};
+use wren_core::vm::{BreakpointSpec, Breakpoints, ExceptionFilters, Pause};
 
 use crate::protocol::{event, req_command, response_with_seq, Seq};
 use crate::session::{spawn_driver, DriverCommand};
@@ -24,7 +24,8 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
     let seq = Arc::new(Seq::new());
     let breakpoints = Breakpoints::new(std::collections::HashSet::new());
     let pause = Pause::new();
-    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone());
+    let exc_filters = ExceptionFilters::new();
+    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone());
 
     loop {
         let message = match crate::codec::read_message(&mut reader) {
@@ -45,6 +46,11 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
                     "supportsEvaluateForHovers": true,
                     "supportsConditionalBreakpoints": true,
                     "supportsLogPoints": true,
+                    "supportsExceptionInfoRequest": true,
+                    "exceptionBreakpointFilters": [
+                        { "filter": "all", "label": "All Runtime Errors", "default": false },
+                        { "filter": "uncaught", "label": "Uncaught Errors", "default": true }
+                    ]
                 })));
                 write(&writer, &event(&seq, "initialized", Value::Null));
             }
@@ -93,6 +99,15 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             "stepOut" => { let _ = driver.send(DriverCommand::StepOut { request: message.clone() }); }
             "continue" => {
                 let _ = driver.send(DriverCommand::Continue { request: message.clone() });
+            }
+            "setExceptionBreakpoints" => {
+                let filters = message["arguments"]["filters"].as_array().cloned().unwrap_or_default();
+                let has = |name: &str| filters.iter().any(|f| f.as_str() == Some(name));
+                exc_filters.set(has("all"), has("uncaught"));
+                write(&writer, &response_with_seq(&seq, &message, json!({})));
+            }
+            "exceptionInfo" => {
+                let _ = driver.send(DriverCommand::ExceptionInfo { request: message.clone() });
             }
             "pause" => {
                 pause.request();

@@ -4,7 +4,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use wren_core::vm::{Breakpoints, CWrenVm, DebugSession, Pause};
+use wren_core::vm::{Breakpoints, CWrenVm, DebugSession, ExceptionFilters, Pause};
 
 use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
@@ -20,11 +20,12 @@ pub enum DriverCommand {
     Next { request: Value },
     StepIn { request: Value },
     StepOut { request: Value },
+    ExceptionInfo { request: Value },
     Disconnect,
 }
 
 /// Spawn the driver thread. Owns the `DebugSession` once a program is launched.
-pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pause: Pause) -> Sender<DriverCommand> {
+pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pause: Pause, exc_filters: ExceptionFilters) -> Sender<DriverCommand> {
     let (tx, rx) = channel::<DriverCommand>();
     std::thread::spawn(move || {
         let mut session: Option<DebugSession> = None;
@@ -38,7 +39,7 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DriverCommand::Launch { program } => {
-                    session = Some(launch(&writer, &seq, &breakpoints, &pause, &program));
+                    session = Some(launch(&writer, &seq, &breakpoints, &pause, &exc_filters, &program));
                     run_until_stop(&writer, &seq, session.as_ref().unwrap());
                 }
                 DriverCommand::Continue { request } => {
@@ -113,6 +114,17 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                         run_until_stop(&writer, &seq, s);
                     }
                 }
+                DriverCommand::ExceptionInfo { request } => {
+                    let desc = session.as_ref()
+                        .map(|s| s.exception_info())
+                        .unwrap_or_else(|| "<no error>".to_string());
+                    write(&writer, &response_with_seq(&seq, &request, json!({
+                        "exceptionId": "RuntimeError",
+                        "description": desc,
+                        "breakMode": "always",
+                        "details": { "message": desc }
+                    })));
+                }
                 DriverCommand::Disconnect => break,
             }
         }
@@ -121,14 +133,18 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
 }
 
 /// Spawn the VM thread for `program` and return the controller session.
-fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pause, program: &str) -> DebugSession {
+fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pause, exc_filters: &ExceptionFilters, program: &str) -> DebugSession {
     let source = std::fs::read_to_string(program).unwrap_or_default();
     let module = std::path::Path::new(program)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "main".to_string());
 
-    let (session, hook) = DebugSession::new_with_handles(breakpoints.clone(), pause.clone());
+    let (session, hook) = DebugSession::new_with_handles(
+        breakpoints.clone(),
+        pause.clone(),
+        exc_filters.clone(),
+    );
 
     let out_writer = writer.clone();
     let out_seq = seq.clone();
