@@ -9,6 +9,14 @@ use wren_core::vm::{BreakpointSpec, Breakpoints, ExceptionFilters, Pause};
 use crate::protocol::{event, req_command, response_with_seq, Seq};
 use crate::session::{spawn_driver, DriverCommand};
 
+/// How the DAP server obtains the program to debug.
+pub enum ServerMode {
+    /// Program comes from the `launch` request (stdio adapter).
+    Launch,
+    /// Program is preset by the host; the `attach` request triggers the run (TCP).
+    Attach { program: String },
+}
+
 /// Shared, frame-serializing writer for all outgoing messages.
 pub type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -18,15 +26,35 @@ pub fn write(writer: &Writer, message: &Value) {
     let _ = crate::codec::write_message(&mut *w, message);
 }
 
+/// Host a one-shot attach DAP server: bind `addr`, accept one client, and run
+/// the attach-mode server for `program` over the socket. Returns the bound
+/// address (useful when `addr` has port 0). Blocks until the session ends.
+///
+/// On `disconnect` the debugger detaches and the program continues unobserved.
+/// Completion is best-effort: this returns once the client disconnects, so a
+/// caller that exits immediately may let process teardown reap the still-running
+/// program before it finishes. Keep the process alive if completion matters.
+pub fn serve_tcp(addr: std::net::SocketAddr, program: String) -> std::io::Result<std::net::SocketAddr> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    let bound = listener.local_addr()?;
+    eprintln!("wren-dap: attach server listening on {bound}");
+    let (stream, _peer) = listener.accept()?;
+    let reader = std::io::BufReader::new(stream.try_clone()?);
+    run(reader, stream, ServerMode::Attach { program });
+    Ok(bound)
+}
+
 /// Run the DAP message loop until `disconnect` or EOF.
-pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
+pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: ServerMode) {
     let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
     let seq = Arc::new(Seq::new());
     let breakpoints = Breakpoints::new(std::collections::HashSet::new());
     let pause = Pause::new();
     let exc_filters = ExceptionFilters::new();
     let registry = crate::session::ModuleRegistry::new();
-    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone(), registry.clone());
+    let detach = wren_core::vm::Detach::new();
+    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone(), registry.clone(), detach.clone());
+    let attach_program = match &mode { ServerMode::Attach { program } => Some(program.clone()), ServerMode::Launch => None };
 
     loop {
         let message = match crate::codec::read_message(&mut reader) {
@@ -103,6 +131,12 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
                     let _ = driver.send(DriverCommand::Launch { program });
                 }
             }
+            "attach" => {
+                write(&writer, &response_with_seq(&seq, &message, json!({})));
+                if let Some(program) = attach_program.clone() {
+                    let _ = driver.send(DriverCommand::Launch { program });
+                }
+            }
             "stackTrace" => { let _ = driver.send(DriverCommand::StackTrace { request: message.clone() }); }
             "scopes" => { let _ = driver.send(DriverCommand::Scopes { request: message.clone() }); }
             "variables" => { let _ = driver.send(DriverCommand::Variables { request: message.clone() }); }
@@ -128,7 +162,11 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static) {
             }
             "disconnect" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
-                let _ = driver.send(DriverCommand::Disconnect);
+                if attach_program.is_some() {
+                    let _ = driver.send(DriverCommand::Detach);
+                } else {
+                    let _ = driver.send(DriverCommand::Disconnect);
+                }
                 break;
             }
             other => {

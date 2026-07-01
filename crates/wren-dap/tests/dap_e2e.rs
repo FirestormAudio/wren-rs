@@ -86,7 +86,7 @@ fn initialize_threads_disconnect() {
     let server_in = to_server.clone();
     let server_out = from_server.clone();
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(server_in), server_out);
+        wren_dap::server::run(BufReader::new(server_in), server_out, wren_dap::server::ServerMode::Launch);
     });
 
     let mut client = to_server.clone();
@@ -123,7 +123,7 @@ fn launch_runs_program_and_emits_output_then_terminated() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
 
     let mut client = to_server.clone();
     for msg in [
@@ -161,7 +161,7 @@ fn breakpoint_stops_then_continue_finishes() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
 
@@ -204,7 +204,7 @@ fn stack_scopes_variables_at_a_stop() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
 
@@ -251,7 +251,7 @@ fn step_over_emits_step_stopped() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("step.wren");
 
@@ -296,7 +296,7 @@ fn disconnect_while_paused_terminates_cleanly() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
 
@@ -344,7 +344,7 @@ fn evaluate_at_a_stop() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("evaluate.wren");
 
@@ -465,7 +465,7 @@ fn conditional_breakpoint_stops_only_when_true() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("loop_cond.wren");
 
@@ -557,7 +557,7 @@ fn logpoint_emits_output_without_stopping() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("loop_log.wren");
 
@@ -621,7 +621,7 @@ fn exception_uncaught_stops_and_reports_info() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("error_uncaught.wren");
 
@@ -708,7 +708,7 @@ fn exception_caught_does_not_stop_under_uncaught_filter() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("error_caught.wren");
 
@@ -760,7 +760,7 @@ fn pause_request_stops_or_terminates() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("loop_pause.wren");
 
@@ -805,7 +805,7 @@ fn import_runs_under_debugger() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("multi_main.wren");
 
@@ -856,7 +856,7 @@ fn dap_expands_structured_variables() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("expand_structured.wren");
 
@@ -1000,7 +1000,7 @@ fn fibers_appear_as_threads_with_caller_stack() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let prog = fixture("fiber_threads.wren");
 
@@ -1040,7 +1040,7 @@ fn breakpoint_in_imported_file_reports_helper_source() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so));
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
     let mut client = to_server.clone();
     let main_prog = fixture("multi_main.wren");
     let helper = fixture("multi_helper.wren");
@@ -1070,6 +1070,114 @@ fn breakpoint_in_imported_file_reports_helper_source() {
     assert!(stopped, "expected a stop inside the imported helper");
     assert!(source_ok, "stackTrace top frame should point at multi_helper.wren");
 
+    to_server.close();
+    server.join().unwrap();
+}
+
+#[test]
+fn attach_request_runs_preset_program_and_stops() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let prog = fixture("attach_prog.wren");
+    let prog_for_server = prog.clone();
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Attach { program: prog_for_server });
+    });
+    let mut client = to_server.clone();
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    // attach (no program in args — it is preset on the server side)
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut stopped = false;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            stopped = true;
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" { break; }
+    }
+    assert!(stopped, "attach should run the preset program and stop at the breakpoint");
+    to_server.close();
+    server.join().unwrap();
+}
+
+#[test]
+fn attach_over_tcp() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+    let prog = fixture("attach_prog.wren");
+    // Bind on an ephemeral port on a background thread; hand the bound addr back.
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let prog_for_server = prog.clone();
+    let server = std::thread::spawn(move || {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        addr_tx.send(addr).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        wren_dap::server::run(reader, stream, wren_dap::server::ServerMode::Attach { program: prog_for_server });
+    });
+    let addr = addr_rx.recv().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let read_half = client.try_clone().unwrap();
+
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}))).unwrap();
+
+    let mut reader = BufReader::new(read_half);
+    let mut stopped = false;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            stopped = true;
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" { break; }
+    }
+    assert!(stopped, "attach over TCP should stop at the breakpoint");
+    // Close the TCP connection so the server's reader sees EOF and exits.
+    client.shutdown(std::net::Shutdown::Both).ok();
+    drop(reader);
+    server.join().unwrap();
+}
+
+#[test]
+fn disconnect_in_attach_detaches_and_runs_to_completion() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let prog = fixture("attach_prog.wren");
+    let prog_for_server = prog.clone();
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Attach { program: prog_for_server });
+    });
+    let mut client = to_server.clone();
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}))).unwrap();
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut saw_after = false;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            // Disconnect while stopped: the program should detach and finish (printing "after").
+            client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"disconnect","arguments":{}}))).unwrap();
+        }
+        if m["event"] == "output" && m["body"]["output"].as_str().unwrap_or("").contains("after") {
+            saw_after = true;
+        }
+        if m["event"] == "terminated" { break; }
+    }
+    assert!(saw_after, "after disconnect the program should run to completion (print \"after\")");
     to_server.close();
     server.join().unwrap();
 }

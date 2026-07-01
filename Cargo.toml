@@ -46,6 +46,7 @@ wren-syntax  = { path = "crates/wren-syntax",  version = "0.4.0" }
 wren-core    = { path = "crates/wren-core",    version = "0.4.0" }
 wren-macros  = { path = "crates/wren-macros",  version = "0.4.0" }
 wren-analyzer = { path = "crates/wren-analyzer", version = "0.4.0" }
+wren-dap     = { path = "crates/wren-dap",     version = "0.4.0" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

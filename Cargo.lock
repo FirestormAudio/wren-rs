@@ -1734,6 +1734,7 @@ dependencies = [
  "rustyline",
  "tempfile",
  "wren-core",
+ "wren-dap",
  "wren-syntax",
 ]
 

@@ -21,6 +21,8 @@ use std::path::Path;
 use std::process;
 
 use wren_core::vm::{CBackendError, CWrenVm};
+#[cfg(feature = "inspect")]
+use wren_cli::parse_inspect;
 
 mod diagnostics;
 mod repl;
@@ -74,6 +76,27 @@ fn main() {
     if args.len() < 2 {
         repl::Repl::new().run();
         return;
+    }
+
+    #[cfg(feature = "inspect")]
+    if let Some(port) = parse_inspect(&args) {
+        // The script path is the first non-flag argument.
+        let script = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned();
+        match script {
+            Some(path) => {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                println!("wren: waiting for debugger on {addr}");
+                if let Err(e) = wren_dap::server::serve_tcp(addr, path) {
+                    eprintln!("wren: inspect server error: {e}");
+                    process::exit(70);
+                }
+                return;
+            }
+            None => {
+                eprintln!("wren: --inspect requires a script path");
+                process::exit(64);
+            }
+        }
     }
 
     let file_path = &args[1];

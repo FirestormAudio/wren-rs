@@ -109,6 +109,32 @@ impl Pause {
 
 impl Default for Pause { fn default() -> Self { Self::new() } }
 
+/// A sticky detach signal. When set, the debug hook stops firing entirely, so
+/// the program runs to completion unobserved. Shared like [`Pause`].
+#[derive(Clone)]
+pub struct Detach(Arc<std::sync::atomic::AtomicBool>);
+
+impl Detach {
+    /// Create a new, un-requested detach handle.
+    pub fn new() -> Self {
+        Detach(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+    /// Request detach (sticky — never cleared).
+    pub fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Whether detach has been requested (a non-consuming load).
+    pub(crate) fn taken(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Default for Detach {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// State of the two DAP exception-breakpoint filters.
 #[derive(Clone, Copy, Default)]
 struct ExcFilterState {
@@ -347,6 +373,8 @@ pub struct DebugHook {
     exc_filters: ExceptionFilters,
     /// The pending error Value handle while stopped at an exception (else None).
     error_value: Option<u64>,
+    /// Sticky detach signal; when set the hook returns immediately.
+    detach: Detach,
 }
 
 /// Controller side of a debug session. Lives on the driver thread.
@@ -365,14 +393,15 @@ impl DebugSession {
     /// so breakpoints can be updated at runtime through that handle.
     /// Uses a fresh [`Pause`] handle (not exposed to the caller).
     pub fn new_with_breakpoints(breakpoints: Breakpoints) -> (DebugSession, DebugHook) {
-        Self::new_with_handles(breakpoints, Pause::new(), ExceptionFilters::new())
+        Self::new_with_handles(breakpoints, Pause::new(), ExceptionFilters::new(), Detach::new())
     }
 
-    /// Full constructor: breakpoints + a [`Pause`] handle + [`ExceptionFilters`].
+    /// Full constructor: breakpoints + a [`Pause`] handle + [`ExceptionFilters`] + [`Detach`].
     pub fn new_with_handles(
         breakpoints: Breakpoints,
         pause: Pause,
         exc_filters: ExceptionFilters,
+        detach: Detach,
     ) -> (DebugSession, DebugHook) {
         let (cmd_tx, cmd_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -394,6 +423,7 @@ impl DebugSession {
                 pause,
                 exc_filters,
                 error_value: None,
+                detach,
             },
         )
     }
@@ -586,6 +616,9 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
     HOOK.with(|h| {
         let mut guard = h.borrow_mut();
         let Some(hook) = guard.as_mut() else { return };
+        if hook.detach.taken() {
+            return;
+        }
         let line = unsafe { ffi::shimDebugCurrentLine(fiber) };
         let depth = unsafe { ffi::shimDebugFrameCount(fiber) } as usize;
         if depth == 0 {
@@ -665,6 +698,9 @@ extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber)
     HOOK.with(|h| {
         let mut guard = h.borrow_mut();
         let Some(hook) = guard.as_mut() else { return };
+        if hook.detach.taken() {
+            return;
+        }
         let (all, uncaught) = hook.exc_filters.snapshot();
         if !all && !uncaught {
             return; // exceptions disabled → propagate normally
@@ -1447,9 +1483,42 @@ fn collect_frames(fiber: *mut ObjFiber) -> Vec<FrameInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Breakpoints, DebugSession, DebugStop, ExceptionFilters, Pause};
+    use super::{Breakpoints, DebugSession, DebugStop, Detach, ExceptionFilters, Pause};
     use crate::vm::CWrenVm;
     use std::collections::HashSet;
+
+    #[test]
+    fn detach_makes_the_hook_stop_firing() {
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        let src = "var a = 1\nvar b = 2\nvar c = 3\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), super::BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), super::BreakpointSpec::plain());
+        bps.set(map);
+        let detach = Detach::new();
+        let (session, hook) =
+            DebugSession::new_with_handles(bps, Pause::new(), ExceptionFilters::new(), detach.clone());
+        // Request detach up front: the breakpoint must NOT stop; the program runs through.
+        detach.request();
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let r = vm.interpret("main", src);
+            vm.detach_debugger();
+            r.is_ok()
+        });
+        let mut stops = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Output { .. } => {}
+                DebugStop::Terminated => break,
+            }
+        }
+        assert_eq!(stops, 0, "a detached hook must not stop");
+        assert!(handle.join().unwrap());
+    }
 
     #[test]
     fn exception_filters_snapshot_roundtrip() {
@@ -2245,7 +2314,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(true, false); // `all`
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2274,7 +2343,7 @@ class Dog is Animal {
         use std::collections::HashSet;
         let bps = Breakpoints::new(HashSet::new());
         let pause = Pause::new();
-        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone(), ExceptionFilters::new());
+        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone(), ExceptionFilters::new(), Detach::new());
         // Request a pause up front; the first line should stop with reason "pause".
         pause.request();
         let handle = std::thread::spawn(move || {
@@ -2302,7 +2371,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(false, true); // uncaught only
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2332,7 +2401,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(true, false); // all
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2365,7 +2434,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(false, true); // uncaught only
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2391,7 +2460,7 @@ class Dog is Animal {
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new(); // both off (default)
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);

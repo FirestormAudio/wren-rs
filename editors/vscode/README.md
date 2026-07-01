@@ -113,6 +113,14 @@ source file for each frame. Note: modules are identified by file **stem** (the
 filename without `.wren`), so two files with the same basename in different
 directories are not distinguished. Flat project layouts are unaffected.
 
-Current limitations (experimental): `launch` only (no attach);
-`hitCondition` and function/data breakpoints are not yet supported. Configure
-the adapter binary with the `wren.dap.path` setting.
+**TCP attach / `--inspect` mode**: run `wren --inspect[=PORT] script.wren` in a
+terminal to start the Wren script under a DAP TCP server (default port 4711).
+The process waits for an editor to connect before running. Configure a DAP
+`attach` launch entry in `.vscode/launch.json` pointing to `127.0.0.1:PORT`.
+On disconnect the debugger detaches and the script continues (best-effort) to completion.
+Limitations: localhost only, no auth/TLS, one client at a time; the server
+waits for the client before running the script.
+
+Current limitations (experimental): `hitCondition` and function/data
+breakpoints are not yet supported. Configure the adapter binary with the
+`wren.dap.path` setting.

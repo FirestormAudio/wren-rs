@@ -13,15 +13,21 @@ readme = "README.md"
 name = "wren"
 path = "src/main.rs"
 
+[lib]
+name = "wren_cli"
+path = "src/lib.rs"
+
 [dependencies]
 wren-core   = { workspace = true }
 wren-syntax = { workspace = true }
+wren-dap    = { workspace = true, optional = true }
 ariadne = "0.6"
 env_logger = "0.11"
 rustyline = "14"
 
 [features]
-default = []
+default = ["inspect"]
+inspect = ["dep:wren-dap"]
 
 [dev-dependencies]
 assert_cmd = "2"

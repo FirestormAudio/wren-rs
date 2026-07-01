@@ -48,7 +48,12 @@ Status: experimental MVP. `launch` only (no `attach`). Multi-file programs via `
   commands (`continue`, `next`, `stepIn`, `stepOut`) are global — they advance
   the whole VM, not a single fiber.
 - Stepping (`next`, `stepIn`, `stepOut`) is supported.
-- Only `launch` is supported; `attach` is not implemented.
+- **TCP attach server** (`wren --inspect[=PORT] script.wren`): the CLI can host
+  a DAP server over TCP (default port 4711) and wait for an editor to attach.
+  Configure your editor with a DAP `attach` request to `127.0.0.1:PORT`. On
+  disconnect the program detaches and continues (best-effort) to completion.
+  Limitations: localhost only, no auth/TLS, one client at a time; the server
+  waits for the client before running the script.
 - **Exception breakpoints** (`supportsExceptionInfoRequest: true`): the
   debugger can break on runtime errors. Two filters are available in the
   editor's Breakpoints panel:
