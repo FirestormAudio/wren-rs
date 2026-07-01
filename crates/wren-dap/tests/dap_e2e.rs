@@ -1181,3 +1181,64 @@ fn disconnect_in_attach_detaches_and_runs_to_completion() {
     to_server.close();
     server.join().unwrap();
 }
+
+/// End-to-end test for `hitCondition` on a source breakpoint.
+///
+/// Fixture (`hit_loop.wren`, line map):
+///  1  for (i in 0..5) {
+///  2    System.print(i)    ← breakpoint (hitCondition: "3")
+///  3  }
+///
+/// Asserts (over the DAP wire):
+///  - the breakpoint only stops on the 3rd hit of line 2 (exactly one `stopped`)
+///  - continue → terminated (no more stops)
+#[test]
+fn hit_condition_stops_once_over_dap() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let mut client = to_server.clone();
+    let prog = fixture("hit_loop.wren");
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"hitCondition":"3"}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+    let mut reader = BufReader::new(from_server.clone());
+    let mut stops = 0;
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" { stops += 1; client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap(); }
+        if m["event"] == "terminated" { break; }
+    }
+    assert_eq!(stops, 1, "hitCondition 3 → exactly one stop");
+    to_server.close();
+    server.join().unwrap();
+}
+
+#[test]
+fn function_breakpoint_stops_over_dap() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let mut client = to_server.clone();
+    let prog = fixture("fn_bp.wren");
+    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setFunctionBreakpoints",
+        "arguments":{"breakpoints":[{"name":"greet"}]}}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
+    let mut reader = BufReader::new(from_server.clone());
+    let mut reason = String::new();
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            reason = m["body"]["reason"].as_str().unwrap_or("").to_string();
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" { break; }
+    }
+    assert_eq!(reason, "function breakpoint");
+    to_server.close();
+    server.join().unwrap();
+}

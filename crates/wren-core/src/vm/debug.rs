@@ -23,6 +23,47 @@ pub struct BreakpointSpec {
     pub(crate) condition: Option<Result<wren_syntax::ast::Expr, String>>,
     /// Parsed log-message segments. `Some` = a logpoint (does not stop).
     pub(crate) log_segments: Option<Vec<LogSeg>>,
+    /// Parsed hitCondition. `None` = absent/unparseable (ignored).
+    pub(crate) hit_condition: Option<HitCond>,
+}
+
+/// A parsed DAP hitCondition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitCond { Eq(u32), Ge(u32), Gt(u32), Lt(u32), Mod(u32) }
+
+impl HitCond {
+    /// Whether the (already-incremented) hit count satisfies this condition.
+    fn hits(self, n: u32) -> bool {
+        match self {
+            HitCond::Eq(k) => n == k,
+            HitCond::Ge(k) => n >= k,
+            HitCond::Gt(k) => n > k,
+            HitCond::Lt(k) => n < k,
+            HitCond::Mod(k) => k != 0 && n % k == 0,
+        }
+    }
+}
+
+/// Parse a DAP hitCondition string. `None` = absent/empty/unparseable/zero.
+/// Bare `N` → `Eq(N)`; `>=N`/`>N`/`<N`/`==N`/`%N` map to the obvious variant.
+fn parse_hit_condition(s: &str) -> Option<HitCond> {
+    let s = s.trim();
+    let (ctor, rest): (fn(u32) -> HitCond, &str) = if let Some(r) = s.strip_prefix(">=") {
+        (HitCond::Ge, r)
+    } else if let Some(r) = s.strip_prefix("==") {
+        (HitCond::Eq, r)
+    } else if let Some(r) = s.strip_prefix('>') {
+        (HitCond::Gt, r)
+    } else if let Some(r) = s.strip_prefix('<') {
+        (HitCond::Lt, r)
+    } else if let Some(r) = s.strip_prefix('%') {
+        (HitCond::Mod, r)
+    } else {
+        (HitCond::Eq, s)
+    };
+    let n: u32 = rest.trim().parse().ok()?;
+    if n == 0 { return None; }
+    Some(ctor(n))
 }
 
 #[derive(Debug, Clone)]
@@ -34,7 +75,7 @@ pub(crate) enum LogSeg {
 impl BreakpointSpec {
     /// A plain breakpoint (no condition, not a logpoint).
     pub fn plain() -> Self {
-        BreakpointSpec { condition: None, log_segments: None }
+        BreakpointSpec { condition: None, log_segments: None, hit_condition: None }
     }
 
     /// A conditional breakpoint: parse `expr` and store the result.
@@ -43,6 +84,7 @@ impl BreakpointSpec {
         BreakpointSpec {
             condition: Some(wren_syntax::parser::parse_expression(expr)),
             log_segments: None,
+            hit_condition: None,
         }
     }
 
@@ -50,7 +92,17 @@ impl BreakpointSpec {
     /// On hit, the segments are evaluated and emitted as a single `Output` event;
     /// execution does NOT stop.
     pub fn with_log(message: &str) -> Self {
-        BreakpointSpec { condition: None, log_segments: Some(parse_log_message(message)) }
+        BreakpointSpec {
+            condition: None,
+            log_segments: Some(parse_log_message(message)),
+            hit_condition: None,
+        }
+    }
+
+    /// Attach a parsed hitCondition (chainable). An unparseable string is ignored.
+    pub fn with_hit_condition(mut self, s: &str) -> Self {
+        self.hit_condition = parse_hit_condition(s);
+        self
     }
 }
 
@@ -88,6 +140,84 @@ impl Breakpoints {
     /// The spec at `(module, line)`, cloned out of the lock. Called by the hook.
     pub(crate) fn spec(&self, module: &str, line: i32) -> Option<BreakpointSpec> {
         self.0.lock().unwrap().get(&(module.to_string(), line)).cloned()
+    }
+}
+
+/// The set of active function breakpoints (shared like `Breakpoints`).
+#[derive(Clone, Default)]
+pub struct FunctionBreakpoints(Arc<Mutex<Vec<FnBreakSpec>>>);
+
+/// One built function breakpoint.
+#[derive(Clone)]
+struct FnBreakSpec {
+    matcher: FnMatcher,
+    condition: Option<Result<wren_syntax::ast::Expr, String>>,
+    hit_condition: Option<HitCond>,
+}
+
+/// How a typed name matches a frame's function signature.
+#[derive(Clone)]
+enum FnMatcher {
+    /// The typed name looked like a full signature (contains `(`/`[`/`=`).
+    Exact(String),
+    /// A bare method name; match the signature's name part.
+    Name(String),
+}
+
+/// Raw DAP input for one function breakpoint (parsed inside core).
+pub struct FnBreakInput {
+    /// The typed function/method name (bare name or full signature).
+    pub name: String,
+    /// Optional DAP `condition` expression source.
+    pub condition: Option<String>,
+    /// Optional DAP `hitCondition` expression source.
+    pub hit_condition: Option<String>,
+}
+
+impl FunctionBreakpoints {
+    /// Create an empty handle (no function breakpoints set).
+    pub fn new() -> Self { Self::default() }
+
+    /// Build specs from DAP inputs, parsing name → matcher, condition → AST,
+    /// hitCondition → HitCond.
+    pub fn set_inputs(&self, inputs: Vec<FnBreakInput>) {
+        let specs = inputs.into_iter().map(|i| {
+            let matcher = if i.name.contains('(') || i.name.contains('[') || i.name.contains('=') {
+                FnMatcher::Exact(i.name)
+            } else {
+                FnMatcher::Name(i.name)
+            };
+            FnBreakSpec {
+                matcher,
+                condition: i.condition.filter(|c| !c.is_empty()).map(|c| wren_syntax::parser::parse_expression(&c)),
+                hit_condition: i.hit_condition.as_deref().and_then(parse_hit_condition),
+            }
+        }).collect();
+        *self.0.lock().unwrap() = specs;
+    }
+
+    /// Clone the current specs out of the lock (for the hook, per entry).
+    fn snapshot(&self) -> Vec<FnBreakSpec> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The method-name part of a function signature: strip a leading `"init "`, then
+/// take the prefix up to the first of `(`, `[`, `=`.
+fn method_name_of(sig: &str) -> &str {
+    let s = sig.strip_prefix("init ").unwrap_or(sig);
+    match s.find(|c| c == '(' || c == '[' || c == '=') {
+        Some(i) => &s[..i],
+        None => s,
+    }
+}
+
+impl FnMatcher {
+    fn matches(&self, sig: &str) -> bool {
+        match self {
+            FnMatcher::Exact(x) => x == sig,
+            FnMatcher::Name(x) => method_name_of(sig) == x,
+        }
     }
 }
 
@@ -373,9 +503,17 @@ pub struct DebugHook {
     exc_filters: ExceptionFilters,
     /// The pending error Value handle while stopped at an exception (else None).
     error_value: Option<u64>,
+    /// Per-run hit counter (breakpoint line / function name). NOT reset per stop.
+    hit_counts: HashMap<HitKey, u32>,
     /// Sticky detach signal; when set the hook returns immediately.
     detach: Detach,
+    /// Active function breakpoints (checked on frame entry).
+    function_breakpoints: FunctionBreakpoints,
 }
+
+/// Key for the persistent per-run hit counter.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum HitKey { Line(String, i32), Func(String) }
 
 /// Controller side of a debug session. Lives on the driver thread.
 pub struct DebugSession {
@@ -393,15 +531,17 @@ impl DebugSession {
     /// so breakpoints can be updated at runtime through that handle.
     /// Uses a fresh [`Pause`] handle (not exposed to the caller).
     pub fn new_with_breakpoints(breakpoints: Breakpoints) -> (DebugSession, DebugHook) {
-        Self::new_with_handles(breakpoints, Pause::new(), ExceptionFilters::new(), Detach::new())
+        Self::new_with_handles(breakpoints, Pause::new(), ExceptionFilters::new(), Detach::new(), FunctionBreakpoints::new())
     }
 
-    /// Full constructor: breakpoints + a [`Pause`] handle + [`ExceptionFilters`] + [`Detach`].
+    /// Full constructor: breakpoints + a [`Pause`] handle + [`ExceptionFilters`] +
+    /// [`Detach`] + [`FunctionBreakpoints`].
     pub fn new_with_handles(
         breakpoints: Breakpoints,
         pause: Pause,
         exc_filters: ExceptionFilters,
         detach: Detach,
+        function_breakpoints: FunctionBreakpoints,
     ) -> (DebugSession, DebugHook) {
         let (cmd_tx, cmd_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -423,7 +563,9 @@ impl DebugSession {
                 pause,
                 exc_filters,
                 error_value: None,
+                hit_counts: HashMap::new(),
                 detach,
+                function_breakpoints,
             },
         )
     }
@@ -631,15 +773,25 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         }
         // On a new call (depth increased), reset the callee slot so its first
         // line isn't accidentally deduped against a previous invocation.
-        if depth > hook.last_depth {
+        let entered = depth > hook.last_depth;
+        if entered {
             hook.last_lines[depth - 1] = -1;
         }
         hook.last_depth = depth;
 
+        // Function breakpoint: on frame entry, match the new frame's function name.
+        let fn_bp_hit = if entered {
+            let sig = cstr(unsafe { ffi::shimDebugFrameName(fiber, depth as i32 - 1) });
+            function_breakpoint_hit(vm, fiber, hook, &sig)
+        } else {
+            false
+        };
+
         let frame_last = hook.last_lines[depth - 1];
         // Skip line 0 (synthetic trailer instructions like EndModule) and negative
-        // lines (invalid/unknown), and deduplicate same-line revisits.
-        if line <= 0 || line == frame_last {
+        // lines (invalid/unknown), and deduplicate same-line revisits — unless a
+        // function breakpoint just fired on entry (which must not be skipped).
+        if !fn_bp_hit && (line <= 0 || line == frame_last) {
             return;
         }
         hook.last_lines[depth - 1] = line;
@@ -650,20 +802,42 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         let spec = hook.breakpoints.spec(&module, line);
         let bp_hit = match &spec {
             None => false,
-            // Logpoint: format + emit output, never stop (a logpoint never sets bp_hit).
-            Some(spec) if spec.log_segments.is_some() => {
-                let text = format_logpoint(vm, fiber, spec.log_segments.as_ref().unwrap());
-                let _ = hook.event_tx.send(DebugEvent::Output { text, category: "stdout" });
-                false
+            Some(spec) => {
+                // 1. Condition (absent → true; error → don't break, warn once).
+                let cond_ok = match &spec.condition {
+                    None => true,
+                    Some(Err(msg)) => { warn_condition_once(hook, line, msg); false }
+                    Some(Ok(ast)) => match eval_node(vm, fiber, 0, ast).and_then(to_prim) {
+                        Ok(p) => truthy(&p),
+                        Err(msg) => { warn_condition_once(hook, line, &msg); false }
+                    },
+                };
+                if !cond_ok {
+                    false
+                } else {
+                    // 2. This hit counts; test the hitCondition (only touch the
+                    //    counter when a hitCondition is present).
+                    let hit_ok = match spec.hit_condition {
+                        None => true,
+                        Some(hc) => {
+                            let c = hook.hit_counts.entry(HitKey::Line(module.clone(), line)).or_insert(0);
+                            *c += 1;
+                            hc.hits(*c)
+                        }
+                    };
+                    if !hit_ok {
+                        false
+                    } else if let Some(segs) = &spec.log_segments {
+                        // 3a. Logpoint: emit (gated by condition + hitCondition), never stop.
+                        let text = format_logpoint(vm, fiber, segs);
+                        let _ = hook.event_tx.send(DebugEvent::Output { text, category: "stdout" });
+                        false
+                    } else {
+                        // 3b. Plain / conditional breakpoint: stop.
+                        true
+                    }
+                }
             }
-            Some(spec) => match &spec.condition {
-                None => true,
-                Some(Err(msg)) => { warn_condition_once(hook, line, msg); false }
-                Some(Ok(ast)) => match eval_node(vm, fiber, 0, ast).and_then(to_prim) {
-                    Ok(p) => truthy(&p),
-                    Err(msg) => { warn_condition_once(hook, line, &msg); false }
-                },
-            },
         };
         let step_hit = match hook.step {
             Some(s) => match s.kind {
@@ -674,11 +848,14 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
             None => false,
         };
         let pause_hit = hook.pause.take();
-        if !bp_hit && !step_hit && !pause_hit {
+        if !bp_hit && !step_hit && !pause_hit && !fn_bp_hit {
             return;
         }
         hook.step = None; // any stop clears an in-progress step
-        let reason = if bp_hit { "breakpoint" } else if pause_hit { "pause" } else { "step" };
+        let reason = if fn_bp_hit { "function breakpoint" }
+            else if bp_hit { "breakpoint" }
+            else if pause_hit { "pause" }
+            else { "step" };
 
         // Reset per-stop inspection state (ref table + fiber enumeration).
         reset_stop_state(hook, fiber);
@@ -687,6 +864,37 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
         let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason });
         serve_commands(vm, hook, depth);
     });
+}
+
+/// Whether any function breakpoint fires for the just-entered frame named `sig`.
+/// Evaluates the (optional) condition against the entered frame and applies the
+/// (optional) hitCondition against a per-run counter.
+fn function_breakpoint_hit(vm: *mut WrenVM, fiber: *mut ObjFiber, hook: &mut DebugHook, sig: &str) -> bool {
+    for spec in hook.function_breakpoints.snapshot() {
+        if !spec.matcher.matches(sig) {
+            continue;
+        }
+        let cond_ok = match &spec.condition {
+            None => true,
+            Some(Err(_)) => false,
+            Some(Ok(ast)) => matches!(eval_node(vm, fiber, 0, ast).and_then(to_prim).map(|p| truthy(&p)), Ok(true)),
+        };
+        if !cond_ok {
+            continue;
+        }
+        let hit_ok = match spec.hit_condition {
+            None => true,
+            Some(hc) => {
+                let c = hook.hit_counts.entry(HitKey::Func(sig.to_string())).or_insert(0);
+                *c += 1;
+                hc.hits(*c)
+            }
+        };
+        if hit_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Fires from the patched `RUNTIME_ERROR()` macro at a runtime error, before the
@@ -1483,9 +1691,44 @@ fn collect_frames(fiber: *mut ObjFiber) -> Vec<FrameInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Breakpoints, DebugSession, DebugStop, Detach, ExceptionFilters, Pause};
+    use super::{Breakpoints, DebugSession, DebugStop, Detach, ExceptionFilters, FnBreakInput, FunctionBreakpoints, Pause};
     use crate::vm::CWrenVm;
     use std::collections::HashSet;
+
+    #[test]
+    fn function_breakpoint_stops_on_entry() {
+        use crate::vm::CWrenVm;
+        use std::collections::HashSet;
+        // `greet(_)` is a method on Speaker; the breakpoint on `greet` stops on entry.
+        let src = "class Speaker {\n  greet(name) {\n    System.print(name)\n  }\n  construct new() {}\n}\nvar s = Speaker.new()\ns.greet(\"hi\")\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let fbps = FunctionBreakpoints::new();
+        fbps.set_inputs(vec![FnBreakInput { name: "greet".to_string(), condition: None, hit_condition: None }]);
+        let (session, hook) = DebugSession::new_with_handles(bps, Pause::new(), ExceptionFilters::new(), Detach::new(), fbps.clone());
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        // Stops on entry to greet — inside the method body (line 3).
+        assert_eq!(session.wait_stopped(), Some(3));
+        let frames = session.stack_trace(1);
+        assert!(frames[0].name.starts_with("greet"), "top frame is greet; got {:?}", frames[0].name);
+        session.resume();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn method_name_of_strips_signature() {
+        // The name part used for lenient matching: strip `init ` + the arg suffix.
+        use super::method_name_of;
+        assert_eq!(method_name_of("greet(_)"), "greet");
+        assert_eq!(method_name_of("greet(_,_)"), "greet");
+        assert_eq!(method_name_of("init new(_)"), "new");
+        assert_eq!(method_name_of("x=(_)"), "x");
+        assert_eq!(method_name_of("x"), "x");
+    }
 
     #[test]
     fn detach_makes_the_hook_stop_firing() {
@@ -1499,7 +1742,7 @@ mod tests {
         bps.set(map);
         let detach = Detach::new();
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), ExceptionFilters::new(), detach.clone());
+            DebugSession::new_with_handles(bps, Pause::new(), ExceptionFilters::new(), detach.clone(), FunctionBreakpoints::new());
         // Request detach up front: the breakpoint must NOT stop; the program runs through.
         detach.request();
         let handle = std::thread::spawn(move || {
@@ -2315,7 +2558,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(true, false); // `all`
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2344,7 +2587,7 @@ class Dog is Animal {
         use std::collections::HashSet;
         let bps = Breakpoints::new(HashSet::new());
         let pause = Pause::new();
-        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone(), ExceptionFilters::new(), Detach::new());
+        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone(), ExceptionFilters::new(), Detach::new(), FunctionBreakpoints::new());
         // Request a pause up front; the first line should stop with reason "pause".
         pause.request();
         let handle = std::thread::spawn(move || {
@@ -2372,7 +2615,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(false, true); // uncaught only
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2402,7 +2645,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(true, false); // all
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2435,7 +2678,7 @@ class Dog is Animal {
         let filters = ExceptionFilters::new();
         filters.set(false, true); // uncaught only
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2461,7 +2704,7 @@ class Dog is Animal {
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new(); // both off (default)
         let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new());
+            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2673,4 +2916,73 @@ class Dog is Animal {
         handle.join().unwrap();
     }
 
+    #[test]
+    fn hit_condition_eq_stops_only_on_nth() {
+        use super::BreakpointSpec;
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        // Loop body line 2; hitCondition "3" stops only on the 3rd iteration.
+        let src = "for (i in 0..5) {\n  System.print(i)\n}\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::plain().with_hit_condition("3"));
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        // Stops once, on the 3rd hit; read `i` to confirm it is 2 (0-based third).
+        assert_eq!(session.wait_stopped(), Some(2));
+        let top = session.stack_trace(1)[0].id;
+        let scopes = session.scopes(top);
+        let locals = scopes.iter().find(|s| s.name == "Locals").unwrap().var_ref;
+        let vars = session.variables(locals);
+        assert!(vars.iter().any(|v| v.name == "i" && v.value == "2"), "3rd hit → i==2; got {vars:?}");
+        // No second stop: resume drains to completion.
+        session.resume();
+        let mut extra = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Stopped { .. } => { extra += 1; session.resume(); }
+                DebugStop::Output { .. } => {}
+                DebugStop::Terminated => break,
+            }
+        }
+        assert_eq!(extra, 0, "hitCondition Eq(3) must stop exactly once");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hit_condition_mod_stops_every_nth() {
+        use super::BreakpointSpec;
+        use crate::vm::CWrenVm;
+        use std::collections::{HashMap, HashSet};
+        // `0..5` is an inclusive Wren range → 6 iterations (i = 0..=5).
+        let src = "for (i in 0..5) {\n  System.print(i)\n}\n";
+        let bps = Breakpoints::new(HashSet::new());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::plain().with_hit_condition("%2"));
+        bps.set(map);
+        let (session, hook) = DebugSession::new_with_breakpoints(bps);
+        let handle = std::thread::spawn(move || {
+            let mut vm = CWrenVm::new(|_| {});
+            vm.attach_debugger(hook);
+            let _ = vm.interpret("main", src);
+            vm.detach_debugger();
+        });
+        let mut stops = 0;
+        loop {
+            match session.wait_event() {
+                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Output { .. } => {}
+                DebugStop::Terminated => break,
+            }
+        }
+        // 6 iterations, every 2nd hit → stops on hits 2,4,6 = 3 stops.
+        assert_eq!(stops, 3, "hitCondition %2 over 6 hits → 3 stops");
+        handle.join().unwrap();
+    }
 }

@@ -121,6 +121,20 @@ On disconnect the debugger detaches and the script continues (best-effort) to co
 Limitations: localhost only, no auth/TLS, one client at a time; the server
 waits for the client before running the script.
 
-Current limitations (experimental): `hitCondition` and function/data
-breakpoints are not yet supported. Configure the adapter binary with the
-`wren.dap.path` setting.
+**Hit counts**: right-click a breakpoint in the gutter and add a hit count
+condition. Supported forms: `N` (stop on exactly the Nth hit), `>=N`, `>N`,
+`<N`, and `%N` (stop every Nth hit). Hit counts persist across continue and
+are not reset by pausing/stepping.
+
+**Function breakpoints**: add an entry to the Breakpoints panel's "Function
+Breakpoints" section with a function or method name, e.g. `greet`. A bare
+name matches any arity; a full signature (e.g. `greet(_)`) matches only that
+arity. The program stops on entry to any matching function, with reason
+"function breakpoint" in the Debug Console. Function breakpoints also accept
+a condition and a hit count, evaluated the same way as for line breakpoints.
+Limitations: function names carry no class prefix, so `Foo.bar` and `Bar.bar`
+both match a breakpoint on `bar`; all anonymous closures share the name
+`<block>`, so a breakpoint on `<block>` stops at every closure entry.
+
+Current limitations (experimental): data breakpoints are not yet supported.
+Configure the adapter binary with the `wren.dap.path` setting.

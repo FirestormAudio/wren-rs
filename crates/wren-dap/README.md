@@ -67,7 +67,21 @@ Status: experimental MVP. `launch` only (no `attach`). Multi-file programs via `
   DAP request returns the error description (e.g. `"list index out of bounds"`).
   Resuming via `continue` lets the error propagate: if caught by `Fiber.try`
   the program recovers; otherwise it terminates.
-- `hitCondition` and function/data breakpoints are not yet supported.
+- **Hit counts** (`supportsHitConditionalBreakpoints: true`): a breakpoint's
+  `hitCondition` gates on how many times it has been hit rather than stopping
+  every time. Supported forms: `N` (stop on exactly the Nth hit), `>=N`, `>N`,
+  `<N`, and `%N` (stop every Nth hit). Hit counts persist across `continue` and
+  are not reset by pausing/stepping.
+- **Function breakpoints** (`supportsFunctionBreakpoints: true`, DAP
+  `setFunctionBreakpoints`): break when a named function or method is entered,
+  regardless of source location. A bare name (e.g. `greet`) matches any arity;
+  a full signature (e.g. `greet(_)`) matches only that arity. The stop reason
+  is `"function breakpoint"`. Function breakpoints also accept `condition` and
+  `hitCondition`, evaluated the same way as for line breakpoints.
+  **Limitations**: function names carry no class prefix, so `Foo.bar` and
+  `Bar.bar` both match a breakpoint on `bar`; all anonymous closures share the
+  name `<block>`, so a breakpoint on `<block>` stops at every closure entry.
+- Data breakpoints are not yet supported.
 - **Multi-file support**: `import`ed modules run under the debugger. Breakpoints
   can be set in imported files, and `stackTrace` frames report the correct source
   file (`source.path`). **Limitation**: modules are identified by file **stem**

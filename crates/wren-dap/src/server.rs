@@ -4,7 +4,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use wren_core::vm::{BreakpointSpec, Breakpoints, ExceptionFilters, Pause};
+use wren_core::vm::{BreakpointSpec, Breakpoints, ExceptionFilters, FnBreakInput, Pause};
 
 use crate::protocol::{event, req_command, response_with_seq, Seq};
 use crate::session::{spawn_driver, DriverCommand};
@@ -53,7 +53,8 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
     let exc_filters = ExceptionFilters::new();
     let registry = crate::session::ModuleRegistry::new();
     let detach = wren_core::vm::Detach::new();
-    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone(), registry.clone(), detach.clone());
+    let function_breakpoints = wren_core::vm::FunctionBreakpoints::new();
+    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone(), registry.clone(), detach.clone(), function_breakpoints.clone());
     let attach_program = match &mode { ServerMode::Attach { program } => Some(program.clone()), ServerMode::Launch => None };
 
     loop {
@@ -75,6 +76,8 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                     "supportsEvaluateForHovers": true,
                     "supportsConditionalBreakpoints": true,
                     "supportsLogPoints": true,
+                    "supportsHitConditionalBreakpoints": true,
+                    "supportsFunctionBreakpoints": true,
                     "supportsExceptionInfoRequest": true,
                     "exceptionBreakpointFilters": [
                         { "filter": "all", "label": "All Runtime Errors", "default": false },
@@ -106,13 +109,16 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                     .as_array()
                     .map(|a| a.iter().filter_map(|b| {
                         let line = b["line"].as_i64()? as i32;
-                        let spec = if let Some(log) = b["logMessage"].as_str() {
+                        let mut spec = if let Some(log) = b["logMessage"].as_str() {
                             BreakpointSpec::with_log(log)
                         } else if let Some(cond) = b["condition"].as_str().filter(|c| !c.is_empty()) {
                             BreakpointSpec::with_condition(cond)
                         } else {
                             BreakpointSpec::plain()
                         };
+                        if let Some(hc) = b["hitCondition"].as_str().filter(|c| !c.is_empty()) {
+                            spec = spec.with_hit_condition(hc);
+                        }
                         Some((line, spec))
                     }).collect())
                     .unwrap_or_default();
@@ -124,6 +130,20 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                     .unwrap_or_default();
                 breakpoints.set_for_module(module, specs);
                 write(&writer, &response_with_seq(&seq, &message, json!({"breakpoints": verified})));
+            }
+            "setFunctionBreakpoints" => {
+                let arr = message["arguments"]["breakpoints"].as_array().cloned().unwrap_or_default();
+                let inputs: Vec<FnBreakInput> = arr.iter().filter_map(|b| {
+                    let name = b["name"].as_str()?.to_string();
+                    Some(FnBreakInput {
+                        name,
+                        condition: b["condition"].as_str().map(|s| s.to_string()),
+                        hit_condition: b["hitCondition"].as_str().map(|s| s.to_string()),
+                    })
+                }).collect();
+                let verified: Vec<Value> = arr.iter().map(|_| json!({ "verified": true })).collect();
+                function_breakpoints.set_inputs(inputs);
+                write(&writer, &response_with_seq(&seq, &message, json!({ "breakpoints": verified })));
             }
             "launch" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
