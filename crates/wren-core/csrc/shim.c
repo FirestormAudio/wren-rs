@@ -588,8 +588,8 @@ uint64_t shimDebugModuleVarValue(ObjFiber* fiber, int index, int i)
 // NULL_VAL if none. Read-only; valid only while the VM is parked.
 uint64_t shimDebugFiberError(ObjFiber* fiber)
 {
-  if (fiber == NULL) return (uint64_t)NULL_VAL;
-  return (uint64_t)fiber->error;
+    if (fiber == NULL) return (uint64_t)NULL_VAL;
+    return (uint64_t)fiber->error;
 }
 
 // The caller fiber of `fiber` (the fiber suspended waiting on it), or NULL.
@@ -605,13 +605,13 @@ ObjFiber* shimDebugFiberCaller(ObjFiber* fiber)
 // chain walk in runtimeError(). Read-only; valid only while parked.
 int shimDebugFiberErrorIsCaught(ObjFiber* fiber)
 {
-  ObjFiber* current = fiber;
-  while (current != NULL)
-  {
-    if (current->state == FIBER_TRY) return 1;
-    current = current->caller;
-  }
-  return 0;
+    ObjFiber* current = fiber;
+    while (current != NULL)
+    {
+        if (current->state == FIBER_TRY) return 1;
+        current = current->caller;
+    }
+    return 0;
 }
 
 // ── Primitive-value extraction ─────────────────────────────────────────────

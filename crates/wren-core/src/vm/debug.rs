@@ -541,7 +541,7 @@ impl DebugSession {
 /// Service inspection/step commands while parked at a stop. Returns when the
 /// controller resumes (Continue / a step / channel close). `depth` is the
 /// current call depth, used to seed step modes.
-fn serve_commands(vm: *mut WrenVM, _fiber: *mut ObjFiber, hook: &mut DebugHook, depth: usize) {
+fn serve_commands(vm: *mut WrenVM, hook: &mut DebugHook, depth: usize) {
     loop {
         match hook.cmd_rx.recv() {
             Ok(DebugCommand::Threads) => {
@@ -685,7 +685,7 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
 
         // Pause: notify the controller and service commands until resumed.
         let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason });
-        serve_commands(vm, fiber, hook, depth);
+        serve_commands(vm, hook, depth);
     });
 }
 
@@ -724,7 +724,7 @@ extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber)
         hook.error_value = Some(unsafe { ffi::shimDebugFiberError(fiber) });
 
         let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason: "exception" });
-        serve_commands(vm, fiber, hook, depth);
+        serve_commands(vm, hook, depth);
 
         // Stepping at an exception stop is treated as resume; drop any step mode
         // so it can't leak into a caught fiber that keeps running.
@@ -1489,12 +1489,13 @@ mod tests {
 
     #[test]
     fn detach_makes_the_hook_stop_firing() {
+        use super::BreakpointSpec;
         use crate::vm::CWrenVm;
         use std::collections::{HashMap, HashSet};
         let src = "var a = 1\nvar b = 2\nvar c = 3\n";
         let bps = Breakpoints::new(HashSet::new());
-        let mut map: HashMap<(String, i32), super::BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 2), super::BreakpointSpec::plain());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 2), BreakpointSpec::plain());
         bps.set(map);
         let detach = Detach::new();
         let (session, hook) =
@@ -2639,12 +2640,13 @@ class Dog is Animal {
 
     #[test]
     fn caller_fiber_stack_and_locals_are_inspectable() {
+        use super::BreakpointSpec;
         use crate::vm::CWrenVm;
         use std::collections::{HashMap, HashSet};
         let src = "var worker = Fiber.new {\n  var x = 42\n  System.print(x)\n}\nworker.call()\nSystem.print(\"done\")\n";
         let bps = Breakpoints::new(HashSet::new());
-        let mut map: HashMap<(String, i32), super::BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 3), super::BreakpointSpec::plain());
+        let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
+        map.insert(("main".to_string(), 3), BreakpointSpec::plain());
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {

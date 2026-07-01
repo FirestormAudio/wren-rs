@@ -51,11 +51,12 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
         let mut session: Option<DebugSession> = None;
         // NOTE: This loop only observes commands while the driver is blocked here
         // in `rx.recv()`.  While a program is RUNNING — i.e., the driver is
-        // blocked inside `run_until_stop` → `DebugSession::wait_stopped()` — a
-        // `Disconnect` command or `Sender` drop is NOT seen until the VM next
-        // parks at a stop.  Termination of a still-running program therefore
-        // relies on process exit reaping the detached VM thread, not on channel
-        // close.  This is acceptable for the single-shot `launch` MVP.
+        // blocked inside `run_until_stop` → `wait_event()` — an incoming command
+        // or `Sender` drop is NOT seen until the VM next parks at a stop.  The
+        // graceful attach `disconnect` avoids this: it routes `Detach`, which
+        // (from a parked stop) unparks the VM and pumps it to completion.  A bare
+        // EOF / `Sender` drop while running still relies on process exit reaping
+        // the detached VM thread, not on channel close.
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DriverCommand::Launch { program } => {
