@@ -5,6 +5,7 @@
 
 use crate::error::WrenResult;
 use crate::objects::{FinalizerFn, ForeignMethodFn};
+use crate::vm::ffi;
 use hashbrown::HashMap;
 
 // ── Shared types (formerly in vm/config.rs) ────────────────────────────
@@ -112,6 +113,57 @@ pub trait WrenSlotApi {
     // ── Fiber control ──────────────────────────────────────────────
     /// Abort the current fiber with the error value in `slot`.
     fn abort_fiber(&self, slot: usize);
+
+    // ── Call handles (invoking wren methods / `Fn`s) ───────────────
+    //
+    // These mirror `wren-sys`'s `Vm` handle API and let native code store a
+    // wren `Fn` (or any object) as a GC-protected handle and invoke it later
+    // — the pattern deluge needs for Metro timers and Midi/pad callbacks.
+
+    /// Create a reusable call handle for the method `signature`
+    /// (e.g. `"call()"`, `"call(_)"`, `"someMethod(_,_)"`).
+    ///
+    /// The handle keeps the method symbol alive and can be reused across many
+    /// [`call`](WrenSlotApi::call) invocations. Release it with
+    /// [`release_handle`](WrenSlotApi::release_handle) when done. Returns a
+    /// null pointer on failure.
+    fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle;
+
+    /// Invoke a call handle created by [`make_call_handle`](WrenSlotApi::make_call_handle).
+    ///
+    /// Set up the receiver in slot 0 and any arguments in slots `1..` first
+    /// (e.g. via [`ensure_slots`](WrenSlotApi::ensure_slots) +
+    /// [`set_slot_handle`](WrenSlotApi::set_slot_handle) / the typed setters).
+    /// On success the return value is left in slot 0.
+    ///
+    /// # Reentrancy — must be called from host (top-level) context
+    /// The underlying C `wrenCall` drives the interpreter on the VM's
+    /// top-level API stub fiber: it requires `vm->fiber->numFrames == 0` and
+    /// resets the fiber's stack top to the callee's frame. It is therefore
+    /// **only** safe to call once control has returned to the host — i.e.
+    /// *not* from inside a foreign method (which runs with frames on the
+    /// stack). Calling it reentrantly from a foreign method would clobber the
+    /// running fiber and corrupt the VM. The supported pattern is: capture the
+    /// `Fn` during the foreign method with
+    /// [`get_slot_handle`](WrenSlotApi::get_slot_handle), return, then invoke
+    /// it later from the host loop.
+    fn call(&self, method: *mut ffi::WrenHandle) -> WrenResult<()>;
+
+    /// Read the object in `slot` as a GC-protected handle.
+    ///
+    /// Use this to capture a wren `Fn` (or any value) passed into a foreign
+    /// method so it can be invoked after the call returns. Release it with
+    /// [`release_handle`](WrenSlotApi::release_handle).
+    fn get_slot_handle(&self, slot: usize) -> *mut ffi::WrenHandle;
+
+    /// Store a previously obtained handle into `slot`.
+    fn set_slot_handle(&self, slot: usize, handle: *mut ffi::WrenHandle);
+
+    /// Release a handle obtained from
+    /// [`make_call_handle`](WrenSlotApi::make_call_handle) or
+    /// [`get_slot_handle`](WrenSlotApi::get_slot_handle), allowing the
+    /// referenced object to be garbage collected. Null handles are ignored.
+    fn release_handle(&self, handle: *mut ffi::WrenHandle);
 
     // ── Downcast support ───────────────────────────────────────────
     /// Downcast to a concrete VM type.

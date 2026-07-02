@@ -326,6 +326,42 @@ impl WrenSlotApi for CSlotApi {
         unsafe { ffi::wrenAbortFiber(self.vm, slot as c_int) };
     }
 
+    fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
+        let sig = CString::new(signature).unwrap_or_default();
+        unsafe { ffi::wrenMakeCallHandle(self.vm, sig.as_ptr()) }
+    }
+
+    fn call(&self, method: *mut ffi::WrenHandle) -> crate::error::WrenResult<()> {
+        // NOTE: `wrenCall` runs the interpreter on the top-level API stub
+        // fiber and must NOT be invoked reentrantly from inside a foreign
+        // method. See the trait doc on `WrenSlotApi::call`. `CSlotApi` is the
+        // wrapper handed to foreign methods, so this delegation exists for
+        // trait completeness; callers must ensure they are at host top level.
+        match unsafe { ffi::wrenCall(self.vm, method) } {
+            ffi::WrenInterpretResult::Success => Ok(()),
+            ffi::WrenInterpretResult::CompileError => {
+                Err(WrenError::Foreign("wrenCall: compile error".to_string()))
+            }
+            ffi::WrenInterpretResult::RuntimeError => {
+                Err(WrenError::Foreign("wrenCall: runtime error".to_string()))
+            }
+        }
+    }
+
+    fn get_slot_handle(&self, slot: usize) -> *mut ffi::WrenHandle {
+        unsafe { ffi::wrenGetSlotHandle(self.vm, slot as c_int) }
+    }
+
+    fn set_slot_handle(&self, slot: usize, handle: *mut ffi::WrenHandle) {
+        unsafe { ffi::wrenSetSlotHandle(self.vm, slot as c_int, handle) };
+    }
+
+    fn release_handle(&self, handle: *mut ffi::WrenHandle) {
+        if !handle.is_null() {
+            unsafe { ffi::wrenReleaseHandle(self.vm, handle) };
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
