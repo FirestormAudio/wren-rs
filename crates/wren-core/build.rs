@@ -98,6 +98,37 @@ fn main() {
             .flag(format!("--sysroot={sysroot}"))
             .flag("-ffunction-sections")
             .flag("-fdata-sections");
+
+        // ── wasm32-wasip1-threads sub-branch ───────────────────────────
+        //
+        // The threads target (used by the debugger, which runs the VM on a
+        // spawned `std::thread`) builds `std` with a *shared* linear memory and
+        // the `atomics`+`bulk-memory` wasm features. `wasm-ld` refuses to emit
+        // `--shared-memory` if ANY input object was compiled WITHOUT `atomics`,
+        // so the C VM objects must be compiled with matching features or the
+        // final link fails with a feature-mismatch error.
+        //
+        // The Rust `wasm32-wasip1-threads` target spec already supplies the
+        // shared-memory *linker* args (`--import-memory --export-memory
+        // --shared-memory --max-memory=…`) and enables `+atomics,+bulk-memory,
+        // +mutable-globals` for the Rust codegen units, so we do NOT add any
+        // linker flags here — only the matching *compile* features for clang.
+        //
+        // GATED on the target name so the single-threaded `wasm32-wasip1` build
+        // (Task 3.1) and host builds are completely unaffected.
+        let threads = env::var("TARGET")
+            .map(|t| t.contains("threads"))
+            .unwrap_or(false)
+            || env::var("CARGO_CFG_TARGET_FEATURE")
+                .map(|f| f.split(',').any(|feat| feat == "atomics"))
+                .unwrap_or(false);
+        if threads {
+            build
+                .flag("-matomics")
+                .flag("-mbulk-memory")
+                .flag("-mmutable-globals");
+        }
+
         // NOTE: intentionally NO `rustc-link-lib=static=c`/`=m` here (see above).
         //
         // ONE exception: `clock()` (C89 process CPU time, used by `System.clock`
@@ -105,7 +136,16 @@ fn main() {
         // emulated in `libwasi-emulated-process-clocks.a`, which Rust std does
         // NOT bundle. Link just that tiny archive (it defines only
         // `clock`/`getrusage`/`times`, all weak — no duplicate-symbol risk).
-        println!("cargo:rustc-link-search=native={sysroot}/lib/wasm32-wasi");
+        //
+        // Pick the archive variant that matches the wasm features: the threads
+        // build needs the `wasm32-wasi-threads/` copy (compiled WITH `atomics`),
+        // or `wasm-ld` rejects it when emitting a `--shared-memory` module.
+        let clock_lib_dir = if threads {
+            "wasm32-wasi-threads"
+        } else {
+            "wasm32-wasi"
+        };
+        println!("cargo:rustc-link-search=native={sysroot}/lib/{clock_lib_dir}");
         println!("cargo:rustc-link-lib=static=wasi-emulated-process-clocks");
         println!("cargo:rerun-if-env-changed=WASI_SYSROOT");
     }
