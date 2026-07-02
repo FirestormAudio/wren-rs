@@ -43,7 +43,8 @@ fn main() {
     patch_wren_vm_c(&vm_dir, &patched_vm_dir);
 
     // ── 2. Compile the C Wren VM + shim ────────────────────────────
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         // C Wren VM sources — use patched wren_vm.c from OUT_DIR
         .file(vm_dir.join("wren_core.c"))
         .file(vm_dir.join("wren_debug.c"))
@@ -67,9 +68,50 @@ fn main() {
         // Optimization
         .opt_level(3)
         // Warnings
-        .warnings(false)
-        // Output
-        .compile("wren_c");
+        .warnings(false);
+
+    // ── wasm (wasm32-wasip1) branch ────────────────────────────────
+    //
+    // The Deluge web debugger builds this crate to `wasm32-wasip1` so the C VM
+    // runs in a browser Web Worker. Unlike the host build, `cc`'s default clang
+    // invocation can't find libc headers (`<string.h>`, `<math.h>`, …) for the
+    // wasm target, so we point it at a wasi-sdk sysroot via `WASI_SYSROOT`.
+    //
+    // Mirrors `deluge-sdk`'s `wren-sys/build.rs` wasm branch, with one crucial
+    // difference: that crate targets `wasm32-unknown-unknown` (no std libc) and
+    // must LINK wasi-libc + libm from the sysroot itself. We target
+    // `wasm32-wasip1`, whose Rust `std` ALREADY bundles and links wasi-libc +
+    // libm. Linking a SECOND copy from the sysroot produces duplicate-symbol
+    // errors, so here we only pass `--sysroot` for COMPILATION (headers) and do
+    // NOT emit `rustc-link-lib=static=c`/`=m` — the C runtime symbols
+    // (memcpy/malloc/realloc/free/snprintf/the math intrinsics) resolve against
+    // the libc that Rust std links. See docs / task-3.1 report.
+    let wasm = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
+    if wasm {
+        let sysroot = env::var("WASI_SYSROOT").expect(
+            "wasm build of wren-core needs WASI_SYSROOT pointing at a wasi-sdk \
+             sysroot so the C VM can resolve libc headers (<string.h>, <math.h>, …)",
+        );
+        // `cc` already adds `--target=wasm32-wasip1` from the Cargo TARGET; we
+        // only need the sysroot so clang finds wasi-libc's headers.
+        build
+            .flag(format!("--sysroot={sysroot}"))
+            .flag("-ffunction-sections")
+            .flag("-fdata-sections");
+        // NOTE: intentionally NO `rustc-link-lib=static=c`/`=m` here (see above).
+        //
+        // ONE exception: `clock()` (C89 process CPU time, used by `System.clock`
+        // and the VM's GC timing) is not in the main wasi-libc — under WASI it's
+        // emulated in `libwasi-emulated-process-clocks.a`, which Rust std does
+        // NOT bundle. Link just that tiny archive (it defines only
+        // `clock`/`getrusage`/`times`, all weak — no duplicate-symbol risk).
+        println!("cargo:rustc-link-search=native={sysroot}/lib/wasm32-wasi");
+        println!("cargo:rustc-link-lib=static=wasi-emulated-process-clocks");
+        println!("cargo:rerun-if-env-changed=WASI_SYSROOT");
+    }
+
+    // Output
+    build.compile("wren_c");
 
     println!("cargo:rerun-if-changed=csrc/shim.c");
     println!("cargo:rerun-if-changed=csrc/shim.h");
