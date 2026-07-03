@@ -511,6 +511,39 @@ pub struct DebugHook {
     function_breakpoints: FunctionBreakpoints,
 }
 
+impl DebugHook {
+    /// A cloneable writer that forwards VM text output into this session's
+    /// event stream as `Output` events. Wire [`OutputWriter::write`] as the
+    /// VM's `write_fn` so `System.print` output (and, via
+    /// [`OutputWriter::error`], compile/runtime errors) reach the controller
+    /// in real time — otherwise a debug session's stdout vanishes, since the
+    /// hook itself only emits output for logpoints/condition warnings.
+    pub fn output_writer(&self) -> OutputWriter {
+        OutputWriter { tx: self.event_tx.clone() }
+    }
+}
+
+/// Forwards VM output into a [`DebugSession`]'s event stream as `Output`
+/// events. Obtain one from [`DebugHook::output_writer`]. Cloneable so the same
+/// session can receive both the VM's `write_fn` stdout and out-of-band errors.
+#[derive(Clone)]
+pub struct OutputWriter {
+    tx: Sender<DebugEvent>,
+}
+
+impl OutputWriter {
+    /// Forward `text` as stdout (the VM's `System.print` sink).
+    pub fn write(&self, text: &str) {
+        let _ = self.tx.send(DebugEvent::Output { text: text.to_string(), category: "stdout" });
+    }
+
+    /// Forward `text` as stderr (e.g. a compile/runtime error the embedder
+    /// caught out of band, like a failed `interpret`).
+    pub fn error(&self, text: &str) {
+        let _ = self.tx.send(DebugEvent::Output { text: text.to_string(), category: "stderr" });
+    }
+}
+
 /// Key for the persistent per-run hit counter.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum HitKey { Line(String, i32), Func(String) }
