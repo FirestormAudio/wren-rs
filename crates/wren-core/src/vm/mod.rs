@@ -1035,6 +1035,47 @@ impl WrenSlotApi for CWrenVm {
         unsafe { ffi::wrenAbortFiber(self.vm, slot as c_int) };
     }
 
+    fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
+        let sig = CString::new(signature).unwrap_or_default();
+        unsafe { ffi::wrenMakeCallHandle(self.vm, sig.as_ptr()) }
+    }
+
+    fn call(&self, method: *mut ffi::WrenHandle) -> crate::error::WrenResult<()> {
+        // Safe here: `CWrenVm` is the host handle, so callers invoke this from
+        // top-level context (no foreign-method frames active). See the trait
+        // doc on `WrenSlotApi::call` for the reentrancy constraint.
+        match unsafe { ffi::wrenCall(self.vm, method) } {
+            WrenInterpretResult::Success => Ok(()),
+            WrenInterpretResult::CompileError => Err(crate::error::WrenError::Foreign(
+                "wrenCall: compile error".to_string(),
+            )),
+            WrenInterpretResult::RuntimeError => {
+                let msg = self
+                    .runtime_errors
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "wrenCall: runtime error".to_string());
+                Err(crate::error::WrenError::Foreign(msg))
+            }
+        }
+    }
+
+    fn get_slot_handle(&self, slot: usize) -> *mut ffi::WrenHandle {
+        unsafe { ffi::wrenGetSlotHandle(self.vm, slot as c_int) }
+    }
+
+    fn set_slot_handle(&self, slot: usize, handle: *mut ffi::WrenHandle) {
+        unsafe { ffi::wrenSetSlotHandle(self.vm, slot as c_int, handle) };
+    }
+
+    fn release_handle(&self, handle: *mut ffi::WrenHandle) {
+        if !handle.is_null() {
+            unsafe { ffi::wrenReleaseHandle(self.vm, handle) };
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
