@@ -275,6 +275,16 @@ impl WrenSlotApi for CSlotApi {
             .to_string())
     }
 
+    fn get_list_count(&self, slot: usize) -> usize {
+        unsafe { ffi::wrenGetListCount(self.vm, slot as c_int) as usize }
+    }
+
+    fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) {
+        unsafe {
+            ffi::wrenGetListElement(self.vm, list_slot as c_int, index as c_int, elem_slot as c_int)
+        };
+    }
+
     fn set_slot_bool(&self, slot: usize, value: bool) {
         unsafe { ffi::wrenSetSlotBool(self.vm, slot as c_int, value) };
     }

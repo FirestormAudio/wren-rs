@@ -67,6 +67,12 @@ pub trait WrenSlotApi {
     /// Read a string from `slot`.
     fn get_slot_string(&self, slot: usize) -> WrenResult<String>;
 
+    // ── List operations ────────────────────────────────────────────
+    /// Number of elements in the list stored in `slot`.
+    fn get_list_count(&self, slot: usize) -> usize;
+    /// Copy the element at `index` of the list in `list_slot` into `elem_slot`.
+    fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize);
+
     // ── Typed setters ──────────────────────────────────────────────
     /// Store a boolean in `slot`.
     fn set_slot_bool(&self, slot: usize, value: bool);
