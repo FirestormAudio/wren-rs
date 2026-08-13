@@ -9,6 +9,15 @@
 #include <stdio.h>
 #include <string.h>
 
+// MSVC compiles .c files in its legacy mode by default, where the C11 keyword
+// `_Thread_local` is not recognized; it has always spelled the storage class
+// `__declspec(thread)`.
+#if defined(_MSC_VER)
+  #define SHIM_THREAD_LOCAL __declspec(thread)
+#else
+  #define SHIM_THREAD_LOCAL _Thread_local
+#endif
+
 // ── Module management ──────────────────────────────────────────────────
 
 ObjModule* shimGetOrCreateModule(WrenVM* vm, const char* name)
@@ -445,7 +454,7 @@ int shimDebugFrameIp(ObjFiber* fiber, int index)
 
 const char* shimDebugRenderValue(WrenVM* vm, uint64_t value)
 {
-    static _Thread_local char buf[256];
+    static SHIM_THREAD_LOCAL char buf[256];
     Value v = (Value)value;
     if (IS_NULL(v))        snprintf(buf, sizeof buf, "null");
     else if (IS_BOOL(v))   snprintf(buf, sizeof buf, "%s", (v == TRUE_VAL) ? "true" : "false");
@@ -462,7 +471,7 @@ const char* shimDebugRenderValue(WrenVM* vm, uint64_t value)
 
 const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot)
 {
-    static _Thread_local char empty[1];
+    static SHIM_THREAD_LOCAL char empty[1];
     empty[0] = '\0';
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return empty;
     CallFrame* frame = &fiber->frames[index];

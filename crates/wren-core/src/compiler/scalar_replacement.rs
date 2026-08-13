@@ -133,11 +133,7 @@ pub(crate) fn apply_scalar_replacement(
             source_spans.remove(site.construct_index);
 
             // Insert the init sequence at the same position
-            for (k, (instr, sp)) in init_sequence
-                .into_iter()
-                .zip(init_spans)
-                .enumerate()
-            {
+            for (k, (instr, sp)) in init_sequence.into_iter().zip(init_spans).enumerate() {
                 bytecode.insert(site.construct_index + k, instr);
                 source_spans.insert(site.construct_index + k, sp);
             }

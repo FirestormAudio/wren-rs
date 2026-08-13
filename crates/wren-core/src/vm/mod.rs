@@ -735,7 +735,7 @@ impl CWrenVm {
 
         unsafe {
             let mut config: ffi::WrenConfiguration = std::mem::zeroed();
-            ffi::wrenInitConfiguration(&mut config);
+            ffi::wrenInitConfiguration(&raw mut config);
             config.write_fn = Some(write_trampoline);
             config.error_fn = Some(error_trampoline);
             config.user_data = std::ptr::addr_of!(*user_data) as *mut std::ffi::c_void;
@@ -756,7 +756,7 @@ impl CWrenVm {
             // core module is compiled inside wrenNewVM → wrenInitializeCore.
             ffi::shimSetCompileModuleFn(Some(compile_module_trampoline));
 
-            let vm = ffi::wrenNewVM(&mut config);
+            let vm = ffi::wrenNewVM(&raw mut config);
             assert!(!vm.is_null(), "wrenNewVM returned null");
             log::debug!("CWrenVm::new_internal: wrenNewVM returned, initialising core");
 
@@ -962,6 +962,10 @@ impl CWrenVm {
 
 // ── WrenSlotApi implementation for CWrenVm ─────────────────────────────
 
+// The handle-taking methods cannot be `unsafe fn`: their signatures come from
+// the trait. The contract for the `WrenHandle` pointers they dereference is
+// documented on `WrenSlotApi` itself.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 impl WrenSlotApi for CWrenVm {
     fn get_slot_count(&self) -> usize {
         unsafe { ffi::wrenGetSlotCount(self.vm) as usize }

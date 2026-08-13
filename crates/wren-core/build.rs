@@ -23,7 +23,8 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     // Verify the submodule is initialized before attempting anything else.
-    assert!(vm_dir.join("wren_vm.c").exists(), 
+    assert!(
+        vm_dir.join("wren_vm.c").exists(),
         "ext/wren submodule is not initialized ({})\n\n\
          Run:  git submodule update --init\n\
          or add `submodules: true` to your actions/checkout step.",
@@ -114,8 +115,7 @@ fn main() {
         //
         // GATED on the target name so the single-threaded `wasm32-wasip1` build
         // (Task 3.1) and host builds are completely unaffected.
-        let threads = env::var("TARGET")
-            .is_ok_and(|t| t.contains("threads"))
+        let threads = env::var("TARGET").is_ok_and(|t| t.contains("threads"))
             || env::var("CARGO_CFG_TARGET_FEATURE")
                 .is_ok_and(|f| f.split(',').any(|feat| feat == "atomics"));
         if threads {

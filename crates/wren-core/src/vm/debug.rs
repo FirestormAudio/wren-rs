@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
+use std::fmt::Write as _;
 use std::os::raw::{c_char, c_int, c_uchar};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -45,7 +46,7 @@ impl HitCond {
             HitCond::Ge(k) => n >= k,
             HitCond::Gt(k) => n > k,
             HitCond::Lt(k) => n < k,
-            HitCond::Mod(k) => k != 0 && n % k == 0,
+            HitCond::Mod(k) => k != 0 && n.is_multiple_of(k),
         }
     }
 }
@@ -681,7 +682,7 @@ impl DebugSession {
         loop {
             match self.event_rx.recv() {
                 Ok(DebugEvent::Stopped { line, .. }) => return Some(line),
-                Ok(DebugEvent::Output { .. }) => continue, // ignore async output
+                Ok(DebugEvent::Output { .. }) => {} // ignore async output
                 _ => return None,
             }
         }
@@ -1172,7 +1173,9 @@ fn format_logpoint(vm: *mut WrenVM, fiber: *mut ObjFiber, segs: &[LogSeg]) -> St
             LogSeg::Text(t) => out.push_str(t),
             LogSeg::Expr(ast) => match eval_node(vm, fiber, 0, ast) {
                 Ok(v) => out.push_str(&eval_value_to_string(vm, &v)),
-                Err(msg) => out.push_str(&format!("<error: {msg}>")),
+                Err(msg) => {
+                    let _ = write!(out, "<error: {msg}>");
+                }
             },
         }
     }
@@ -1753,7 +1756,7 @@ fn find_field(vm: *mut WrenVM, instance_handle: u64, field_name: &str) -> Option
             // Inherited slot — not in our name table, skip.
             continue;
         }
-        let registered = names.get(i as usize - inherited).map(std::string::String::as_str);
+        let registered = names.get(i as usize - inherited).map(String::as_str);
         if registered == Some(key) {
             return Some(unsafe { ffi::shimDebugInstanceFieldAt(instance_handle, i) });
         }

@@ -88,7 +88,7 @@ jobs:
         run: cargo test -p wren-core --test wren_test_suite
 
   msrv:
-    name: MSRV (Rust 1.75)
+    name: MSRV (Rust 1.88)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,7 +96,7 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.75"
+          toolchain: "1.88"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace
 

@@ -49,19 +49,34 @@ pub enum DriverCommand {
     Disconnect,
 }
 
+/// The shared handles the driver thread needs: the client connection plus the
+/// debug state the request handlers on the main thread mutate concurrently.
+/// Every field is a cheap clonable handle to shared state.
+#[derive(Clone)]
+pub struct DriverContext {
+    pub writer: Writer,
+    pub seq: Arc<Seq>,
+    pub breakpoints: Breakpoints,
+    pub pause: Pause,
+    pub exc_filters: ExceptionFilters,
+    pub registry: ModuleRegistry,
+    pub detach: Detach,
+    pub function_breakpoints: FunctionBreakpoints,
+}
+
 /// Spawn the driver thread. Owns the `DebugSession` once a program is launched.
-pub fn spawn_driver(
-    writer: Writer,
-    seq: Arc<Seq>,
-    breakpoints: Breakpoints,
-    pause: Pause,
-    exc_filters: ExceptionFilters,
-    registry: ModuleRegistry,
-    detach: Detach,
-    function_breakpoints: FunctionBreakpoints,
-) -> Sender<DriverCommand> {
+pub fn spawn_driver(ctx: DriverContext) -> Sender<DriverCommand> {
     let (tx, rx) = channel::<DriverCommand>();
     std::thread::spawn(move || {
+        // The handlers below reach for these four by name; the rest of the
+        // context is only forwarded to `launch`.
+        let DriverContext {
+            writer,
+            seq,
+            registry,
+            detach,
+            ..
+        } = ctx.clone();
         let mut session: Option<DebugSession> = None;
         // NOTE: This loop only observes commands while the driver is blocked here
         // in `rx.recv()`.  While a program is RUNNING — i.e., the driver is
@@ -74,17 +89,7 @@ pub fn spawn_driver(
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DriverCommand::Launch { program } => {
-                    session = Some(launch(
-                        &writer,
-                        &seq,
-                        &breakpoints,
-                        &pause,
-                        &exc_filters,
-                        &registry,
-                        &detach,
-                        &function_breakpoints,
-                        &program,
-                    ));
+                    session = Some(launch(&ctx, &program));
                     run_until_stop(&writer, &seq, session.as_ref().unwrap());
                 }
                 DriverCommand::Continue { request } => {
@@ -95,7 +100,10 @@ pub fn spawn_driver(
                     }
                 }
                 DriverCommand::Threads { request } => {
-                    let threads = session.as_ref().map(DebugSession::threads).unwrap_or_default();
+                    let threads = session
+                        .as_ref()
+                        .map(DebugSession::threads)
+                        .unwrap_or_default();
                     let arr: Vec<Value> = if threads.is_empty() {
                         vec![json!({ "id": 1, "name": "main" })]
                     } else {
@@ -222,7 +230,8 @@ pub fn spawn_driver(
                 }
                 DriverCommand::ExceptionInfo { request } => {
                     let desc = session
-                        .as_ref().map_or_else(|| "<no error>".to_string(), DebugSession::exception_info);
+                        .as_ref()
+                        .map_or_else(|| "<no error>".to_string(), DebugSession::exception_info);
                     write(
                         &writer,
                         &response_with_seq(
@@ -253,28 +262,34 @@ pub fn spawn_driver(
 }
 
 /// Spawn the VM thread for `program` and return the controller session.
-fn launch(
-    writer: &Writer,
-    seq: &Arc<Seq>,
-    breakpoints: &Breakpoints,
-    pause: &Pause,
-    exc_filters: &ExceptionFilters,
-    registry: &ModuleRegistry,
-    detach: &Detach,
-    function_breakpoints: &FunctionBreakpoints,
-    program: &str,
-) -> DebugSession {
+fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
+    let DriverContext {
+        writer,
+        seq,
+        breakpoints,
+        pause,
+        exc_filters,
+        registry,
+        detach,
+        function_breakpoints,
+    } = ctx;
     let source = std::fs::read_to_string(program).unwrap_or_default();
     let module = std::path::Path::new(program)
-        .file_stem().map_or_else(|| "main".to_string(), |s| s.to_string_lossy().into_owned());
+        .file_stem()
+        .map_or_else(|| "main".to_string(), |s| s.to_string_lossy().into_owned());
 
     // Record the main module's path so stackTrace can resolve it.
-    let prog_abs = std::fs::canonicalize(program).map_or_else(|_| program.to_string(), |p| p.to_string_lossy().into_owned());
+    let prog_abs = std::fs::canonicalize(program).map_or_else(
+        |_| program.to_string(),
+        |p| p.to_string_lossy().into_owned(),
+    );
     registry.record(&module, &prog_abs);
 
     // Imports resolve relative to the program's directory.
-    let base_dir = std::path::Path::new(program)
-        .parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+    let base_dir = std::path::Path::new(program).parent().map_or_else(
+        || std::path::PathBuf::from("."),
+        std::path::Path::to_path_buf,
+    );
 
     let (session, hook) = DebugSession::new_with_handles(
         breakpoints.clone(),
@@ -311,7 +326,8 @@ fn launch(
                 // bare names pass through (loaded relative to the program dir).
                 if name.starts_with("./") || name.starts_with("../") {
                     let importer_dir = std::path::Path::new(importer)
-                        .parent().map_or_else(|| resolve_dir.clone(), std::path::Path::to_path_buf);
+                        .parent()
+                        .map_or_else(|| resolve_dir.clone(), std::path::Path::to_path_buf);
                     Some(importer_dir.join(name).to_string_lossy().into_owned())
                 } else {
                     Some(name.to_string())
@@ -321,7 +337,10 @@ fn launch(
                 let path = load_dir.join(format!("{name}.wren"));
                 match std::fs::read_to_string(&path) {
                     Ok(src) => {
-                        let abs = std::fs::canonicalize(&path).map_or_else(|_| path.to_string_lossy().into_owned(), |p| p.to_string_lossy().into_owned());
+                        let abs = std::fs::canonicalize(&path).map_or_else(
+                            |_| path.to_string_lossy().into_owned(),
+                            |p| p.to_string_lossy().into_owned(),
+                        );
                         load_reg.record(name, &abs);
                         Some(src)
                     }

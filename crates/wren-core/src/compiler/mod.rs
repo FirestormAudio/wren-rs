@@ -32,6 +32,16 @@ pub use context::CompilationContext;
 
 use types::*;
 
+/// What a successful [`Compiler::compile`] yields: the bytecode, the constant
+/// pool, a span per instruction, and the debug local / class tables.
+pub type CompiledUnit = (
+    Vec<Instruction>,
+    Vec<Value>,
+    Vec<Span>,
+    Vec<DebugLocal>,
+    Vec<DebugClass>,
+);
+
 /// Parser and compiler
 ///
 /// The compiler uses a stack-based approach for nested scopes (method bodies,
@@ -324,13 +334,7 @@ impl<'src> Compiler<'src> {
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<(
-        Vec<Instruction>,
-        Vec<Value>,
-        Vec<Span>,
-        Vec<DebugLocal>,
-        Vec<DebugClass>,
-    )> {
+    ) -> WrenResult<CompiledUnit> {
         use wren_syntax::parser::parse;
 
         log::debug!("Starting compile, source length = {} bytes", source.len());

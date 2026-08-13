@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use wren_core::vm::{BreakpointSpec, Breakpoints, ExceptionFilters, FnBreakInput, Pause};
 
 use crate::protocol::{event, req_command, response_with_seq, Seq};
-use crate::session::{spawn_driver, DriverCommand};
+use crate::session::{spawn_driver, DriverCommand, DriverContext};
 
 /// How the DAP server obtains the program to debug.
 pub enum ServerMode {
@@ -57,16 +57,16 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
     let registry = crate::session::ModuleRegistry::new();
     let detach = wren_core::vm::Detach::new();
     let function_breakpoints = wren_core::vm::FunctionBreakpoints::new();
-    let driver = spawn_driver(
-        writer.clone(),
-        seq.clone(),
-        breakpoints.clone(),
-        pause.clone(),
-        exc_filters.clone(),
-        registry.clone(),
-        detach.clone(),
-        function_breakpoints.clone(),
-    );
+    let driver = spawn_driver(DriverContext {
+        writer: writer.clone(),
+        seq: seq.clone(),
+        breakpoints: breakpoints.clone(),
+        pause: pause.clone(),
+        exc_filters: exc_filters.clone(),
+        registry: registry.clone(),
+        detach: detach.clone(),
+        function_breakpoints: function_breakpoints.clone(),
+    });
     let attach_program = match &mode {
         ServerMode::Attach { program } => Some(program.clone()),
         ServerMode::Launch => None,
@@ -124,7 +124,8 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if !path.is_empty() && !module.is_empty() {
-                    let abs = std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+                    let abs = std::fs::canonicalize(path)
+                        .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
                     registry.record(&module, &abs);
                 }
                 let specs: std::collections::HashMap<i32, BreakpointSpec> = args["breakpoints"]

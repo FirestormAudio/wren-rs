@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/FirestormAudio/wren-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/FirestormAudio/wren-rs/actions/workflows/rust.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 
 Think Smalltalk in a Lua-sized package with a dash of Erlang and wrapped up in
 a familiar, modern [syntax](http://wren.io/syntax.html).
@@ -67,7 +67,7 @@ This workspace contains eight crates:
 
 ### Prerequisites
 
-* [Rust 1.75+](https://rustup.rs/) (stable)
+* [Rust 1.88+](https://rustup.rs/) (stable)
 * A C compiler (used at build time to compile the bundled C VM)
 
 ### Building

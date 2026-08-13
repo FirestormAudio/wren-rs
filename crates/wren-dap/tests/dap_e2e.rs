@@ -10,10 +10,14 @@ fn fixture(name: &str) -> String {
         .into_owned()
 }
 
+/// The buffered bytes plus a closed flag, guarded together and paired with the
+/// condvar readers wait on.
+type PipeInner = Arc<(Mutex<(VecDeque<u8>, bool)>, Condvar)>;
+
 /// A blocking in-memory pipe: `Read` blocks until bytes or close; `Write` appends.
 #[derive(Clone)]
 struct Pipe {
-    inner: Arc<(Mutex<(VecDeque<u8>, bool)>, Condvar)>, // (buffer, closed)
+    inner: PipeInner,
 }
 
 impl Pipe {
@@ -141,7 +145,7 @@ fn launch_runs_program_and_emits_output_then_terminated() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
 
     let mut client = to_server.clone();
@@ -158,14 +162,14 @@ fn launch_runs_program_and_emits_output_then_terminated() {
     let mut saw_output = false;
     let mut saw_terminated = false;
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
-        if m["type"] == "event" && m["event"] == "output" {
-            if m["body"]["output"]
+        if m["type"] == "event"
+            && m["event"] == "output"
+            && m["body"]["output"]
                 .as_str()
                 .unwrap_or("")
                 .contains("hello from wren")
-            {
-                saw_output = true;
-            }
+        {
+            saw_output = true;
         }
         if m["type"] == "event" && m["event"] == "terminated" {
             saw_terminated = true;
@@ -185,7 +189,7 @@ fn breakpoint_stops_then_continue_finishes() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
@@ -242,7 +246,7 @@ fn stack_scopes_variables_at_a_stop() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
@@ -305,7 +309,7 @@ fn step_over_emits_step_stopped() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("step.wren");
@@ -364,7 +368,7 @@ fn disconnect_while_paused_terminates_cleanly() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
@@ -430,7 +434,7 @@ fn evaluate_at_a_stop() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("evaluate.wren");
@@ -463,10 +467,11 @@ fn evaluate_at_a_stop() {
 
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
         // Check supportsEvaluateForHovers in initialize response
-        if m["command"] == "initialize" && m["type"] == "response" {
-            if m["body"]["supportsEvaluateForHovers"] == true {
-                saw_hover_cap = true;
-            }
+        if m["command"] == "initialize"
+            && m["type"] == "response"
+            && m["body"]["supportsEvaluateForHovers"] == true
+        {
+            saw_hover_cap = true;
         }
 
         // Stopped → request the stack
@@ -572,7 +577,7 @@ fn conditional_breakpoint_stops_only_when_true() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("loop_cond.wren");
@@ -600,10 +605,11 @@ fn conditional_breakpoint_stops_only_when_true() {
 
     // State machine: stopped → stackTrace → scopes → variables → continue
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
-        if m["command"] == "initialize" && m["type"] == "response" {
-            if m["body"]["supportsConditionalBreakpoints"] == true {
-                saw_cond_cap = true;
-            }
+        if m["command"] == "initialize"
+            && m["type"] == "response"
+            && m["body"]["supportsConditionalBreakpoints"] == true
+        {
+            saw_cond_cap = true;
         }
         if m["event"] == "stopped" {
             stop_count += 1;
@@ -693,7 +699,7 @@ fn logpoint_emits_output_without_stopping() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("loop_log.wren");
@@ -719,10 +725,11 @@ fn logpoint_emits_output_without_stopping() {
     let mut terminated = false;
 
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
-        if m["command"] == "initialize" && m["type"] == "response" {
-            if m["body"]["supportsLogPoints"] == true {
-                saw_log_cap = true;
-            }
+        if m["command"] == "initialize"
+            && m["type"] == "response"
+            && m["body"]["supportsLogPoints"] == true
+        {
+            saw_log_cap = true;
         }
         if m["event"] == "output" {
             let text = m["body"]["output"].as_str().unwrap_or("").to_string();
@@ -773,7 +780,7 @@ fn exception_uncaught_stops_and_reports_info() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("error_uncaught.wren");
@@ -883,7 +890,7 @@ fn exception_caught_does_not_stop_under_uncaught_filter() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("error_caught.wren");
@@ -948,7 +955,7 @@ fn pause_request_stops_or_terminates() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("loop_pause.wren");
@@ -1001,7 +1008,7 @@ fn import_runs_under_debugger() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("multi_main.wren");
@@ -1061,10 +1068,10 @@ fn import_runs_under_debugger() {
 /// 11  }
 ///
 /// Asserts (over the DAP wire):
-///  - scopes(frame 0) returns exactly ["Locals", "Module"]
+///  - scopes(frame 0) returns exactly `["Locals", "Module"]`
 ///  - variables(locals_ref) contains `list` (variablesReference > 0) and
 ///    `p` (variablesReference > 0)
-///  - variables(list_ref) elements are ["10", "20"]
+///  - variables(list_ref) elements are `["10", "20"]`
 ///  - variables(p_ref) fields include _x="1" and _y="2"
 #[test]
 #[allow(unused_assignments)] // list_var_ref/p_var_ref: 0 is a safe default; real values set before each use
@@ -1073,7 +1080,7 @@ fn dap_expands_structured_variables() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("expand_structured.wren");
@@ -1268,7 +1275,7 @@ fn fibers_appear_as_threads_with_caller_stack() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("fiber_threads.wren");
@@ -1303,18 +1310,14 @@ fn fibers_appear_as_threads_with_caller_stack() {
                 .unwrap();
         }
         if m["command"] == "threads" && m["type"] == "response" {
-            thread_count = m["body"]["threads"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0);
+            thread_count = m["body"]["threads"].as_array().map_or(0, Vec::len);
             // Request the caller fiber's stack (thread id 2).
             client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"stackTrace","arguments":{"threadId":2}}))).unwrap();
         }
         if m["command"] == "stackTrace" && m["type"] == "response" {
             caller_has_frames = m["body"]["stackFrames"]
                 .as_array()
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
+                .is_some_and(|a| !a.is_empty());
             client.write_all(&frame(serde_json::json!({"seq":12,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
         }
         if m["event"] == "terminated" {
@@ -1337,7 +1340,7 @@ fn breakpoint_in_imported_file_reports_helper_source() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let main_prog = fixture("multi_main.wren");
@@ -1593,7 +1596,7 @@ fn hit_condition_stops_once_over_dap() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("hit_loop.wren");
@@ -1636,7 +1639,7 @@ fn function_breakpoint_stops_over_dap() {
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
     });
     let mut client = to_server.clone();
     let prog = fixture("fn_bp.wren");

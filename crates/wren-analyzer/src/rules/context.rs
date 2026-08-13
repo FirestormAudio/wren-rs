@@ -82,33 +82,30 @@ impl SyntaxVisitor for ContextChecker {
 
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Break
-                if self.loop_depth == 0 => {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "'break' cannot be used outside of a loop".to_string(),
-                        span: stmt.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
-                }
-            StmtKind::Continue
-                if self.loop_depth == 0 => {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "'continue' cannot be used outside of a loop".to_string(),
-                        span: stmt.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
-                }
-            StmtKind::Return(Some(_value))
-                if self.in_constructor => {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "A constructor cannot return a value".to_string(),
-                        span: stmt.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
-                }
+            StmtKind::Break if self.loop_depth == 0 => {
+                self.diagnostics.push(AnalyzerDiagnostic {
+                    message: "'break' cannot be used outside of a loop".to_string(),
+                    span: stmt.span,
+                    severity: Severity::Error,
+                    related: None,
+                });
+            }
+            StmtKind::Continue if self.loop_depth == 0 => {
+                self.diagnostics.push(AnalyzerDiagnostic {
+                    message: "'continue' cannot be used outside of a loop".to_string(),
+                    span: stmt.span,
+                    severity: Severity::Error,
+                    related: None,
+                });
+            }
+            StmtKind::Return(Some(_value)) if self.in_constructor => {
+                self.diagnostics.push(AnalyzerDiagnostic {
+                    message: "A constructor cannot return a value".to_string(),
+                    span: stmt.span,
+                    severity: Severity::Error,
+                    related: None,
+                });
+            }
             StmtKind::While { condition, body } => {
                 self.visit_expr(condition);
                 self.loop_depth += 1;
@@ -198,15 +195,14 @@ impl SyntaxVisitor for ContextChecker {
                     });
                 }
             }
-            ExprKind::StaticField(_)
-                if !self.in_class => {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "Static fields can only be used inside a class".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
-                }
+            ExprKind::StaticField(_) if !self.in_class => {
+                self.diagnostics.push(AnalyzerDiagnostic {
+                    message: "Static fields can only be used inside a class".to_string(),
+                    span: expr.span,
+                    severity: Severity::Error,
+                    related: None,
+                });
+            }
             _ => {}
         }
         wren_syntax::visitor::walk_expr(self, expr);
