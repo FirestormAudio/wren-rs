@@ -1,4 +1,5 @@
-//! Phase 2 debugger integration tests. Only built with `--features debug`.
+//! Stepping and locals debugger integration tests. Only built with
+//! `--features debug`.
 #![cfg(feature = "debug")]
 
 use std::collections::HashSet;

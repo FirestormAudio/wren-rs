@@ -1,4 +1,4 @@
-//! Phase 1 debugger integration test. Only built with `--features debug`.
+//! Breakpoint debugger integration tests. Only built with `--features debug`.
 #![cfg(feature = "debug")]
 
 use std::collections::HashSet;

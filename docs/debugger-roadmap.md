@@ -63,10 +63,10 @@ are unlikely to change:
 
 ## History
 
-Built over twelve phases; the per-phase design specs and implementation plans
-lived in `docs/superpowers/` and were removed once the work shipped. They remain
-in git history — `git log --diff-filter=D --stat -- docs/superpowers` will find
-the removal commit. Architecture rationale that outlived those documents now
+The design specs and implementation plans that guided this work lived in
+`docs/superpowers/` and were removed once it shipped. They remain in git
+history — `git log --diff-filter=D --stat -- docs/superpowers` will find the
+removal commit. Architecture rationale that outlived those documents now
 lives next to the code it explains: the parked-hook / thread-local dispatch model
 at the top of `crates/wren-core/src/vm/debug.rs`, and the build-time C patching
 strategy with its anchor assertions in `crates/wren-core/build.rs`.

@@ -614,8 +614,8 @@ impl DebugSession {
 
     /// Block until the VM stops at a breakpoint. Returns the line, or `None`
     /// if the program terminated without stopping again.
-    /// Loops past `Output` events (e.g. condition-error warnings) so Phase 1–6
-    /// callers are unaffected.
+    /// Loops past `Output` events (e.g. condition-error warnings) so callers
+    /// that only care about stops are unaffected.
     pub fn wait_stopped(&self) -> Option<i32> {
         loop {
             match self.event_rx.recv() {
@@ -1571,7 +1571,7 @@ fn receiver_handle(fiber: *mut ObjFiber, frame_index: i32) -> Option<u64> {
 /// Look up an instance field by name on `instance_handle`.
 ///
 /// `field_name` may start with `_` or not; it is normalized to the `_`-prefixed
-/// form that `class_fields` stores. Uses the Phase 5 inheritance offset so that
+/// form that `class_fields` stores. Applies the `inherited` offset so that
 /// inherited fields at low indices are skipped over correctly.
 fn find_field(vm: *mut WrenVM, instance_handle: u64, field_name: &str) -> Option<u64> {
     // Must be an instance (kind == 3).
