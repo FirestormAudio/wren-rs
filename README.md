@@ -140,7 +140,9 @@ and variable scopes map cleanly to source. Build with `--features debug`.
 
 VS Code users can debug `.wren` files directly: press **F5** with a `.wren` file
 open (zero-config) using the `wren-language` extension and `wren-dap` adapter.
-See [`editors/vscode/README.md`](editors/vscode/README.md) for setup details.
+See [`editors/vscode/README.md`](editors/vscode/README.md) for setup details, and
+[`docs/debugger-roadmap.md`](docs/debugger-roadmap.md) for what is deliberately
+unbuilt and why.
 
 ## Testing
 

@@ -266,6 +266,11 @@ fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession) {
                 write(writer, &event(seq, "output", json!({ "category": category, "output": text })));
             }
             wren_core::vm::DebugStop::Stopped { line, reason } => {
+                // `threadId: 1` is correct, not a placeholder: fibers are
+                // enumerated with the current one first, so the fiber we
+                // stopped in always has id 1. Resuming and stepping are global
+                // (all fibers share one execution point), so the client's
+                // selected thread never changes which fiber this refers to.
                 write(writer, &event(seq, "stopped", json!({
                     "reason": reason, "threadId": 1, "line": line, "allThreadsStopped": true,
                 })));
