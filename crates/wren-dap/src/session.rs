@@ -4,7 +4,9 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use wren_core::vm::{Breakpoints, CWrenVm, DebugSession, Detach, ExceptionFilters, FunctionBreakpoints, Pause};
+use wren_core::vm::{
+    Breakpoints, CWrenVm, DebugSession, Detach, ExceptionFilters, FunctionBreakpoints, Pause,
+};
 
 use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
@@ -20,7 +22,10 @@ impl ModuleRegistry {
         Self::default()
     }
     pub fn record(&self, name: &str, path: &str) {
-        self.0.lock().unwrap().insert(name.to_string(), path.to_string());
+        self.0
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), path.to_string());
     }
     pub fn path_for(&self, name: &str) -> Option<String> {
         self.0.lock().unwrap().get(name).cloned()
@@ -45,7 +50,16 @@ pub enum DriverCommand {
 }
 
 /// Spawn the driver thread. Owns the `DebugSession` once a program is launched.
-pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pause: Pause, exc_filters: ExceptionFilters, registry: ModuleRegistry, detach: Detach, function_breakpoints: FunctionBreakpoints) -> Sender<DriverCommand> {
+pub fn spawn_driver(
+    writer: Writer,
+    seq: Arc<Seq>,
+    breakpoints: Breakpoints,
+    pause: Pause,
+    exc_filters: ExceptionFilters,
+    registry: ModuleRegistry,
+    detach: Detach,
+    function_breakpoints: FunctionBreakpoints,
+) -> Sender<DriverCommand> {
     let (tx, rx) = channel::<DriverCommand>();
     std::thread::spawn(move || {
         let mut session: Option<DebugSession> = None;
@@ -60,7 +74,17 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DriverCommand::Launch { program } => {
-                    session = Some(launch(&writer, &seq, &breakpoints, &pause, &exc_filters, &registry, &detach, &function_breakpoints, &program));
+                    session = Some(launch(
+                        &writer,
+                        &seq,
+                        &breakpoints,
+                        &pause,
+                        &exc_filters,
+                        &registry,
+                        &detach,
+                        &function_breakpoints,
+                        &program,
+                    ));
                     run_until_stop(&writer, &seq, session.as_ref().unwrap());
                 }
                 DriverCommand::Continue { request } => {
@@ -71,61 +95,105 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                     }
                 }
                 DriverCommand::Threads { request } => {
-                    let threads = session.as_ref().map(|s| s.threads()).unwrap_or_default();
+                    let threads = session.as_ref().map(DebugSession::threads).unwrap_or_default();
                     let arr: Vec<Value> = if threads.is_empty() {
                         vec![json!({ "id": 1, "name": "main" })]
                     } else {
-                        threads.iter().map(|t| json!({ "id": t.id, "name": t.name })).collect()
+                        threads
+                            .iter()
+                            .map(|t| json!({ "id": t.id, "name": t.name }))
+                            .collect()
                     };
-                    write(&writer, &response_with_seq(&seq, &request, json!({ "threads": arr })));
+                    write(
+                        &writer,
+                        &response_with_seq(&seq, &request, json!({ "threads": arr })),
+                    );
                 }
                 DriverCommand::StackTrace { request } => {
                     let thread_id = request["arguments"]["threadId"].as_i64().unwrap_or(1);
-                    let frames = session.as_ref().map(|s| s.stack_trace(thread_id)).unwrap_or_default();
-                    let stack_frames: Vec<Value> = frames.iter().map(|f| {
-                        let source = match registry.path_for(&f.module) {
-                            Some(path) => json!({ "name": format!("{}.wren", f.module), "path": path }),
-                            None => json!({ "name": f.module }),
-                        };
-                        json!({
-                            "id": f.id,
-                            "name": f.name,
-                            "line": f.line,
-                            "column": 0,
-                            "source": source,
+                    let frames = session
+                        .as_ref()
+                        .map(|s| s.stack_trace(thread_id))
+                        .unwrap_or_default();
+                    let stack_frames: Vec<Value> = frames
+                        .iter()
+                        .map(|f| {
+                            let source = match registry.path_for(&f.module) {
+                                Some(path) => {
+                                    json!({ "name": format!("{}.wren", f.module), "path": path })
+                                }
+                                None => json!({ "name": f.module }),
+                            };
+                            json!({
+                                "id": f.id,
+                                "name": f.name,
+                                "line": f.line,
+                                "column": 0,
+                                "source": source,
+                            })
                         })
-                    }).collect();
+                        .collect();
                     let total = stack_frames.len();
-                    write(&writer, &response_with_seq(&seq, &request, json!({
-                        "stackFrames": stack_frames,
-                        "totalFrames": total,
-                    })));
+                    write(
+                        &writer,
+                        &response_with_seq(
+                            &seq,
+                            &request,
+                            json!({
+                                "stackFrames": stack_frames,
+                                "totalFrames": total,
+                            }),
+                        ),
+                    );
                 }
                 DriverCommand::Scopes { request } => {
                     let frame_id = request["arguments"]["frameId"].as_i64().unwrap_or(0);
-                    let scopes = session.as_ref().map(|s| s.scopes(frame_id)).unwrap_or_default();
+                    let scopes = session
+                        .as_ref()
+                        .map(|s| s.scopes(frame_id))
+                        .unwrap_or_default();
                     let arr: Vec<Value> = scopes.iter().map(|sc| json!({
                         "name": sc.name, "variablesReference": sc.var_ref, "expensive": false
                     })).collect();
-                    write(&writer, &response_with_seq(&seq, &request, json!({ "scopes": arr })));
+                    write(
+                        &writer,
+                        &response_with_seq(&seq, &request, json!({ "scopes": arr })),
+                    );
                 }
                 DriverCommand::Variables { request } => {
-                    let reference = request["arguments"]["variablesReference"].as_i64().unwrap_or(0);
-                    let vars = session.as_ref().map(|s| s.variables(reference)).unwrap_or_default();
-                    let arr: Vec<Value> = vars.iter().map(|v| json!({
-                        "name": v.name, "value": v.value, "variablesReference": v.var_ref
-                    })).collect();
-                    write(&writer, &response_with_seq(&seq, &request, json!({ "variables": arr })));
+                    let reference = request["arguments"]["variablesReference"]
+                        .as_i64()
+                        .unwrap_or(0);
+                    let vars = session
+                        .as_ref()
+                        .map(|s| s.variables(reference))
+                        .unwrap_or_default();
+                    let arr: Vec<Value> = vars
+                        .iter()
+                        .map(|v| {
+                            json!({
+                                "name": v.name, "value": v.value, "variablesReference": v.var_ref
+                            })
+                        })
+                        .collect();
+                    write(
+                        &writer,
+                        &response_with_seq(&seq, &request, json!({ "variables": arr })),
+                    );
                 }
                 DriverCommand::Evaluate { request } => {
                     let args = &request["arguments"];
                     let expr = args["expression"].as_str().unwrap_or("");
                     let frame_id = args["frameId"].as_i64().unwrap_or(0);
                     let resp = match session.as_ref().map(|s| s.evaluate(frame_id, expr)) {
-                        Some(Ok(out)) => response_with_seq(&seq, &request, json!({
-                            "result": out.result,
-                            "variablesReference": out.var_ref,
-                        })),
+                        Some(Ok(out)) => response_with_seq(
+                            &seq,
+                            &request,
+                            json!({
+                                "result": out.result,
+                                "variablesReference": out.var_ref,
+                            }),
+                        ),
                         Some(Err(msg)) => error_response(&seq, &request, &msg),
                         None => error_response(&seq, &request, "no active session"),
                     };
@@ -153,15 +221,21 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
                     }
                 }
                 DriverCommand::ExceptionInfo { request } => {
-                    let desc = session.as_ref()
-                        .map(|s| s.exception_info())
-                        .unwrap_or_else(|| "<no error>".to_string());
-                    write(&writer, &response_with_seq(&seq, &request, json!({
-                        "exceptionId": "RuntimeError",
-                        "description": desc,
-                        "breakMode": "always",
-                        "details": { "message": desc }
-                    })));
+                    let desc = session
+                        .as_ref().map_or_else(|| "<no error>".to_string(), DebugSession::exception_info);
+                    write(
+                        &writer,
+                        &response_with_seq(
+                            &seq,
+                            &request,
+                            json!({
+                                "exceptionId": "RuntimeError",
+                                "description": desc,
+                                "breakMode": "always",
+                                "details": { "message": desc }
+                            }),
+                        ),
+                    );
                 }
                 DriverCommand::Detach => {
                     detach.request();
@@ -179,24 +253,28 @@ pub fn spawn_driver(writer: Writer, seq: Arc<Seq>, breakpoints: Breakpoints, pau
 }
 
 /// Spawn the VM thread for `program` and return the controller session.
-fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pause, exc_filters: &ExceptionFilters, registry: &ModuleRegistry, detach: &Detach, function_breakpoints: &FunctionBreakpoints, program: &str) -> DebugSession {
+fn launch(
+    writer: &Writer,
+    seq: &Arc<Seq>,
+    breakpoints: &Breakpoints,
+    pause: &Pause,
+    exc_filters: &ExceptionFilters,
+    registry: &ModuleRegistry,
+    detach: &Detach,
+    function_breakpoints: &FunctionBreakpoints,
+    program: &str,
+) -> DebugSession {
     let source = std::fs::read_to_string(program).unwrap_or_default();
     let module = std::path::Path::new(program)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "main".to_string());
+        .file_stem().map_or_else(|| "main".to_string(), |s| s.to_string_lossy().into_owned());
 
     // Record the main module's path so stackTrace can resolve it.
-    let prog_abs = std::fs::canonicalize(program)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| program.to_string());
+    let prog_abs = std::fs::canonicalize(program).map_or_else(|_| program.to_string(), |p| p.to_string_lossy().into_owned());
     registry.record(&module, &prog_abs);
 
     // Imports resolve relative to the program's directory.
     let base_dir = std::path::Path::new(program)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+        .parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
 
     let (session, hook) = DebugSession::new_with_handles(
         breakpoints.clone(),
@@ -211,10 +289,17 @@ fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pa
     let reg = registry.clone();
     std::thread::spawn(move || {
         let write_fn = move |text: &str| {
-            write(&out_writer, &event(&out_seq, "output", json!({
-                "category": "stdout",
-                "output": text,
-            })));
+            write(
+                &out_writer,
+                &event(
+                    &out_seq,
+                    "output",
+                    json!({
+                        "category": "stdout",
+                        "output": text,
+                    }),
+                ),
+            );
         };
         let resolve_dir = base_dir.clone();
         let load_dir = base_dir.clone();
@@ -226,9 +311,7 @@ fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pa
                 // bare names pass through (loaded relative to the program dir).
                 if name.starts_with("./") || name.starts_with("../") {
                     let importer_dir = std::path::Path::new(importer)
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| resolve_dir.clone());
+                        .parent().map_or_else(|| resolve_dir.clone(), std::path::Path::to_path_buf);
                     Some(importer_dir.join(name).to_string_lossy().into_owned())
                 } else {
                     Some(name.to_string())
@@ -238,9 +321,7 @@ fn launch(writer: &Writer, seq: &Arc<Seq>, breakpoints: &Breakpoints, pause: &Pa
                 let path = load_dir.join(format!("{name}.wren"));
                 match std::fs::read_to_string(&path) {
                     Ok(src) => {
-                        let abs = std::fs::canonicalize(&path)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                        let abs = std::fs::canonicalize(&path).map_or_else(|_| path.to_string_lossy().into_owned(), |p| p.to_string_lossy().into_owned());
                         load_reg.record(name, &abs);
                         Some(src)
                     }
@@ -263,7 +344,14 @@ fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession) {
     loop {
         match session.wait_event() {
             wren_core::vm::DebugStop::Output { text, category } => {
-                write(writer, &event(seq, "output", json!({ "category": category, "output": text })));
+                write(
+                    writer,
+                    &event(
+                        seq,
+                        "output",
+                        json!({ "category": category, "output": text }),
+                    ),
+                );
             }
             wren_core::vm::DebugStop::Stopped { line, reason } => {
                 // `threadId: 1` is correct, not a placeholder: fibers are
@@ -271,9 +359,16 @@ fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession) {
                 // stopped in always has id 1. Resuming and stepping are global
                 // (all fibers share one execution point), so the client's
                 // selected thread never changes which fiber this refers to.
-                write(writer, &event(seq, "stopped", json!({
-                    "reason": reason, "threadId": 1, "line": line, "allThreadsStopped": true,
-                })));
+                write(
+                    writer,
+                    &event(
+                        seq,
+                        "stopped",
+                        json!({
+                            "reason": reason, "threadId": 1, "line": line, "allThreadsStopped": true,
+                        }),
+                    ),
+                );
                 return;
             }
             wren_core::vm::DebugStop::Terminated => {
@@ -287,5 +382,7 @@ fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession) {
 
 /// Read the `program` field from a `launch` request's arguments.
 pub fn launch_program(request: &Value) -> Option<String> {
-    request["arguments"]["program"].as_str().map(|s| s.to_string())
+    request["arguments"]["program"]
+        .as_str()
+        .map(ToString::to_string)
 }

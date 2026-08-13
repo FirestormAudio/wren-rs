@@ -54,22 +54,20 @@ impl Compiler<'_> {
         // Deduplicate constants: check if this value already exists
         for (i, existing) in self.constants.iter().enumerate() {
             match (&value, existing) {
-                (Value::Number(a), Value::Number(b)) => {
-                    if a.to_bits() == b.to_bits() {
+                (Value::Number(a), Value::Number(b))
+                    if a.to_bits() == b.to_bits() => {
                         return i as u16;
                     }
-                }
                 (Value::Null, Value::Null)
                 | (Value::True, Value::True)
                 | (Value::False, Value::False) => {
                     return i as u16;
                 }
-                (Value::String(a), Value::String(b)) => {
+                (Value::String(a), Value::String(b))
                     // StringIds are deduped — same id means same content.
-                    if a == b {
+                    if a == b => {
                         return i as u16;
                     }
-                }
                 (Value::Function(_), Value::Function(_)) => {
                     // Functions are not deduped — never merge.
                 }
@@ -130,11 +128,7 @@ impl Compiler<'_> {
             {
                 // After pop, self.locals.len() == the slot index of the popped local.
                 let slot = self.locals.len() as u8;
-                if let Some(pos) = self
-                    .open_locals
-                    .iter()
-                    .rposition(|(_, s, _)| *s == slot)
-                {
+                if let Some(pos) = self.open_locals.iter().rposition(|(_, s, _)| *s == slot) {
                     let (name, slot, start) = self.open_locals.remove(pos);
                     self.debug_locals.push(DebugLocal {
                         name,
@@ -268,7 +262,8 @@ impl Compiler<'_> {
         {
             if crate::vm::debug::is_attached() {
                 let name = self.locals.last().unwrap().name.clone();
-                self.open_locals.push((name, slot, self.bytecode.len() as u32));
+                self.open_locals
+                    .push((name, slot, self.bytecode.len() as u32));
             }
         }
     }

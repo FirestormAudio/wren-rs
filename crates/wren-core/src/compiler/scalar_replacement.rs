@@ -135,7 +135,7 @@ pub(crate) fn apply_scalar_replacement(
             // Insert the init sequence at the same position
             for (k, (instr, sp)) in init_sequence
                 .into_iter()
-                .zip(init_spans.into_iter())
+                .zip(init_spans)
                 .enumerate()
             {
                 bytecode.insert(site.construct_index + k, instr);
@@ -246,9 +246,9 @@ fn adjust_jumps_after_insertion(bytecode: &mut [Instruction], insert_at: usize, 
                 // idx >= insert_at but target < insert_at shouldn't happen for
                 // forward jumps (target > idx always).
             }
-            Instruction::Loop(ref mut offset) => {
+            Instruction::Loop(ref mut offset)
                 // Backward jump: target = idx - offset
-                if idx >= insert_at {
+                if idx >= insert_at => {
                     // Loop is after insertion. Its target is idx - offset.
                     // If target < insert_at, the target didn't move but idx did,
                     // so we need to grow the offset.
@@ -260,7 +260,6 @@ fn adjust_jumps_after_insertion(bytecode: &mut [Instruction], insert_at: usize, 
                 }
                 // If idx < insert_at, the Loop is before insertion and its
                 // backward target is even further before — no change needed.
-            }
             _ => {}
         }
     }

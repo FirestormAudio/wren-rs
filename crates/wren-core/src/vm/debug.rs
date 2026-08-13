@@ -29,7 +29,13 @@ pub struct BreakpointSpec {
 
 /// A parsed DAP hitCondition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HitCond { Eq(u32), Ge(u32), Gt(u32), Lt(u32), Mod(u32) }
+pub(crate) enum HitCond {
+    Eq(u32),
+    Ge(u32),
+    Gt(u32),
+    Lt(u32),
+    Mod(u32),
+}
 
 impl HitCond {
     /// Whether the (already-incremented) hit count satisfies this condition.
@@ -62,7 +68,9 @@ fn parse_hit_condition(s: &str) -> Option<HitCond> {
         (HitCond::Eq, s)
     };
     let n: u32 = rest.trim().parse().ok()?;
-    if n == 0 { return None; }
+    if n == 0 {
+        return None;
+    }
     Some(ctor(n))
 }
 
@@ -75,7 +83,11 @@ pub(crate) enum LogSeg {
 impl BreakpointSpec {
     /// A plain breakpoint (no condition, not a logpoint).
     pub fn plain() -> Self {
-        BreakpointSpec { condition: None, log_segments: None, hit_condition: None }
+        BreakpointSpec {
+            condition: None,
+            log_segments: None,
+            hit_condition: None,
+        }
     }
 
     /// A conditional breakpoint: parse `expr` and store the result.
@@ -120,7 +132,10 @@ impl Breakpoints {
 
     /// Build a plain spec map from bare lines, keyed under the default module "main".
     pub fn from_lines(lines: HashSet<i32>) -> HashMap<(String, i32), BreakpointSpec> {
-        lines.into_iter().map(|l| (("main".to_string(), l), BreakpointSpec::plain())).collect()
+        lines
+            .into_iter()
+            .map(|l| (("main".to_string(), l), BreakpointSpec::plain()))
+            .collect()
     }
 
     /// Replace the entire breakpoint map.
@@ -139,7 +154,11 @@ impl Breakpoints {
 
     /// The spec at `(module, line)`, cloned out of the lock. Called by the hook.
     pub(crate) fn spec(&self, module: &str, line: i32) -> Option<BreakpointSpec> {
-        self.0.lock().unwrap().get(&(module.to_string(), line)).cloned()
+        self.0
+            .lock()
+            .unwrap()
+            .get(&(module.to_string(), line))
+            .cloned()
     }
 }
 
@@ -176,23 +195,32 @@ pub struct FnBreakInput {
 
 impl FunctionBreakpoints {
     /// Create an empty handle (no function breakpoints set).
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Build specs from DAP inputs, parsing name → matcher, condition → AST,
     /// hitCondition → HitCond.
     pub fn set_inputs(&self, inputs: Vec<FnBreakInput>) {
-        let specs = inputs.into_iter().map(|i| {
-            let matcher = if i.name.contains('(') || i.name.contains('[') || i.name.contains('=') {
-                FnMatcher::Exact(i.name)
-            } else {
-                FnMatcher::Name(i.name)
-            };
-            FnBreakSpec {
-                matcher,
-                condition: i.condition.filter(|c| !c.is_empty()).map(|c| wren_syntax::parser::parse_expression(&c)),
-                hit_condition: i.hit_condition.as_deref().and_then(parse_hit_condition),
-            }
-        }).collect();
+        let specs = inputs
+            .into_iter()
+            .map(|i| {
+                let matcher =
+                    if i.name.contains('(') || i.name.contains('[') || i.name.contains('=') {
+                        FnMatcher::Exact(i.name)
+                    } else {
+                        FnMatcher::Name(i.name)
+                    };
+                FnBreakSpec {
+                    matcher,
+                    condition: i
+                        .condition
+                        .filter(|c| !c.is_empty())
+                        .map(|c| wren_syntax::parser::parse_expression(&c)),
+                    hit_condition: i.hit_condition.as_deref().and_then(parse_hit_condition),
+                }
+            })
+            .collect();
         *self.0.lock().unwrap() = specs;
     }
 
@@ -206,7 +234,7 @@ impl FunctionBreakpoints {
 /// take the prefix up to the first of `(`, `[`, `=`.
 fn method_name_of(sig: &str) -> &str {
     let s = sig.strip_prefix("init ").unwrap_or(sig);
-    match s.find(|c| c == '(' || c == '[' || c == '=') {
+    match s.find(['(', '[', '=']) {
         Some(i) => &s[..i],
         None => s,
     }
@@ -230,14 +258,24 @@ pub struct Pause(Arc<std::sync::atomic::AtomicBool>);
 
 impl Pause {
     /// Create a new, un-requested pause handle.
-    pub fn new() -> Self { Pause(Arc::new(std::sync::atomic::AtomicBool::new(false))) }
+    pub fn new() -> Self {
+        Pause(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
     /// Request a pause (consumed at the next line).
-    pub fn request(&self) { self.0.store(true, std::sync::atomic::Ordering::SeqCst); }
+    pub fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     /// Consume a pending pause (returns true and clears the flag if one was pending).
-    pub(crate) fn take(&self) -> bool { self.0.swap(false, std::sync::atomic::Ordering::SeqCst) }
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
-impl Default for Pause { fn default() -> Self { Self::new() } }
+impl Default for Pause {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// A sticky detach signal. When set, the debug hook stops firing entirely, so
 /// the program runs to completion unobserved. Shared like [`Pause`].
@@ -435,8 +473,14 @@ enum DebugCommand {
 }
 
 enum DebugEvent {
-    Stopped { line: i32, reason: &'static str },
-    Output { text: String, category: &'static str },
+    Stopped {
+        line: i32,
+        reason: &'static str,
+    },
+    Output {
+        text: String,
+        category: &'static str,
+    },
     Threads(Vec<ThreadInfo>),
     StackTrace(Vec<FrameInfo>),
     Scopes(Vec<Scope>),
@@ -519,7 +563,9 @@ impl DebugHook {
     /// in real time — otherwise a debug session's stdout vanishes, since the
     /// hook itself only emits output for logpoints/condition warnings.
     pub fn output_writer(&self) -> OutputWriter {
-        OutputWriter { tx: self.event_tx.clone() }
+        OutputWriter {
+            tx: self.event_tx.clone(),
+        }
     }
 }
 
@@ -534,19 +580,28 @@ pub struct OutputWriter {
 impl OutputWriter {
     /// Forward `text` as stdout (the VM's `System.print` sink).
     pub fn write(&self, text: &str) {
-        let _ = self.tx.send(DebugEvent::Output { text: text.to_string(), category: "stdout" });
+        let _ = self.tx.send(DebugEvent::Output {
+            text: text.to_string(),
+            category: "stdout",
+        });
     }
 
     /// Forward `text` as stderr (e.g. a compile/runtime error the embedder
     /// caught out of band, like a failed `interpret`).
     pub fn error(&self, text: &str) {
-        let _ = self.tx.send(DebugEvent::Output { text: text.to_string(), category: "stderr" });
+        let _ = self.tx.send(DebugEvent::Output {
+            text: text.to_string(),
+            category: "stderr",
+        });
     }
 }
 
 /// Key for the persistent per-run hit counter.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum HitKey { Line(String, i32), Func(String) }
+enum HitKey {
+    Line(String, i32),
+    Func(String),
+}
 
 /// Controller side of a debug session. Lives on the driver thread.
 pub struct DebugSession {
@@ -564,7 +619,13 @@ impl DebugSession {
     /// so breakpoints can be updated at runtime through that handle.
     /// Uses a fresh [`Pause`] handle (not exposed to the caller).
     pub fn new_with_breakpoints(breakpoints: Breakpoints) -> (DebugSession, DebugHook) {
-        Self::new_with_handles(breakpoints, Pause::new(), ExceptionFilters::new(), Detach::new(), FunctionBreakpoints::new())
+        Self::new_with_handles(
+            breakpoints,
+            Pause::new(),
+            ExceptionFilters::new(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        )
     }
 
     /// Full constructor: breakpoints + a [`Pause`] handle + [`ExceptionFilters`] +
@@ -726,7 +787,11 @@ fn serve_commands(vm: *mut WrenVM, hook: &mut DebugHook, depth: usize) {
                 let threads: Vec<ThreadInfo> = (0..hook.threads.len())
                     .map(|i| ThreadInfo {
                         id: (i + 1) as i64,
-                        name: if single { "main".to_string() } else { format!("fiber {}", i + 1) },
+                        name: if single {
+                            "main".to_string()
+                        } else {
+                            format!("fiber {}", i + 1)
+                        },
                     })
                     .collect();
                 let _ = hook.event_tx.send(DebugEvent::Threads(threads));
@@ -757,7 +822,9 @@ fn serve_commands(vm: *mut WrenVM, hook: &mut DebugHook, depth: usize) {
             }
             Ok(DebugCommand::Evaluate { frame_id, expr }) => {
                 let r = match hook.frame_table.get(&frame_id).copied() {
-                    Some((fp, frame)) => eval_expression(vm, fp as *mut ObjFiber, hook, frame, &expr),
+                    Some((fp, frame)) => {
+                        eval_expression(vm, fp as *mut ObjFiber, hook, frame, &expr)
+                    }
                     None => Err("unknown frame".to_string()),
                 };
                 let _ = hook.event_tx.send(DebugEvent::Evaluate(r));
@@ -770,15 +837,24 @@ fn serve_commands(vm: *mut WrenVM, hook: &mut DebugHook, depth: usize) {
                 let _ = hook.event_tx.send(DebugEvent::ExceptionInfo(text));
             }
             Ok(DebugCommand::StepOver) => {
-                hook.step = Some(StepMode { kind: StepKind::Over, start_depth: depth });
+                hook.step = Some(StepMode {
+                    kind: StepKind::Over,
+                    start_depth: depth,
+                });
                 break;
             }
             Ok(DebugCommand::StepIn) => {
-                hook.step = Some(StepMode { kind: StepKind::Into, start_depth: depth });
+                hook.step = Some(StepMode {
+                    kind: StepKind::Into,
+                    start_depth: depth,
+                });
                 break;
             }
             Ok(DebugCommand::StepOut) => {
-                hook.step = Some(StepMode { kind: StepKind::Out, start_depth: depth });
+                hook.step = Some(StepMode {
+                    kind: StepKind::Out,
+                    start_depth: depth,
+                });
                 break;
             }
             Ok(DebugCommand::Continue) => break,
@@ -839,10 +915,16 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
                 // 1. Condition (absent → true; error → don't break, warn once).
                 let cond_ok = match &spec.condition {
                     None => true,
-                    Some(Err(msg)) => { warn_condition_once(hook, line, msg); false }
+                    Some(Err(msg)) => {
+                        warn_condition_once(hook, line, msg);
+                        false
+                    }
                     Some(Ok(ast)) => match eval_node(vm, fiber, 0, ast).and_then(to_prim) {
                         Ok(p) => truthy(&p),
-                        Err(msg) => { warn_condition_once(hook, line, &msg); false }
+                        Err(msg) => {
+                            warn_condition_once(hook, line, &msg);
+                            false
+                        }
                     },
                 };
                 if !cond_ok {
@@ -853,7 +935,10 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
                     let hit_ok = match spec.hit_condition {
                         None => true,
                         Some(hc) => {
-                            let c = hook.hit_counts.entry(HitKey::Line(module.clone(), line)).or_insert(0);
+                            let c = hook
+                                .hit_counts
+                                .entry(HitKey::Line(module.clone(), line))
+                                .or_insert(0);
                             *c += 1;
                             hc.hits(*c)
                         }
@@ -863,7 +948,10 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
                     } else if let Some(segs) = &spec.log_segments {
                         // 3a. Logpoint: emit (gated by condition + hitCondition), never stop.
                         let text = format_logpoint(vm, fiber, segs);
-                        let _ = hook.event_tx.send(DebugEvent::Output { text, category: "stdout" });
+                        let _ = hook.event_tx.send(DebugEvent::Output {
+                            text,
+                            category: "stdout",
+                        });
                         false
                     } else {
                         // 3b. Plain / conditional breakpoint: stop.
@@ -885,10 +973,15 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
             return;
         }
         hook.step = None; // any stop clears an in-progress step
-        let reason = if fn_bp_hit { "function breakpoint" }
-            else if bp_hit { "breakpoint" }
-            else if pause_hit { "pause" }
-            else { "step" };
+        let reason = if fn_bp_hit {
+            "function breakpoint"
+        } else if bp_hit {
+            "breakpoint"
+        } else if pause_hit {
+            "pause"
+        } else {
+            "step"
+        };
 
         // Reset per-stop inspection state (ref table + fiber enumeration).
         reset_stop_state(hook, fiber);
@@ -902,7 +995,12 @@ extern "C" fn debug_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, _ip: 
 /// Whether any function breakpoint fires for the just-entered frame named `sig`.
 /// Evaluates the (optional) condition against the entered frame and applies the
 /// (optional) hitCondition against a per-run counter.
-fn function_breakpoint_hit(vm: *mut WrenVM, fiber: *mut ObjFiber, hook: &mut DebugHook, sig: &str) -> bool {
+fn function_breakpoint_hit(
+    vm: *mut WrenVM,
+    fiber: *mut ObjFiber,
+    hook: &mut DebugHook,
+    sig: &str,
+) -> bool {
     for spec in hook.function_breakpoints.snapshot() {
         if !spec.matcher.matches(sig) {
             continue;
@@ -910,7 +1008,12 @@ fn function_breakpoint_hit(vm: *mut WrenVM, fiber: *mut ObjFiber, hook: &mut Deb
         let cond_ok = match &spec.condition {
             None => true,
             Some(Err(_)) => false,
-            Some(Ok(ast)) => matches!(eval_node(vm, fiber, 0, ast).and_then(to_prim).map(|p| truthy(&p)), Ok(true)),
+            Some(Ok(ast)) => matches!(
+                eval_node(vm, fiber, 0, ast)
+                    .and_then(to_prim)
+                    .map(|p| truthy(&p)),
+                Ok(true)
+            ),
         };
         if !cond_ok {
             continue;
@@ -918,7 +1021,10 @@ fn function_breakpoint_hit(vm: *mut WrenVM, fiber: *mut ObjFiber, hook: &mut Deb
         let hit_ok = match spec.hit_condition {
             None => true,
             Some(hc) => {
-                let c = hook.hit_counts.entry(HitKey::Func(sig.to_string())).or_insert(0);
+                let c = hook
+                    .hit_counts
+                    .entry(HitKey::Func(sig.to_string()))
+                    .or_insert(0);
                 *c += 1;
                 hc.hits(*c)
             }
@@ -964,7 +1070,10 @@ extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber)
         reset_stop_state(hook, fiber);
         hook.error_value = Some(unsafe { ffi::shimDebugFiberError(fiber) });
 
-        let _ = hook.event_tx.send(DebugEvent::Stopped { line, reason: "exception" });
+        let _ = hook.event_tx.send(DebugEvent::Stopped {
+            line,
+            reason: "exception",
+        });
         serve_commands(vm, hook, depth);
 
         // Stepping at an exception stop is treated as resume; drop any step mode
@@ -1019,7 +1128,10 @@ pub fn uninstall() {
 fn warn_condition_once(hook: &mut DebugHook, line: i32, msg: &str) {
     if hook.warned_lines.insert(line) {
         let text = format!("breakpoint condition error at line {line}: {msg}\n");
-        let _ = hook.event_tx.send(DebugEvent::Output { text, category: "stderr" });
+        let _ = hook.event_tx.send(DebugEvent::Output {
+            text,
+            category: "stderr",
+        });
     }
 }
 
@@ -1029,7 +1141,9 @@ fn parse_log_message(msg: &str) -> Vec<LogSeg> {
     let mut segs = Vec::new();
     let mut rest = msg;
     while let Some(open) = rest.find('{') {
-        if open > 0 { segs.push(LogSeg::Text(rest[..open].to_string())); }
+        if open > 0 {
+            segs.push(LogSeg::Text(rest[..open].to_string()));
+        }
         if let Some(close) = rest[open + 1..].find('}') {
             let inner = &rest[open + 1..open + 1 + close];
             match wren_syntax::parser::parse_expression(inner) {
@@ -1043,7 +1157,9 @@ fn parse_log_message(msg: &str) -> Vec<LogSeg> {
             break;
         }
     }
-    if !rest.is_empty() { segs.push(LogSeg::Text(rest.to_string())); }
+    if !rest.is_empty() {
+        segs.push(LogSeg::Text(rest.to_string()));
+    }
     segs
 }
 
@@ -1085,7 +1201,9 @@ fn reset_stop_state(hook: &mut DebugHook, fiber: *mut ObjFiber) {
 
 /// Resolve a DAP thread id (1-based) to its fiber pointer.
 fn thread_fiber(hook: &DebugHook, thread_id: i64) -> Option<u64> {
-    if thread_id < 1 { return None; }
+    if thread_id < 1 {
+        return None;
+    }
     hook.threads.get((thread_id - 1) as usize).copied()
 }
 
@@ -1147,7 +1265,11 @@ fn value_ref(vm: *mut WrenVM, hook: &mut DebugHook, value: u64) -> i64 {
         3 => (unsafe { ffi::shimDebugInstanceFieldCount(value) }) > 0,
         _ => false,
     };
-    if has_children { alloc_ref(hook, RefTarget::Object { value }) } else { 0 }
+    if has_children {
+        alloc_ref(hook, RefTarget::Object { value })
+    } else {
+        0
+    }
 }
 
 /// Enumerate the children of an expandable value (list, map, or instance).
@@ -1213,7 +1335,11 @@ fn object_children(vm: *mut WrenVM, hook: &mut DebugHook, value: u64) -> Vec<Var
         .map(|(name, cv)| {
             let rendered = cstr(unsafe { ffi::shimDebugRenderValue(vm, cv) });
             let child_ref = value_ref(vm, hook, cv);
-            Variable { name, value: rendered, var_ref: child_ref }
+            Variable {
+                name,
+                value: rendered,
+                var_ref: child_ref,
+            }
         })
         .collect()
 }
@@ -1259,7 +1385,11 @@ fn locals_of(
         .map(|(name, value)| {
             let s = unsafe { ffi::shimDebugRenderValue(vm, value) };
             let var_ref = value_ref(vm, hook, value);
-            Variable { name, value: cstr(s), var_ref }
+            Variable {
+                name,
+                value: cstr(s),
+                var_ref,
+            }
         })
         .collect()
 }
@@ -1293,7 +1423,11 @@ fn module_of(
         .map(|(name, value)| {
             let s = unsafe { ffi::shimDebugRenderValue(vm, value) };
             let var_ref = value_ref(vm, hook, value);
-            Variable { name, value: cstr(s), var_ref }
+            Variable {
+                name,
+                value: cstr(s),
+                var_ref,
+            }
         })
         .collect()
 }
@@ -1303,7 +1437,9 @@ fn cstr(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
     }
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 // ── Expression evaluator ───────────────────────────────────────────────────
@@ -1419,11 +1555,13 @@ fn eval_binary(op: wren_syntax::ast::BinaryOp, l: Prim, r: Prim) -> Result<EvalV
             _ => Err("'>=' requires two numbers or two strings".to_string()),
         },
         // Unsupported operators.
-        B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor
-        | B::LeftShift | B::RightShift
-        | B::Range | B::RangeInclusive => {
-            Err("operator not supported".to_string())
-        }
+        B::BitwiseAnd
+        | B::BitwiseOr
+        | B::BitwiseXor
+        | B::LeftShift
+        | B::RightShift
+        | B::Range
+        | B::RangeInclusive => Err("operator not supported".to_string()),
     }
 }
 
@@ -1469,7 +1607,13 @@ fn eval_node(
                 .map(EvalValue::Handle)
                 .ok_or_else(|| format!("no field '{name}'"))
         }
-        K::DotCall { receiver, method, args: None, block_arg: None, .. } => {
+        K::DotCall {
+            receiver,
+            method,
+            args: None,
+            block_arg: None,
+            ..
+        } => {
             let recv = expect_handle(eval_node(vm, fiber, frame_index, receiver)?)?;
             // Property access: look up the instance field `_<method>`.
             let field = format!("_{method}");
@@ -1496,13 +1640,23 @@ fn eval_node(
         }
         K::LogicalAnd { left, right } => {
             let l = to_prim(eval_node(vm, fiber, frame_index, left)?)?;
-            if !truthy(&l) { Ok(prim_to_eval(l)) } else { eval_node(vm, fiber, frame_index, right) }
+            if !truthy(&l) {
+                Ok(prim_to_eval(l))
+            } else {
+                eval_node(vm, fiber, frame_index, right)
+            }
         }
         K::LogicalOr { left, right } => {
             let l = to_prim(eval_node(vm, fiber, frame_index, left)?)?;
-            if truthy(&l) { Ok(prim_to_eval(l)) } else { eval_node(vm, fiber, frame_index, right) }
+            if truthy(&l) {
+                Ok(prim_to_eval(l))
+            } else {
+                eval_node(vm, fiber, frame_index, right)
+            }
         }
-        K::Binary { left, op, right, .. } => {
+        K::Binary {
+            left, op, right, ..
+        } => {
             let l = to_prim(eval_node(vm, fiber, frame_index, left)?)?;
             let r = to_prim(eval_node(vm, fiber, frame_index, right)?)?;
             eval_binary(*op, l, r)
@@ -1599,7 +1753,7 @@ fn find_field(vm: *mut WrenVM, instance_handle: u64, field_name: &str) -> Option
             // Inherited slot — not in our name table, skip.
             continue;
         }
-        let registered = names.get(i as usize - inherited).map(|s| s.as_str());
+        let registered = names.get(i as usize - inherited).map(std::string::String::as_str);
         if registered == Some(key) {
             return Some(unsafe { ffi::shimDebugInstanceFieldAt(instance_handle, i) });
         }
@@ -1621,7 +1775,9 @@ fn index_value(vm: *mut WrenVM, recv: u64, index: EvalValue) -> Result<EvalValue
             if idx < 0 || idx >= len {
                 return Err(format!("index {idx} out of bounds (length {len})"));
             }
-            Ok(EvalValue::Handle(unsafe { ffi::shimDebugListAt(recv, idx) }))
+            Ok(EvalValue::Handle(unsafe {
+                ffi::shimDebugListAt(recv, idx)
+            }))
         }
         2 => {
             // Map: compare rendered key to the rendered index value.
@@ -1648,8 +1804,14 @@ fn index_value(vm: *mut WrenVM, recv: u64, index: EvalValue) -> Result<EvalValue
 fn render_index_key(vm: *mut WrenVM, v: &EvalValue) -> String {
     match v {
         EvalValue::Num(n) => format_wren_num(*n),
-        EvalValue::Str(s) => format!("\"{}\"", s),
-        EvalValue::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        EvalValue::Str(s) => format!("\"{s}\""),
+        EvalValue::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         EvalValue::Null => "null".to_string(),
         EvalValue::Handle(h) => cstr(unsafe { ffi::shimDebugRenderValue(vm, *h) }),
     }
@@ -1661,7 +1823,7 @@ fn format_wren_num(n: f64) -> String {
     if n.is_finite() && n.fract() == 0.0 && n.abs() < 1.0e15 {
         format!("{}", n as i64)
     } else {
-        format!("{}", n)
+        format!("{n}")
     }
 }
 
@@ -1679,8 +1841,14 @@ fn eval_value_to_string(vm: *mut WrenVM, value: &EvalValue) -> String {
     match value {
         EvalValue::Handle(h) => cstr(unsafe { ffi::shimDebugRenderValue(vm, *h) }),
         EvalValue::Num(n) => format_wren_num(*n),
-        EvalValue::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
-        EvalValue::Str(s) => format!("\"{}\"", s),
+        EvalValue::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        EvalValue::Str(s) => format!("\"{s}\""),
         EvalValue::Null => "null".to_string(),
     }
 }
@@ -1695,9 +1863,15 @@ fn render_eval(vm: *mut WrenVM, hook: &mut DebugHook, value: EvalValue) -> EvalO
         EvalValue::Handle(h) => {
             let result = eval_value_to_string(vm, &EvalValue::Handle(h));
             let vr = value_ref(vm, hook, h);
-            EvalOutcome { result, var_ref: vr }
+            EvalOutcome {
+                result,
+                var_ref: vr,
+            }
         }
-        other => EvalOutcome { result: eval_value_to_string(vm, &other), var_ref: 0 },
+        other => EvalOutcome {
+            result: eval_value_to_string(vm, &other),
+            var_ref: 0,
+        },
     }
 }
 
@@ -1717,14 +1891,22 @@ fn collect_frames(fiber: *mut ObjFiber) -> Vec<FrameInfo> {
                     .into_owned()
             };
             let module = cstr(unsafe { ffi::shimDebugFrameModule(fiber, i) });
-            FrameInfo { name, line, module, id: 0 }
+            FrameInfo {
+                name,
+                line,
+                module,
+                id: 0,
+            }
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Breakpoints, DebugSession, DebugStop, Detach, ExceptionFilters, FnBreakInput, FunctionBreakpoints, Pause};
+    use super::{
+        Breakpoints, DebugSession, DebugStop, Detach, ExceptionFilters, FnBreakInput,
+        FunctionBreakpoints, Pause,
+    };
     use crate::vm::CWrenVm;
     use std::collections::HashSet;
 
@@ -1736,8 +1918,18 @@ mod tests {
         let src = "class Speaker {\n  greet(name) {\n    System.print(name)\n  }\n  construct new() {}\n}\nvar s = Speaker.new()\ns.greet(\"hi\")\n";
         let bps = Breakpoints::new(HashSet::new());
         let fbps = FunctionBreakpoints::new();
-        fbps.set_inputs(vec![FnBreakInput { name: "greet".to_string(), condition: None, hit_condition: None }]);
-        let (session, hook) = DebugSession::new_with_handles(bps, Pause::new(), ExceptionFilters::new(), Detach::new(), fbps.clone());
+        fbps.set_inputs(vec![FnBreakInput {
+            name: "greet".to_string(),
+            condition: None,
+            hit_condition: None,
+        }]);
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            ExceptionFilters::new(),
+            Detach::new(),
+            fbps.clone(),
+        );
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -1747,7 +1939,11 @@ mod tests {
         // Stops on entry to greet — inside the method body (line 3).
         assert_eq!(session.wait_stopped(), Some(3));
         let frames = session.stack_trace(1);
-        assert!(frames[0].name.starts_with("greet"), "top frame is greet; got {:?}", frames[0].name);
+        assert!(
+            frames[0].name.starts_with("greet"),
+            "top frame is greet; got {:?}",
+            frames[0].name
+        );
         session.resume();
         handle.join().unwrap();
     }
@@ -1774,8 +1970,13 @@ mod tests {
         map.insert(("main".to_string(), 2), BreakpointSpec::plain());
         bps.set(map);
         let detach = Detach::new();
-        let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), ExceptionFilters::new(), detach.clone(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            ExceptionFilters::new(),
+            detach.clone(),
+            FunctionBreakpoints::new(),
+        );
         // Request detach up front: the breakpoint must NOT stop; the program runs through.
         detach.request();
         let handle = std::thread::spawn(move || {
@@ -1788,7 +1989,10 @@ mod tests {
         let mut stops = 0;
         loop {
             match session.wait_event() {
-                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    stops += 1;
+                    session.resume();
+                }
                 DebugStop::Output { .. } => {}
                 DebugStop::Terminated => break,
             }
@@ -1821,7 +2025,10 @@ mod tests {
 
         assert_eq!(session.wait_stopped(), Some(2));
         session.resume();
-        assert!(handle.join().unwrap(), "interpret should succeed after resume");
+        assert!(
+            handle.join().unwrap(),
+            "interpret should succeed after resume"
+        );
     }
 
     #[test]
@@ -1850,7 +2057,10 @@ mod tests {
         assert!(!super::is_attached());
         let (mut b, mut c, mut s) = make();
         optimize(&mut b, &mut c, &mut s, &intern);
-        assert!(b.len() < 4, "optimizer should run when no debugger is attached");
+        assert!(
+            b.len() < 4,
+            "optimizer should run when no debugger is attached"
+        );
 
         // Debugger attached: the optimizer is a no-op.
         let (_session, hook) = DebugSession::new(HashSet::new());
@@ -1887,7 +2097,11 @@ System.print(\"after\")
         });
         assert_eq!(session.wait_stopped(), Some(6));
         session.step_over();
-        assert_eq!(session.wait_stopped(), Some(7), "step over should reach line 7");
+        assert_eq!(
+            session.wait_stopped(),
+            Some(7),
+            "step over should reach line 7"
+        );
         session.resume();
         assert!(handle.join().unwrap());
     }
@@ -1914,7 +2128,11 @@ Foo.bar()
         });
         assert_eq!(session.wait_stopped(), Some(6));
         session.step_in();
-        assert_eq!(session.wait_stopped(), Some(3), "step in should reach bar() body");
+        assert_eq!(
+            session.wait_stopped(),
+            Some(3),
+            "step in should reach bar() body"
+        );
         session.resume();
         assert!(handle.join().unwrap());
     }
@@ -1995,7 +2213,10 @@ System.print(\"after\")
         let locals = session.variables(locals_ref);
         let names: Vec<&str> = locals.iter().map(|l| l.name.as_str()).collect();
         assert!(names.contains(&"a"), "expected `a` in scope, got {names:?}");
-        assert!(!names.contains(&"b"), "`b` must not be in scope, got {names:?}");
+        assert!(
+            !names.contains(&"b"),
+            "`b` must not be in scope, got {names:?}"
+        );
         let a = locals.iter().find(|l| l.name == "a").unwrap();
         assert_eq!(a.value, "10");
         session.resume();
@@ -2020,7 +2241,11 @@ System.print(\"after\")
             vm.detach_debugger();
             r.is_ok()
         });
-        assert_eq!(session.wait_stopped(), Some(2), "shared handle update must be seen by the hook");
+        assert_eq!(
+            session.wait_stopped(),
+            Some(2),
+            "shared handle update must be seen by the hook"
+        );
         session.resume();
         assert!(handle.join().unwrap());
     }
@@ -2048,7 +2273,10 @@ Foo.bar()
         assert_eq!(session.wait_stopped(), Some(3));
         let frames = session.stack_trace(1);
         assert!(frames.len() >= 2, "expected >=2 frames, got {frames:?}");
-        assert_eq!(frames[0].line, 3, "top frame should be at the breakpoint line");
+        assert_eq!(
+            frames[0].line, 3,
+            "top frame should be at the breakpoint line"
+        );
         session.resume();
         assert!(handle.join().unwrap());
     }
@@ -2095,7 +2323,10 @@ class Point {
         let top = frames[0].id;
         let locals = session.variables(session.scopes(top)[0].var_ref);
 
-        let list = locals.iter().find(|v| v.name == "list").expect("list local");
+        let list = locals
+            .iter()
+            .find(|v| v.name == "list")
+            .expect("list local");
         assert!(list.var_ref > 0, "list should be expandable");
         let elems = session.variables(list.var_ref);
         assert_eq!(
@@ -2106,8 +2337,14 @@ class Point {
         let p = locals.iter().find(|v| v.name == "p").expect("p local");
         assert!(p.var_ref > 0, "instance should be expandable");
         let fields = session.variables(p.var_ref);
-        assert!(fields.iter().any(|f| f.name == "_x" && f.value == "1"), "fields: {fields:?}");
-        assert!(fields.iter().any(|f| f.name == "_y" && f.value == "2"), "fields: {fields:?}");
+        assert!(
+            fields.iter().any(|f| f.name == "_x" && f.value == "1"),
+            "fields: {fields:?}"
+        );
+        assert!(
+            fields.iter().any(|f| f.name == "_y" && f.value == "2"),
+            "fields: {fields:?}"
+        );
 
         session.resume();
         assert!(handle.join().unwrap());
@@ -2178,14 +2415,18 @@ class Dog is Animal {
 
         // After the fix: own field _breed must be labelled "_breed" with value "Lab".
         assert!(
-            fields.iter().any(|f| f.name == "_breed" && f.value == "\"Lab\""),
+            fields
+                .iter()
+                .any(|f| f.name == "_breed" && f.value == "\"Lab\""),
             "own field _breed must be labelled correctly; fields: {fields:?}"
         );
 
         // After the fix: the inherited slot (index 0) must NOT be labelled "_breed"
         // (pre-fix it would be mislabelled as "_breed" with value "\"Rex\"").
         assert!(
-            !fields.iter().any(|f| f.name == "_breed" && f.value == "\"Rex\""),
+            !fields
+                .iter()
+                .any(|f| f.name == "_breed" && f.value == "\"Rex\""),
             "inherited slot must not be mislabelled as _breed; fields: {fields:?}"
         );
 
@@ -2246,8 +2487,8 @@ class Point {
         assert_eq!(session.evaluate(top, "n").unwrap().result, "41");
         assert_eq!(session.evaluate(top, "list[0]").unwrap().result, "10");
         assert_eq!(session.evaluate(top, "p.x").unwrap().result, "1"); // field _x
-        assert!(session.evaluate(top, "list").unwrap().var_ref > 0);   // expandable
-        assert!(session.evaluate(top, "nope").is_err());               // unknown ident
+        assert!(session.evaluate(top, "list").unwrap().var_ref > 0); // expandable
+        assert!(session.evaluate(top, "nope").is_err()); // unknown ident
 
         session.resume();
         assert!(handle.join().unwrap());
@@ -2456,7 +2697,10 @@ class Dog is Animal {
         // Build a spec map with a condition on line 2.
         let bps = Breakpoints::new(HashSet::new());
         let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 2), BreakpointSpec::with_condition("i == 2"));
+        map.insert(
+            ("main".to_string(), 2),
+            BreakpointSpec::with_condition("i == 2"),
+        );
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2521,7 +2765,10 @@ class Dog is Animal {
         let src = "for (i in 0..2) {\n  System.print(i)\n}\n";
         let bps = Breakpoints::new(HashSet::new());
         let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 2), BreakpointSpec::with_log("i is {i}"));
+        map.insert(
+            ("main".to_string(), 2),
+            BreakpointSpec::with_log("i is {i}"),
+        );
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2536,7 +2783,10 @@ class Dog is Animal {
         loop {
             match session.wait_event() {
                 DebugStop::Output { text, .. } => logs.push(text),
-                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    stops += 1;
+                    session.resume();
+                }
                 DebugStop::Terminated => break,
             }
         }
@@ -2554,7 +2804,10 @@ class Dog is Animal {
         let src = "for (i in 0..3) {\n  System.print(i)\n}\n";
         let bps = Breakpoints::new(HashSet::new());
         let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 2), BreakpointSpec::with_condition("nope > 0")); // unknown var
+        map.insert(
+            ("main".to_string(), 2),
+            BreakpointSpec::with_condition("nope > 0"),
+        ); // unknown var
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2570,9 +2823,14 @@ class Dog is Animal {
         loop {
             match session.wait_event() {
                 DebugStop::Output { text, .. } => {
-                    if text.contains("condition") { warnings += 1; }
+                    if text.contains("condition") {
+                        warnings += 1;
+                    }
                 }
-                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    stops += 1;
+                    session.resume();
+                }
                 DebugStop::Terminated => break,
             }
         }
@@ -2590,8 +2848,13 @@ class Dog is Animal {
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new();
         filters.set(true, false); // `all`
-        let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            filters.clone(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        );
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2610,7 +2873,10 @@ class Dog is Animal {
         assert!(info.contains("bounds"), "error message was: {info}");
         // Resume → the uncaught error terminates the program.
         session.resume();
-        assert!(!handle.join().unwrap(), "uncaught error should fail interpret");
+        assert!(
+            !handle.join().unwrap(),
+            "uncaught error should fail interpret"
+        );
     }
 
     #[test]
@@ -2620,7 +2886,13 @@ class Dog is Animal {
         use std::collections::HashSet;
         let bps = Breakpoints::new(HashSet::new());
         let pause = Pause::new();
-        let (session, hook) = DebugSession::new_with_handles(bps, pause.clone(), ExceptionFilters::new(), Detach::new(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            pause.clone(),
+            ExceptionFilters::new(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        );
         // Request a pause up front; the first line should stop with reason "pause".
         pause.request();
         let handle = std::thread::spawn(move || {
@@ -2643,12 +2915,18 @@ class Dog is Animal {
         use crate::vm::CWrenVm;
         use std::collections::HashSet;
         // The subscript error is caught by Fiber.try; the program then completes.
-        let src = "var f = Fiber.new {\n  var a = [1]\n  a[9]\n}\nf.try()\nSystem.print(\"recovered\")\n";
+        let src =
+            "var f = Fiber.new {\n  var a = [1]\n  a[9]\n}\nf.try()\nSystem.print(\"recovered\")\n";
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new();
         filters.set(false, true); // uncaught only
-        let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            filters.clone(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        );
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2660,25 +2938,37 @@ class Dog is Animal {
         let mut stops = 0;
         loop {
             match session.wait_event() {
-                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    stops += 1;
+                    session.resume();
+                }
                 DebugStop::Output { .. } => {}
                 DebugStop::Terminated => break,
             }
         }
         assert_eq!(stops, 0, "caught error must not stop under uncaught filter");
-        assert!(handle.join().unwrap(), "caught error: program should succeed");
+        assert!(
+            handle.join().unwrap(),
+            "caught error: program should succeed"
+        );
     }
 
     #[test]
     fn caught_error_stops_under_all_filter() {
         use crate::vm::CWrenVm;
         use std::collections::HashSet;
-        let src = "var f = Fiber.new {\n  var a = [1]\n  a[9]\n}\nf.try()\nSystem.print(\"recovered\")\n";
+        let src =
+            "var f = Fiber.new {\n  var a = [1]\n  a[9]\n}\nf.try()\nSystem.print(\"recovered\")\n";
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new();
         filters.set(true, false); // all
-        let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            filters.clone(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        );
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2710,8 +3000,13 @@ class Dog is Animal {
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new();
         filters.set(false, true); // uncaught only
-        let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            filters.clone(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        );
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2736,8 +3031,13 @@ class Dog is Animal {
         let src = "var a = [1, 2, 3]\na[10]\n";
         let bps = Breakpoints::new(HashSet::new());
         let filters = ExceptionFilters::new(); // both off (default)
-        let (session, hook) =
-            DebugSession::new_with_handles(bps, Pause::new(), filters.clone(), Detach::new(), FunctionBreakpoints::new());
+        let (session, hook) = DebugSession::new_with_handles(
+            bps,
+            Pause::new(),
+            filters.clone(),
+            Detach::new(),
+            FunctionBreakpoints::new(),
+        );
         let handle = std::thread::spawn(move || {
             let mut vm = CWrenVm::new(|_| {});
             vm.attach_debugger(hook);
@@ -2748,13 +3048,19 @@ class Dog is Animal {
         let mut stops = 0;
         loop {
             match session.wait_event() {
-                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    stops += 1;
+                    session.resume();
+                }
                 DebugStop::Output { .. } => {}
                 DebugStop::Terminated => break,
             }
         }
         assert_eq!(stops, 0, "filters off must never stop on an error");
-        assert!(!handle.join().unwrap(), "the uncaught error still terminates the program");
+        assert!(
+            !handle.join().unwrap(),
+            "the uncaught error still terminates the program"
+        );
     }
 
     #[test]
@@ -2773,7 +3079,10 @@ class Dog is Animal {
         assert_eq!(session.wait_stopped(), Some(2));
         let frames = session.stack_trace(1);
         assert!(!frames.is_empty());
-        assert_eq!(frames[0].module, "main", "top frame module should be the program module");
+        assert_eq!(
+            frames[0].module, "main",
+            "top frame module should be the program module"
+        );
         session.resume();
         handle.join().unwrap();
     }
@@ -2797,8 +3106,11 @@ class Dog is Animal {
                 |_| {},
                 |_importer: &str, name: &str| Some(name.to_string()),
                 move |name: &str| {
-                    if name == "lib" { Some("System.print(\"in lib\")\nvar z = 1 + 1\n".to_string()) }
-                    else { None }
+                    if name == "lib" {
+                        Some("System.print(\"in lib\")\nvar z = 1 + 1\n".to_string())
+                    } else {
+                        None
+                    }
                 },
             );
             vm.attach_debugger(hook);
@@ -2854,7 +3166,11 @@ class Dog is Animal {
         });
         assert_eq!(session.wait_stopped(), Some(3));
         let threads = session.threads();
-        assert_eq!(threads.len(), 2, "current worker (id 1) + caller main (id 2)");
+        assert_eq!(
+            threads.len(),
+            2,
+            "current worker (id 1) + caller main (id 2)"
+        );
         assert_eq!(threads[0].id, 1);
         assert_eq!(threads[1].id, 2);
         session.resume();
@@ -2944,7 +3260,10 @@ class Dog is Animal {
         let scopes = session.scopes(main_top);
         let module_ref = scopes.iter().find(|s| s.name == "Module").unwrap().var_ref;
         let vars = session.variables(module_ref);
-        assert!(vars.iter().any(|v| v.name == "worker"), "caller's module var visible");
+        assert!(
+            vars.iter().any(|v| v.name == "worker"),
+            "caller's module var visible"
+        );
         session.resume();
         handle.join().unwrap();
     }
@@ -2958,7 +3277,10 @@ class Dog is Animal {
         let src = "for (i in 0..5) {\n  System.print(i)\n}\n";
         let bps = Breakpoints::new(HashSet::new());
         let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 2), BreakpointSpec::plain().with_hit_condition("3"));
+        map.insert(
+            ("main".to_string(), 2),
+            BreakpointSpec::plain().with_hit_condition("3"),
+        );
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -2973,13 +3295,19 @@ class Dog is Animal {
         let scopes = session.scopes(top);
         let locals = scopes.iter().find(|s| s.name == "Locals").unwrap().var_ref;
         let vars = session.variables(locals);
-        assert!(vars.iter().any(|v| v.name == "i" && v.value == "2"), "3rd hit → i==2; got {vars:?}");
+        assert!(
+            vars.iter().any(|v| v.name == "i" && v.value == "2"),
+            "3rd hit → i==2; got {vars:?}"
+        );
         // No second stop: resume drains to completion.
         session.resume();
         let mut extra = 0;
         loop {
             match session.wait_event() {
-                DebugStop::Stopped { .. } => { extra += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    extra += 1;
+                    session.resume();
+                }
                 DebugStop::Output { .. } => {}
                 DebugStop::Terminated => break,
             }
@@ -2997,7 +3325,10 @@ class Dog is Animal {
         let src = "for (i in 0..5) {\n  System.print(i)\n}\n";
         let bps = Breakpoints::new(HashSet::new());
         let mut map: HashMap<(String, i32), BreakpointSpec> = HashMap::new();
-        map.insert(("main".to_string(), 2), BreakpointSpec::plain().with_hit_condition("%2"));
+        map.insert(
+            ("main".to_string(), 2),
+            BreakpointSpec::plain().with_hit_condition("%2"),
+        );
         bps.set(map);
         let (session, hook) = DebugSession::new_with_breakpoints(bps);
         let handle = std::thread::spawn(move || {
@@ -3009,7 +3340,10 @@ class Dog is Animal {
         let mut stops = 0;
         loop {
             match session.wait_event() {
-                DebugStop::Stopped { .. } => { stops += 1; session.resume(); }
+                DebugStop::Stopped { .. } => {
+                    stops += 1;
+                    session.resume();
+                }
                 DebugStop::Output { .. } => {}
                 DebugStop::Terminated => break,
             }

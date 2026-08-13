@@ -34,7 +34,10 @@ pub fn write(writer: &Writer, message: &Value) {
 /// Completion is best-effort: this returns once the client disconnects, so a
 /// caller that exits immediately may let process teardown reap the still-running
 /// program before it finishes. Keep the process alive if completion matters.
-pub fn serve_tcp(addr: std::net::SocketAddr, program: String) -> std::io::Result<std::net::SocketAddr> {
+pub fn serve_tcp(
+    addr: std::net::SocketAddr,
+    program: String,
+) -> std::io::Result<std::net::SocketAddr> {
     let listener = std::net::TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     eprintln!("wren-dap: attach server listening on {bound}");
@@ -54,13 +57,25 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
     let registry = crate::session::ModuleRegistry::new();
     let detach = wren_core::vm::Detach::new();
     let function_breakpoints = wren_core::vm::FunctionBreakpoints::new();
-    let driver = spawn_driver(writer.clone(), seq.clone(), breakpoints.clone(), pause.clone(), exc_filters.clone(), registry.clone(), detach.clone(), function_breakpoints.clone());
-    let attach_program = match &mode { ServerMode::Attach { program } => Some(program.clone()), ServerMode::Launch => None };
+    let driver = spawn_driver(
+        writer.clone(),
+        seq.clone(),
+        breakpoints.clone(),
+        pause.clone(),
+        exc_filters.clone(),
+        registry.clone(),
+        detach.clone(),
+        function_breakpoints.clone(),
+    );
+    let attach_program = match &mode {
+        ServerMode::Attach { program } => Some(program.clone()),
+        ServerMode::Launch => None,
+    };
 
     loop {
         let message = match crate::codec::read_message(&mut reader) {
             Ok(Some(m)) => m,
-            Ok(None) => break,           // EOF
+            Ok(None) => break, // EOF
             Err(e) => {
                 eprintln!("wren-dap: read error: {e}");
                 break;
@@ -71,23 +86,32 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
         }
         match req_command(&message) {
             "initialize" => {
-                write(&writer, &response_with_seq(&seq, &message, json!({
-                    "supportsConfigurationDoneRequest": true,
-                    "supportsEvaluateForHovers": true,
-                    "supportsConditionalBreakpoints": true,
-                    "supportsLogPoints": true,
-                    "supportsHitConditionalBreakpoints": true,
-                    "supportsFunctionBreakpoints": true,
-                    "supportsExceptionInfoRequest": true,
-                    "exceptionBreakpointFilters": [
-                        { "filter": "all", "label": "All Runtime Errors", "default": false },
-                        { "filter": "uncaught", "label": "Uncaught Errors", "default": true }
-                    ]
-                })));
+                write(
+                    &writer,
+                    &response_with_seq(
+                        &seq,
+                        &message,
+                        json!({
+                            "supportsConfigurationDoneRequest": true,
+                            "supportsEvaluateForHovers": true,
+                            "supportsConditionalBreakpoints": true,
+                            "supportsLogPoints": true,
+                            "supportsHitConditionalBreakpoints": true,
+                            "supportsFunctionBreakpoints": true,
+                            "supportsExceptionInfoRequest": true,
+                            "exceptionBreakpointFilters": [
+                                { "filter": "all", "label": "All Runtime Errors", "default": false },
+                                { "filter": "uncaught", "label": "Uncaught Errors", "default": true }
+                            ]
+                        }),
+                    ),
+                );
                 write(&writer, &event(&seq, "initialized", Value::Null));
             }
             "threads" => {
-                let _ = driver.send(DriverCommand::Threads { request: message.clone() });
+                let _ = driver.send(DriverCommand::Threads {
+                    request: message.clone(),
+                });
             }
             "configurationDone" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
@@ -100,50 +124,74 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if !path.is_empty() && !module.is_empty() {
-                    let abs = std::fs::canonicalize(path)
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| path.to_string());
+                    let abs = std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
                     registry.record(&module, &abs);
                 }
                 let specs: std::collections::HashMap<i32, BreakpointSpec> = args["breakpoints"]
                     .as_array()
-                    .map(|a| a.iter().filter_map(|b| {
-                        let line = b["line"].as_i64()? as i32;
-                        let mut spec = if let Some(log) = b["logMessage"].as_str() {
-                            BreakpointSpec::with_log(log)
-                        } else if let Some(cond) = b["condition"].as_str().filter(|c| !c.is_empty()) {
-                            BreakpointSpec::with_condition(cond)
-                        } else {
-                            BreakpointSpec::plain()
-                        };
-                        if let Some(hc) = b["hitCondition"].as_str().filter(|c| !c.is_empty()) {
-                            spec = spec.with_hit_condition(hc);
-                        }
-                        Some((line, spec))
-                    }).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|b| {
+                                let line = b["line"].as_i64()? as i32;
+                                let mut spec = if let Some(log) = b["logMessage"].as_str() {
+                                    BreakpointSpec::with_log(log)
+                                } else if let Some(cond) =
+                                    b["condition"].as_str().filter(|c| !c.is_empty())
+                                {
+                                    BreakpointSpec::with_condition(cond)
+                                } else {
+                                    BreakpointSpec::plain()
+                                };
+                                if let Some(hc) =
+                                    b["hitCondition"].as_str().filter(|c| !c.is_empty())
+                                {
+                                    spec = spec.with_hit_condition(hc);
+                                }
+                                Some((line, spec))
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
-                let verified: Vec<Value> = args["breakpoints"].as_array()
-                    .map(|a| a.iter().filter_map(|b| {
-                        let line = b["line"].as_i64()?;
-                        Some(json!({"verified": true, "line": line}))
-                    }).collect())
+                let verified: Vec<Value> = args["breakpoints"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|b| {
+                                let line = b["line"].as_i64()?;
+                                Some(json!({"verified": true, "line": line}))
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 breakpoints.set_for_module(module, specs);
-                write(&writer, &response_with_seq(&seq, &message, json!({"breakpoints": verified})));
+                write(
+                    &writer,
+                    &response_with_seq(&seq, &message, json!({"breakpoints": verified})),
+                );
             }
             "setFunctionBreakpoints" => {
-                let arr = message["arguments"]["breakpoints"].as_array().cloned().unwrap_or_default();
-                let inputs: Vec<FnBreakInput> = arr.iter().filter_map(|b| {
-                    let name = b["name"].as_str()?.to_string();
-                    Some(FnBreakInput {
-                        name,
-                        condition: b["condition"].as_str().map(|s| s.to_string()),
-                        hit_condition: b["hitCondition"].as_str().map(|s| s.to_string()),
+                let arr = message["arguments"]["breakpoints"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let inputs: Vec<FnBreakInput> = arr
+                    .iter()
+                    .filter_map(|b| {
+                        let name = b["name"].as_str()?.to_string();
+                        Some(FnBreakInput {
+                            name,
+                            condition: b["condition"].as_str().map(ToString::to_string),
+                            hit_condition: b["hitCondition"].as_str().map(ToString::to_string),
+                        })
                     })
-                }).collect();
-                let verified: Vec<Value> = arr.iter().map(|_| json!({ "verified": true })).collect();
+                    .collect();
+                let verified: Vec<Value> =
+                    arr.iter().map(|_| json!({ "verified": true })).collect();
                 function_breakpoints.set_inputs(inputs);
-                write(&writer, &response_with_seq(&seq, &message, json!({ "breakpoints": verified })));
+                write(
+                    &writer,
+                    &response_with_seq(&seq, &message, json!({ "breakpoints": verified })),
+                );
             }
             "launch" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
@@ -157,24 +205,59 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                     let _ = driver.send(DriverCommand::Launch { program });
                 }
             }
-            "stackTrace" => { let _ = driver.send(DriverCommand::StackTrace { request: message.clone() }); }
-            "scopes" => { let _ = driver.send(DriverCommand::Scopes { request: message.clone() }); }
-            "variables" => { let _ = driver.send(DriverCommand::Variables { request: message.clone() }); }
-            "evaluate" => { let _ = driver.send(DriverCommand::Evaluate { request: message.clone() }); }
-            "next" => { let _ = driver.send(DriverCommand::Next { request: message.clone() }); }
-            "stepIn" => { let _ = driver.send(DriverCommand::StepIn { request: message.clone() }); }
-            "stepOut" => { let _ = driver.send(DriverCommand::StepOut { request: message.clone() }); }
+            "stackTrace" => {
+                let _ = driver.send(DriverCommand::StackTrace {
+                    request: message.clone(),
+                });
+            }
+            "scopes" => {
+                let _ = driver.send(DriverCommand::Scopes {
+                    request: message.clone(),
+                });
+            }
+            "variables" => {
+                let _ = driver.send(DriverCommand::Variables {
+                    request: message.clone(),
+                });
+            }
+            "evaluate" => {
+                let _ = driver.send(DriverCommand::Evaluate {
+                    request: message.clone(),
+                });
+            }
+            "next" => {
+                let _ = driver.send(DriverCommand::Next {
+                    request: message.clone(),
+                });
+            }
+            "stepIn" => {
+                let _ = driver.send(DriverCommand::StepIn {
+                    request: message.clone(),
+                });
+            }
+            "stepOut" => {
+                let _ = driver.send(DriverCommand::StepOut {
+                    request: message.clone(),
+                });
+            }
             "continue" => {
-                let _ = driver.send(DriverCommand::Continue { request: message.clone() });
+                let _ = driver.send(DriverCommand::Continue {
+                    request: message.clone(),
+                });
             }
             "setExceptionBreakpoints" => {
-                let filters = message["arguments"]["filters"].as_array().cloned().unwrap_or_default();
+                let filters = message["arguments"]["filters"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 let has = |name: &str| filters.iter().any(|f| f.as_str() == Some(name));
                 exc_filters.set(has("all"), has("uncaught"));
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
             }
             "exceptionInfo" => {
-                let _ = driver.send(DriverCommand::ExceptionInfo { request: message.clone() });
+                let _ = driver.send(DriverCommand::ExceptionInfo {
+                    request: message.clone(),
+                });
             }
             "pause" => {
                 pause.request();

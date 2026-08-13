@@ -18,7 +18,9 @@ struct Pipe {
 
 impl Pipe {
     fn new() -> Self {
-        Pipe { inner: Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new())) }
+        Pipe {
+            inner: Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new())),
+        }
     }
     fn close(&self) {
         let mut g = self.inner.0.lock().unwrap();
@@ -86,33 +88,48 @@ fn initialize_threads_disconnect() {
     let server_in = to_server.clone();
     let server_out = from_server.clone();
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(server_in), server_out, wren_dap::server::ServerMode::Launch);
+        wren_dap::server::run(
+            BufReader::new(server_in),
+            server_out,
+            wren_dap::server::ServerMode::Launch,
+        );
     });
 
     let mut client = to_server.clone();
-    client.write_all(&frame(serde_json::json!({
-        "seq": 1, "type": "request", "command": "initialize",
-        "arguments": {"adapterID": "wren"}
-    }))).unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq": 1, "type": "request", "command": "initialize",
+            "arguments": {"adapterID": "wren"}
+        })))
+        .unwrap();
 
     // initialize → response (success) + an `initialized` event (order: response then event).
     let msgs = read_n(&from_server, 2);
-    let resp = msgs.iter().find(|m| m["type"] == "response" && m["command"] == "initialize").unwrap();
+    let resp = msgs
+        .iter()
+        .find(|m| m["type"] == "response" && m["command"] == "initialize")
+        .unwrap();
     assert_eq!(resp["success"], true);
     assert_eq!(resp["body"]["supportsConfigurationDoneRequest"], true);
-    assert!(msgs.iter().any(|m| m["type"] == "event" && m["event"] == "initialized"));
+    assert!(msgs
+        .iter()
+        .any(|m| m["type"] == "event" && m["event"] == "initialized"));
 
-    client.write_all(&frame(serde_json::json!({
-        "seq": 2, "type": "request", "command": "threads"
-    }))).unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq": 2, "type": "request", "command": "threads"
+        })))
+        .unwrap();
     let msgs = read_n(&from_server, 1);
     let threads = &msgs[0]["body"]["threads"];
     assert_eq!(threads[0]["id"], 1);
     assert_eq!(threads[0]["name"], "main");
 
-    client.write_all(&frame(serde_json::json!({
-        "seq": 3, "type": "request", "command": "disconnect"
-    }))).unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq": 3, "type": "request", "command": "disconnect"
+        })))
+        .unwrap();
     let _ = read_n(&from_server, 1);
     to_server.close();
     server.join().unwrap();
@@ -123,7 +140,9 @@ fn launch_runs_program_and_emits_output_then_terminated() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
 
     let mut client = to_server.clone();
     for msg in [
@@ -140,7 +159,11 @@ fn launch_runs_program_and_emits_output_then_terminated() {
     let mut saw_terminated = false;
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
         if m["type"] == "event" && m["event"] == "output" {
-            if m["body"]["output"].as_str().unwrap_or("").contains("hello from wren") {
+            if m["body"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello from wren")
+            {
                 saw_output = true;
             }
         }
@@ -161,14 +184,28 @@ fn breakpoint_stops_then_continue_finishes() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -204,14 +241,28 @@ fn stack_scopes_variables_at_a_stop() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":4}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":4}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -227,7 +278,9 @@ fn stack_scopes_variables_at_a_stop() {
             client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"scopes","arguments":{"frameId":frame_id}}))).unwrap();
         }
         if m["command"] == "scopes" && m["type"] == "response" {
-            let var_ref = m["body"]["scopes"][0]["variablesReference"].as_i64().unwrap();
+            let var_ref = m["body"]["scopes"][0]["variablesReference"]
+                .as_i64()
+                .unwrap();
             assert!(var_ref > 0);
             client.write_all(&frame(serde_json::json!({"seq":12,"type":"request","command":"variables","arguments":{"variablesReference":var_ref}}))).unwrap();
         }
@@ -251,14 +304,28 @@ fn step_over_emits_step_stopped() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("step.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":1}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":1}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -296,14 +363,28 @@ fn disconnect_while_paused_terminates_cleanly() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("three_lines.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     // Drain server messages until the VM parks at the breakpoint.
@@ -317,7 +398,11 @@ fn disconnect_while_paused_terminates_cleanly() {
     // Disconnect while the VM is parked. The driver receives Disconnect, drops
     // DebugSession (and thus cmd_tx), causing the hook's cmd_rx.recv() to error
     // → Err(_) => break → VM resumes and runs to completion.
-    client.write_all(&frame(serde_json::json!({"seq":5,"type":"request","command":"disconnect"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":5,"type":"request","command":"disconnect"}),
+        ))
+        .unwrap();
     // Close the input side so the server reader terminates on its next read
     // (the disconnect arm already breaks the loop, but close is defensive).
     to_server.close();
@@ -344,15 +429,25 @@ fn evaluate_at_a_stop() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("evaluate.wren");
 
     // initialize → setBreakpoints (line 3) → configurationDone → launch
     client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":3}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":3}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -376,10 +471,12 @@ fn evaluate_at_a_stop() {
 
         // Stopped → request the stack
         if m["event"] == "stopped" {
-            client.write_all(&frame(serde_json::json!({
-                "seq":10,"type":"request","command":"stackTrace",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":10,"type":"request","command":"stackTrace",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
 
         // stackTrace → evaluate with the top frame's id
@@ -389,17 +486,21 @@ fn evaluate_at_a_stop() {
             let frame_id = frames[0]["id"].as_i64().unwrap();
 
             // seq 20: valid expression
-            client.write_all(&frame(serde_json::json!({
-                "seq":20,"type":"request","command":"evaluate",
-                "arguments":{"expression":"n + 1","frameId":frame_id}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":20,"type":"request","command":"evaluate",
+                    "arguments":{"expression":"n + 1","frameId":frame_id}
+                })))
+                .unwrap();
             sent_eval1 = true;
 
             // seq 21: parse-error expression
-            client.write_all(&frame(serde_json::json!({
-                "seq":21,"type":"request","command":"evaluate",
-                "arguments":{"expression":"bogus(","frameId":frame_id}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":21,"type":"request","command":"evaluate",
+                    "arguments":{"expression":"bogus(","frameId":frame_id}
+                })))
+                .unwrap();
             sent_eval2 = true;
         }
 
@@ -416,10 +517,12 @@ fn evaluate_at_a_stop() {
                     // Parse error: success must be false
                     eval_error_success = Some(m["success"].as_bool().unwrap_or(true));
                     // Both evaluate responses received; continue to termination
-                    client.write_all(&frame(serde_json::json!({
-                        "seq":30,"type":"request","command":"continue",
-                        "arguments":{"threadId":1}
-                    }))).unwrap();
+                    client
+                        .write_all(&frame(serde_json::json!({
+                            "seq":30,"type":"request","command":"continue",
+                            "arguments":{"threadId":1}
+                        })))
+                        .unwrap();
                 }
                 _ => {}
             }
@@ -432,7 +535,10 @@ fn evaluate_at_a_stop() {
 
     assert!(sent_eval1, "should have sent evaluate request 1");
     assert!(sent_eval2, "should have sent evaluate request 2");
-    assert!(saw_hover_cap, "initialize response must advertise supportsEvaluateForHovers: true");
+    assert!(
+        saw_hover_cap,
+        "initialize response must advertise supportsEvaluateForHovers: true"
+    );
     assert_eq!(
         eval_result.as_deref(),
         Some("42"),
@@ -465,14 +571,24 @@ fn conditional_breakpoint_stops_only_when_true() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("loop_cond.wren");
 
     client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"condition":"i == 2"}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"condition":"i == 2"}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -495,35 +611,45 @@ fn conditional_breakpoint_stops_only_when_true() {
                 stopped_at_line2 = true;
             }
             // Request the stack to get the frame id.
-            client.write_all(&frame(serde_json::json!({
-                "seq":10,"type":"request","command":"stackTrace",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":10,"type":"request","command":"stackTrace",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
         if m["command"] == "stackTrace" && m["type"] == "response" {
             let frames = m["body"]["stackFrames"].as_array().unwrap();
             let frame_id = frames[0]["id"].as_i64().unwrap();
-            client.write_all(&frame(serde_json::json!({
-                "seq":11,"type":"request","command":"scopes",
-                "arguments":{"frameId":frame_id}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":11,"type":"request","command":"scopes",
+                    "arguments":{"frameId":frame_id}
+                })))
+                .unwrap();
         }
         if m["command"] == "scopes" && m["type"] == "response" {
-            let var_ref = m["body"]["scopes"][0]["variablesReference"].as_i64().unwrap();
-            client.write_all(&frame(serde_json::json!({
-                "seq":12,"type":"request","command":"variables",
-                "arguments":{"variablesReference":var_ref}
-            }))).unwrap();
+            let var_ref = m["body"]["scopes"][0]["variablesReference"]
+                .as_i64()
+                .unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":12,"type":"request","command":"variables",
+                    "arguments":{"variablesReference":var_ref}
+                })))
+                .unwrap();
         }
         if m["command"] == "variables" && m["type"] == "response" {
             let vars = m["body"]["variables"].as_array().unwrap();
             if vars.iter().any(|v| v["name"] == "i" && v["value"] == "2") {
                 i_value_is_2 = true;
             }
-            client.write_all(&frame(serde_json::json!({
-                "seq":13,"type":"request","command":"continue",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":13,"type":"request","command":"continue",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
         if m["event"] == "terminated" {
             terminated = true;
@@ -531,9 +657,18 @@ fn conditional_breakpoint_stops_only_when_true() {
         }
     }
 
-    assert!(saw_cond_cap, "initialize must advertise supportsConditionalBreakpoints: true");
-    assert!(stopped_at_line2, "conditional breakpoint should stop at line 2");
-    assert!(i_value_is_2, "variable i should be 2 at the conditional stop");
+    assert!(
+        saw_cond_cap,
+        "initialize must advertise supportsConditionalBreakpoints: true"
+    );
+    assert!(
+        stopped_at_line2,
+        "conditional breakpoint should stop at line 2"
+    );
+    assert!(
+        i_value_is_2,
+        "variable i should be 2 at the conditional stop"
+    );
     assert_eq!(stop_count, 1, "should stop exactly once (only when i==2)");
     assert!(terminated, "should terminate after continue");
 
@@ -557,14 +692,24 @@ fn logpoint_emits_output_without_stopping() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("loop_log.wren");
 
     client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"logMessage":"i={i}"}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"logMessage":"i={i}"}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -594,9 +739,15 @@ fn logpoint_emits_output_without_stopping() {
         }
     }
 
-    assert!(saw_log_cap, "initialize must advertise supportsLogPoints: true");
+    assert!(
+        saw_log_cap,
+        "initialize must advertise supportsLogPoints: true"
+    );
     assert!(!saw_stopped, "logpoint must NOT produce a stopped event");
-    assert!(!log_outputs.is_empty(), "logpoint should emit output events containing 'i='");
+    assert!(
+        !log_outputs.is_empty(),
+        "logpoint should emit output events containing 'i='"
+    );
     assert!(terminated, "should terminate normally");
 
     to_server.close();
@@ -621,23 +772,33 @@ fn exception_uncaught_stops_and_reports_info() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("error_uncaught.wren");
 
     // initialize
-    client.write_all(&frame(serde_json::json!({
-        "seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}
-    }))).unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}
+        })))
+        .unwrap();
 
     // setExceptionBreakpoints with ["uncaught"]
-    client.write_all(&frame(serde_json::json!({
-        "seq":2,"type":"request","command":"setExceptionBreakpoints",
-        "arguments":{"filters":["uncaught"]}
-    }))).unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq":2,"type":"request","command":"setExceptionBreakpoints",
+            "arguments":{"filters":["uncaught"]}
+        })))
+        .unwrap();
 
     // configurationDone + launch
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -662,19 +823,23 @@ fn exception_uncaught_stops_and_reports_info() {
         // Stopped with reason "exception" → request exceptionInfo
         if m["event"] == "stopped" && m["body"]["reason"] == "exception" {
             saw_exception_stopped = true;
-            client.write_all(&frame(serde_json::json!({
-                "seq":10,"type":"request","command":"exceptionInfo",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":10,"type":"request","command":"exceptionInfo",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
 
         // exceptionInfo response → capture description, then continue
         if m["command"] == "exceptionInfo" && m["type"] == "response" {
             exc_desc = Some(m["body"]["description"].as_str().unwrap_or("").to_string());
-            client.write_all(&frame(serde_json::json!({
-                "seq":11,"type":"request","command":"continue",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":11,"type":"request","command":"continue",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
 
         if m["event"] == "terminated" {
@@ -683,9 +848,18 @@ fn exception_uncaught_stops_and_reports_info() {
         }
     }
 
-    assert!(saw_exc_info_cap, "initialize must advertise supportsExceptionInfoRequest: true");
-    assert!(saw_exc_filters_cap, "initialize must advertise exceptionBreakpointFilters array");
-    assert!(saw_exception_stopped, "program must emit stopped with reason=exception");
+    assert!(
+        saw_exc_info_cap,
+        "initialize must advertise supportsExceptionInfoRequest: true"
+    );
+    assert!(
+        saw_exc_filters_cap,
+        "initialize must advertise exceptionBreakpointFilters array"
+    );
+    assert!(
+        saw_exception_stopped,
+        "program must emit stopped with reason=exception"
+    );
     let desc = exc_desc.as_deref().unwrap_or("");
     assert!(
         desc.contains("bounds"),
@@ -708,19 +882,29 @@ fn exception_caught_does_not_stop_under_uncaught_filter() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("error_caught.wren");
 
     // initialize → setExceptionBreakpoints(["uncaught"]) → configurationDone → launch
-    client.write_all(&frame(serde_json::json!({
-        "seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}
-    }))).unwrap();
-    client.write_all(&frame(serde_json::json!({
-        "seq":2,"type":"request","command":"setExceptionBreakpoints",
-        "arguments":{"filters":["uncaught"]}
-    }))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}
+        })))
+        .unwrap();
+    client
+        .write_all(&frame(serde_json::json!({
+            "seq":2,"type":"request","command":"setExceptionBreakpoints",
+            "arguments":{"filters":["uncaught"]}
+        })))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -737,7 +921,10 @@ fn exception_caught_does_not_stop_under_uncaught_filter() {
         }
     }
 
-    assert!(!saw_stopped, "caught error under uncaught filter must NOT produce a stopped event");
+    assert!(
+        !saw_stopped,
+        "caught error under uncaught filter must NOT produce a stopped event"
+    );
     assert!(terminated, "program should terminate cleanly");
 
     to_server.close();
@@ -760,13 +947,19 @@ fn pause_request_stops_or_terminates() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("loop_pause.wren");
 
     client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}))).unwrap();
     // No breakpoints — let the program run freely.
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
     // Send pause immediately after launch to catch the program still running.
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"pause","arguments":{"threadId":1}}))).unwrap();
@@ -779,10 +972,12 @@ fn pause_request_stops_or_terminates() {
         if m["event"] == "stopped" && m["body"]["reason"] == "pause" {
             saw_pause_stopped = true;
             // Continue to let the program finish.
-            client.write_all(&frame(serde_json::json!({
-                "seq":10,"type":"request","command":"continue",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":10,"type":"request","command":"continue",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
         if m["event"] == "terminated" {
             terminated = true;
@@ -805,24 +1000,45 @@ fn import_runs_under_debugger() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("multi_main.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
     let mut helper_output = false;
     let mut terminated = false;
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
-        if m["event"] == "output" && m["body"]["output"].as_str().unwrap_or("").contains("hello from helper") {
+        if m["event"] == "output"
+            && m["body"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello from helper")
+        {
             helper_output = true;
         }
-        if m["event"] == "terminated" { terminated = true; break; }
+        if m["event"] == "terminated" {
+            terminated = true;
+            break;
+        }
     }
-    assert!(helper_output, "the imported module did not run (no helper output)");
+    assert!(
+        helper_output,
+        "the imported module did not run (no helper output)"
+    );
     assert!(terminated);
 
     to_server.close();
@@ -856,15 +1072,29 @@ fn dap_expands_structured_variables() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("expand_structured.wren");
 
     // Send initialize → setBreakpoints (line 10) → configurationDone → launch
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":10}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":10}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -881,10 +1111,12 @@ fn dap_expands_structured_variables() {
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
         // Stopped → request the call stack
         if m["event"] == "stopped" {
-            client.write_all(&frame(serde_json::json!({
-                "seq":10,"type":"request","command":"stackTrace",
-                "arguments":{"threadId":1}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":10,"type":"request","command":"stackTrace",
+                    "arguments":{"threadId":1}
+                })))
+                .unwrap();
         }
 
         // stackTrace response → request scopes for the top frame
@@ -892,17 +1124,20 @@ fn dap_expands_structured_variables() {
             let frames = m["body"]["stackFrames"].as_array().unwrap();
             assert!(!frames.is_empty(), "expected at least one stack frame");
             let frame_id = frames[0]["id"].as_i64().unwrap();
-            client.write_all(&frame(serde_json::json!({
-                "seq":11,"type":"request","command":"scopes",
-                "arguments":{"frameId":frame_id}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":11,"type":"request","command":"scopes",
+                    "arguments":{"frameId":frame_id}
+                })))
+                .unwrap();
         }
 
         // scopes response → assert Locals + Module, then request locals
         if m["command"] == "scopes" && m["type"] == "response" {
             let scopes = m["body"]["scopes"].as_array().unwrap();
             assert_eq!(
-                scopes.len(), 2,
+                scopes.len(),
+                2,
                 "expected exactly 2 scopes (Locals + Module), got {:?}",
                 scopes.iter().map(|s| &s["name"]).collect::<Vec<_>>()
             );
@@ -911,12 +1146,17 @@ fn dap_expands_structured_variables() {
             found_two_scopes = true;
 
             let locals_ref = scopes[0]["variablesReference"].as_i64().unwrap();
-            assert!(locals_ref > 0, "Locals scope must have a positive variablesReference");
+            assert!(
+                locals_ref > 0,
+                "Locals scope must have a positive variablesReference"
+            );
             // seq 12 → locals
-            client.write_all(&frame(serde_json::json!({
-                "seq":12,"type":"request","command":"variables",
-                "arguments":{"variablesReference":locals_ref}
-            }))).unwrap();
+            client
+                .write_all(&frame(serde_json::json!({
+                    "seq":12,"type":"request","command":"variables",
+                    "arguments":{"variablesReference":locals_ref}
+                })))
+                .unwrap();
         }
 
         // variables responses — distinguished by request_seq
@@ -932,33 +1172,49 @@ fn dap_expands_structured_variables() {
                         .find(|v| v["name"] == "list")
                         .expect("expected `list` in local variables");
                     list_var_ref = list_var["variablesReference"].as_i64().unwrap();
-                    assert!(list_var_ref > 0, "list must be expandable (variablesReference > 0)");
+                    assert!(
+                        list_var_ref > 0,
+                        "list must be expandable (variablesReference > 0)"
+                    );
 
                     let p_var = vars
                         .iter()
                         .find(|v| v["name"] == "p")
                         .expect("expected `p` in local variables");
                     p_var_ref = p_var["variablesReference"].as_i64().unwrap();
-                    assert!(p_var_ref > 0, "p must be expandable (variablesReference > 0)");
+                    assert!(
+                        p_var_ref > 0,
+                        "p must be expandable (variablesReference > 0)"
+                    );
 
                     // seq 13 → expand list
-                    client.write_all(&frame(serde_json::json!({
-                        "seq":13,"type":"request","command":"variables",
-                        "arguments":{"variablesReference":list_var_ref}
-                    }))).unwrap();
+                    client
+                        .write_all(&frame(serde_json::json!({
+                            "seq":13,"type":"request","command":"variables",
+                            "arguments":{"variablesReference":list_var_ref}
+                        })))
+                        .unwrap();
                 }
                 13 => {
                     // List elements: [10, 20]
-                    let values: Vec<&str> =
-                        vars.iter().map(|v| v["value"].as_str().unwrap_or("")).collect();
-                    assert_eq!(values, vec!["10", "20"], "list elements mismatch: {values:?}");
+                    let values: Vec<&str> = vars
+                        .iter()
+                        .map(|v| v["value"].as_str().unwrap_or(""))
+                        .collect();
+                    assert_eq!(
+                        values,
+                        vec!["10", "20"],
+                        "list elements mismatch: {values:?}"
+                    );
                     found_list_elems = true;
 
                     // seq 14 → expand instance p
-                    client.write_all(&frame(serde_json::json!({
-                        "seq":14,"type":"request","command":"variables",
-                        "arguments":{"variablesReference":p_var_ref}
-                    }))).unwrap();
+                    client
+                        .write_all(&frame(serde_json::json!({
+                            "seq":14,"type":"request","command":"variables",
+                            "arguments":{"variablesReference":p_var_ref}
+                        })))
+                        .unwrap();
                 }
                 14 => {
                     // Instance fields: _x=1, _y=2 (leading underscore is part of the name)
@@ -973,10 +1229,12 @@ fn dap_expands_structured_variables() {
                     found_p_fields = true;
 
                     // Done — continue to termination
-                    client.write_all(&frame(serde_json::json!({
-                        "seq":15,"type":"request","command":"continue",
-                        "arguments":{"threadId":1}
-                    }))).unwrap();
+                    client
+                        .write_all(&frame(serde_json::json!({
+                            "seq":15,"type":"request","command":"continue",
+                            "arguments":{"threadId":1}
+                        })))
+                        .unwrap();
                 }
                 _ => {}
             }
@@ -987,9 +1245,18 @@ fn dap_expands_structured_variables() {
         }
     }
 
-    assert!(found_two_scopes, "should have seen two scopes: Locals + Module");
-    assert!(found_list_elems, "list elements [10, 20] were not confirmed");
-    assert!(found_p_fields, "instance fields _x=1, _y=2 were not confirmed");
+    assert!(
+        found_two_scopes,
+        "should have seen two scopes: Locals + Module"
+    );
+    assert!(
+        found_list_elems,
+        "list elements [10, 20] were not confirmed"
+    );
+    assert!(
+        found_p_fields,
+        "instance fields _x=1, _y=2 were not confirmed"
+    );
 
     to_server.close();
     server.join().unwrap();
@@ -1000,14 +1267,28 @@ fn fibers_appear_as_threads_with_caller_stack() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("fiber_threads.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":3}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":3}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -1015,21 +1296,36 @@ fn fibers_appear_as_threads_with_caller_stack() {
     let mut caller_has_frames = false;
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
         if m["event"] == "stopped" {
-            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"threads"}))).unwrap();
+            client
+                .write_all(&frame(
+                    serde_json::json!({"seq":10,"type":"request","command":"threads"}),
+                ))
+                .unwrap();
         }
         if m["command"] == "threads" && m["type"] == "response" {
-            thread_count = m["body"]["threads"].as_array().map(|a| a.len()).unwrap_or(0);
+            thread_count = m["body"]["threads"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
             // Request the caller fiber's stack (thread id 2).
             client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"stackTrace","arguments":{"threadId":2}}))).unwrap();
         }
         if m["command"] == "stackTrace" && m["type"] == "response" {
-            caller_has_frames = m["body"]["stackFrames"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            caller_has_frames = m["body"]["stackFrames"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
             client.write_all(&frame(serde_json::json!({"seq":12,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
         }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
     assert_eq!(thread_count, 2, "worker + caller main");
-    assert!(caller_has_frames, "caller fiber should have a non-empty stack");
+    assert!(
+        caller_has_frames,
+        "caller fiber should have a non-empty stack"
+    );
 
     to_server.close();
     server.join().unwrap();
@@ -1040,16 +1336,30 @@ fn breakpoint_in_imported_file_reports_helper_source() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let main_prog = fixture("multi_main.wren");
     let helper = fixture("multi_helper.wren");
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
     // Breakpoint on line 1 of the helper file (its module body).
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":helper},"breakpoints":[{"line":1}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":helper},"breakpoints":[{"line":1}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":main_prog}}))).unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
@@ -1061,14 +1371,21 @@ fn breakpoint_in_imported_file_reports_helper_source() {
             client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"stackTrace","arguments":{"threadId":1}}))).unwrap();
         }
         if m["command"] == "stackTrace" && m["type"] == "response" {
-            let path = m["body"]["stackFrames"][0]["source"]["path"].as_str().unwrap_or("");
+            let path = m["body"]["stackFrames"][0]["source"]["path"]
+                .as_str()
+                .unwrap_or("");
             source_ok = path.ends_with("multi_helper.wren");
             client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
         }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
     assert!(stopped, "expected a stop inside the imported helper");
-    assert!(source_ok, "stackTrace top frame should point at multi_helper.wren");
+    assert!(
+        source_ok,
+        "stackTrace top frame should point at multi_helper.wren"
+    );
 
     to_server.close();
     server.join().unwrap();
@@ -1082,15 +1399,37 @@ fn attach_request_runs_preset_program_and_stops() {
     let prog = fixture("attach_prog.wren");
     let prog_for_server = prog.clone();
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Attach { program: prog_for_server });
+        wren_dap::server::run(
+            BufReader::new(si),
+            so,
+            wren_dap::server::ServerMode::Attach {
+                program: prog_for_server,
+            },
+        );
     });
     let mut client = to_server.clone();
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     // attach (no program in args — it is preset on the server side)
-    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}),
+        ))
+        .unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
     let mut stopped = false;
@@ -1099,9 +1438,14 @@ fn attach_request_runs_preset_program_and_stops() {
             stopped = true;
             client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
         }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
-    assert!(stopped, "attach should run the preset program and stop at the breakpoint");
+    assert!(
+        stopped,
+        "attach should run the preset program and stop at the breakpoint"
+    );
     to_server.close();
     server.join().unwrap();
 }
@@ -1120,17 +1464,39 @@ fn attach_over_tcp() {
         addr_tx.send(addr).unwrap();
         let (stream, _) = listener.accept().unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
-        wren_dap::server::run(reader, stream, wren_dap::server::ServerMode::Attach { program: prog_for_server });
+        wren_dap::server::run(
+            reader,
+            stream,
+            wren_dap::server::ServerMode::Attach {
+                program: prog_for_server,
+            },
+        );
     });
     let addr = addr_rx.recv().unwrap();
     let mut client = TcpStream::connect(addr).unwrap();
     let read_half = client.try_clone().unwrap();
 
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}),
+        ))
+        .unwrap();
 
     let mut reader = BufReader::new(read_half);
     let mut stopped = false;
@@ -1139,7 +1505,9 @@ fn attach_over_tcp() {
             stopped = true;
             client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
         }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
     assert!(stopped, "attach over TCP should stop at the breakpoint");
     // Close the TCP connection so the server's reader sees EOF and exits.
@@ -1156,14 +1524,36 @@ fn disconnect_in_attach_detaches_and_runs_to_completion() {
     let prog = fixture("attach_prog.wren");
     let prog_for_server = prog.clone();
     let server = std::thread::spawn(move || {
-        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Attach { program: prog_for_server });
+        wren_dap::server::run(
+            BufReader::new(si),
+            so,
+            wren_dap::server::ServerMode::Attach {
+                program: prog_for_server,
+            },
+        );
     });
     let mut client = to_server.clone();
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":4,"type":"request","command":"attach","arguments":{}}),
+        ))
+        .unwrap();
 
     let mut reader = BufReader::new(from_server.clone());
     let mut saw_after = false;
@@ -1175,9 +1565,14 @@ fn disconnect_in_attach_detaches_and_runs_to_completion() {
         if m["event"] == "output" && m["body"]["output"].as_str().unwrap_or("").contains("after") {
             saw_after = true;
         }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
-    assert!(saw_after, "after disconnect the program should run to completion (print \"after\")");
+    assert!(
+        saw_after,
+        "after disconnect the program should run to completion (print \"after\")"
+    );
     to_server.close();
     server.join().unwrap();
 }
@@ -1197,19 +1592,38 @@ fn hit_condition_stops_once_over_dap() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("hit_loop.wren");
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
-        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"hitCondition":"3"}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+        "arguments":{"source":{"path":prog},"breakpoints":[{"line":2,"hitCondition":"3"}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
     let mut reader = BufReader::new(from_server.clone());
     let mut stops = 0;
     while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
-        if m["event"] == "stopped" { stops += 1; client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap(); }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "stopped" {
+            stops += 1;
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
     assert_eq!(stops, 1, "hitCondition 3 → exactly one stop");
     to_server.close();
@@ -1221,13 +1635,27 @@ fn function_breakpoint_stops_over_dap() {
     let to_server = Pipe::new();
     let from_server = Pipe::new();
     let (si, so) = (to_server.clone(), from_server.clone());
-    let server = std::thread::spawn(move || wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch));
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch)
+    });
     let mut client = to_server.clone();
     let prog = fixture("fn_bp.wren");
-    client.write_all(&frame(serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":2,"type":"request","command":"setFunctionBreakpoints",
-        "arguments":{"breakpoints":[{"name":"greet"}]}}))).unwrap();
-    client.write_all(&frame(serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}))).unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":2,"type":"request","command":"setFunctionBreakpoints",
+        "arguments":{"breakpoints":[{"name":"greet"}]}}),
+        ))
+        .unwrap();
+    client
+        .write_all(&frame(
+            serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        ))
+        .unwrap();
     client.write_all(&frame(serde_json::json!({"seq":4,"type":"request","command":"launch","arguments":{"program":prog}}))).unwrap();
     let mut reader = BufReader::new(from_server.clone());
     let mut reason = String::new();
@@ -1236,7 +1664,9 @@ fn function_breakpoint_stops_over_dap() {
             reason = m["body"]["reason"].as_str().unwrap_or("").to_string();
             client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
         }
-        if m["event"] == "terminated" { break; }
+        if m["event"] == "terminated" {
+            break;
+        }
     }
     assert_eq!(reason, "function breakpoint");
     to_server.close();

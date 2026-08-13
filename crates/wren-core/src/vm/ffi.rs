@@ -232,12 +232,7 @@ extern "C" {
 
     pub fn shimFillSourceLines(vm: *mut WrenVM, func: *mut ObjFn, line: c_int, count: c_int);
 
-    pub fn shimSetSourceLines(
-        vm: *mut WrenVM,
-        func: *mut ObjFn,
-        lines: *const c_int,
-        count: c_int,
-    );
+    pub fn shimSetSourceLines(vm: *mut WrenVM, func: *mut ObjFn, lines: *const c_int, count: c_int);
 
     pub fn shimAddNumConstant(vm: *mut WrenVM, func: *mut ObjFn, value: c_double) -> c_int;
 
@@ -299,9 +294,7 @@ extern "C" {
 
 #[cfg(feature = "debug")]
 extern "C" {
-    pub fn shimSetDebugHook(
-        hook: Option<extern "C" fn(*mut WrenVM, *mut ObjFiber, *mut c_uchar)>,
-    );
+    pub fn shimSetDebugHook(hook: Option<extern "C" fn(*mut WrenVM, *mut ObjFiber, *mut c_uchar)>);
     pub fn shimSetDebugErrorHook(hook: Option<extern "C" fn(*mut WrenVM, *mut ObjFiber)>);
     pub fn shimDebugFiberError(fiber: *mut ObjFiber) -> u64;
     /// Returns 1 if the pending error on `fiber` would be caught by a `Fiber.try`

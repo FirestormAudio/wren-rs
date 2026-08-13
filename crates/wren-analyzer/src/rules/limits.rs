@@ -40,7 +40,7 @@ impl LimitChecker {
         self.local_count += 1;
         if self.local_count > MAX_LOCALS {
             self.diagnostics.push(AnalyzerDiagnostic {
-                message: format!("Cannot declare more than {MAX_LOCALS} variables in one scope",),
+                message: format!("Cannot declare more than {MAX_LOCALS} variables in one scope"),
                 span,
                 severity: Severity::Error,
                 related: None,
@@ -64,7 +64,7 @@ impl LimitChecker {
     fn check_param_count(&mut self, params: &[Param], span: Span) {
         if params.len() > MAX_PARAMETERS {
             self.diagnostics.push(AnalyzerDiagnostic {
-                message: format!("Methods cannot have more than {MAX_PARAMETERS} parameters",),
+                message: format!("Methods cannot have more than {MAX_PARAMETERS} parameters"),
                 span,
                 severity: Severity::Error,
                 related: None,

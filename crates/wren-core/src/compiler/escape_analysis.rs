@@ -321,13 +321,12 @@ fn analyze_single_allocation(
             }
 
             // === Close upvalue — escapes if our value is captured ===
-            Instruction::CloseUpvalue => {
+            Instruction::CloseUpvalue
                 // Conservative: if we're tracking a local and it could be captured
-                if tracked_local.is_some() {
+                if tracked_local.is_some() => {
                     site.escapes = true;
                     return site;
                 }
-            }
 
             // === Load field from our tracked allocation ===
             Instruction::LoadFieldThis(f) => {
@@ -372,22 +371,20 @@ fn analyze_single_allocation(
             | Instruction::JumpIf(_)
             | Instruction::And(_)
             | Instruction::Or(_)
-            | Instruction::Loop(_) => {
-                if stack_offset.is_some() || tracked_local.is_some() {
+            | Instruction::Loop(_)
+                if (stack_offset.is_some() || tracked_local.is_some()) => {
                     // Control flow with our allocation live — conservatively escape
                     site.escapes = true;
                     return site;
                 }
-            }
 
             // === Closure capture — escapes ===
-            Instruction::Closure(_) => {
-                if tracked_local.is_some() {
+            Instruction::Closure(_)
+                if tracked_local.is_some() => {
                     // A closure is being created — it could capture our local
                     site.escapes = true;
                     return site;
                 }
-            }
 
             // All other instructions: don't affect our tracking
             _ => {}

@@ -27,15 +27,18 @@
 //! ```
 
 mod context;
+#[cfg(feature = "debug")]
+pub mod debug;
 #[allow(missing_docs, non_camel_case_types)]
 pub mod ffi;
 #[allow(missing_docs)]
 pub mod opcodes;
 pub mod serialize;
 #[cfg(feature = "debug")]
-pub mod debug;
-#[cfg(feature = "debug")]
-pub use self::debug::{BreakpointSpec, Breakpoints, DebugSession, DebugStop, Detach, EvalOutcome, ExceptionFilters, FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope, ThreadInfo, Variable};
+pub use self::debug::{
+    BreakpointSpec, Breakpoints, DebugSession, DebugStop, Detach, EvalOutcome, ExceptionFilters,
+    FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope, ThreadInfo, Variable,
+};
 mod trampolines;
 
 use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};
@@ -330,13 +333,14 @@ unsafe extern "C" fn compile_module_trampoline(
     let ctx = unsafe { CBackendContext::new(vm, c_module) };
 
     // Compile with the Rust compiler.
-    let (instructions, constants, spans, debug_locals, _debug_classes) = match Compiler::compile(&ctx, source_str) {
-        Ok(result) => result,
-        Err(e) => {
-            log::error!("Rust compile error in imported module: {e}");
-            return std::ptr::null_mut();
-        }
-    };
+    let (instructions, constants, spans, debug_locals, _debug_classes) =
+        match Compiler::compile(&ctx, source_str) {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!("Rust compile error in imported module: {e}");
+                return std::ptr::null_mut();
+            }
+        };
 
     log::debug!(
         "compile_module_trampoline: compile ok, {} instructions, {} constants",
@@ -360,8 +364,11 @@ unsafe extern "C" fn compile_module_trampoline(
     // Using LineTable::new(source_str) ensures shimDebugCurrentLine returns
     // meaningful line numbers for imported modules, enabling breakpoints there.
     let function_pool = ctx.function_pool_inner();
-    let serialized =
-        serialize::serialize(&function, &function_pool, &serialize::LineTable::new(source_str));
+    let serialized = serialize::serialize(
+        &function,
+        &function_pool,
+        &serialize::LineTable::new(source_str),
+    );
 
     // Build the C ObjFn tree.
     let string_pool = ctx.string_pool_inner();
@@ -790,31 +797,32 @@ impl CWrenVm {
 
         // 3. Compile with the Rust frontend.
         #[allow(unused_variables)]
-        let (instructions, constants, spans, debug_locals, debug_classes) = Compiler::compile(&ctx, source).map_err(|e| {
-            // Preserve structured diagnostics when available.
-            if let crate::WrenError::Compile {
-                diagnostics,
-                source: src,
-                ..
-            } = e
-            {
-                CBackendError::CompileError {
-                    message: diagnostics
-                        .iter()
-                        .map(|d| d.message.clone())
-                        .collect::<Vec<_>>()
-                        .join("; "),
+        let (instructions, constants, spans, debug_locals, debug_classes) =
+            Compiler::compile(&ctx, source).map_err(|e| {
+                // Preserve structured diagnostics when available.
+                if let crate::WrenError::Compile {
                     diagnostics,
                     source: src,
+                    ..
+                } = e
+                {
+                    CBackendError::CompileError {
+                        message: diagnostics
+                            .iter()
+                            .map(|d| d.message.clone())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                        diagnostics,
+                        source: src,
+                    }
+                } else {
+                    CBackendError::CompileError {
+                        message: format!("{e}"),
+                        diagnostics: Vec::new(),
+                        source: source.to_string(),
+                    }
                 }
-            } else {
-                CBackendError::CompileError {
-                    message: format!("{e}"),
-                    diagnostics: Vec::new(),
-                    source: source.to_string(),
-                }
-            }
-        })?;
+            })?;
 
         // 4. Build a temporary ObjFunction for serialization.
         #[cfg(feature = "debug")]
@@ -990,7 +998,12 @@ impl WrenSlotApi for CWrenVm {
 
     fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) {
         unsafe {
-            ffi::wrenGetListElement(self.vm, list_slot as c_int, index as c_int, elem_slot as c_int)
+            ffi::wrenGetListElement(
+                self.vm,
+                list_slot as c_int,
+                index as c_int,
+                elem_slot as c_int,
+            );
         };
     }
 

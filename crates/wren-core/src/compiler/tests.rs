@@ -222,14 +222,24 @@ fn emits_class_field_names_when_attached() {
     // Pre-register "Object" as a core variable so the class superclass lookup succeeds.
     ctx.define_module_variable("Object");
     let src = "class Point {\n  construct new(x, y) {\n    _x = x\n    _y = y\n  }\n}\n";
-    let (_i, _c, _s, _locals, classes) =
-        Compiler::compile(&ctx, src).unwrap();
+    let (_i, _c, _s, _locals, classes) = Compiler::compile(&ctx, src).unwrap();
 
     uninstall();
 
-    let point = classes.iter().find(|c| c.name == "Point").expect("Point class emitted");
-    assert!(point.fields.contains(&"_x".to_string()), "fields: {:?}", point.fields);
-    assert!(point.fields.contains(&"_y".to_string()), "fields: {:?}", point.fields);
+    let point = classes
+        .iter()
+        .find(|c| c.name == "Point")
+        .expect("Point class emitted");
+    assert!(
+        point.fields.contains(&"_x".to_string()),
+        "fields: {:?}",
+        point.fields
+    );
+    assert!(
+        point.fields.contains(&"_y".to_string()),
+        "fields: {:?}",
+        point.fields
+    );
 }
 
 #[cfg(feature = "debug")]
@@ -243,8 +253,7 @@ fn emits_debug_locals_for_block_locals_when_attached() {
 
     let ctx = TestContext::new();
     let src = "{\n  var a = 1\n  var b = 2\n}\n";
-    let (_instrs, _consts, _spans, debug_locals, _) =
-        Compiler::compile(&ctx, src).unwrap();
+    let (_instrs, _consts, _spans, debug_locals, _) = Compiler::compile(&ctx, src).unwrap();
 
     uninstall();
 

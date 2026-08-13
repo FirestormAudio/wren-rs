@@ -627,8 +627,7 @@ pub fn serialize(
         let line = function
             .source_spans
             .get(i)
-            .map(|span| line_table.line_at(span.start))
-            .unwrap_or(0);
+            .map_or(0, |span| line_table.line_at(span.start));
         for byte in &mut source_lines[start..end] {
             *byte = line;
         }
@@ -854,7 +853,12 @@ mod tests {
             name: None,
             source_spans: vec![],
             // Local lives across instructions 1..=2 (instruction-index space).
-            debug_locals: vec![DebugLocal { name: "x".into(), slot: 1, start: 1, end: 3 }],
+            debug_locals: vec![DebugLocal {
+                name: "x".into(),
+                slot: 1,
+                start: 1,
+                end: 3,
+            }],
         };
         let table = LineTable::empty();
         let result = serialize(&function, &function_pool, &table);

@@ -58,7 +58,10 @@ fn locals_report_in_scope_values_via_public_api() {
     let names: Vec<&str> = locals.iter().map(|l| l.name.as_str()).collect();
     assert!(names.contains(&"name"));
     assert!(names.contains(&"count"));
-    assert_eq!(locals.iter().find(|l| l.name == "count").unwrap().value, "3");
+    assert_eq!(
+        locals.iter().find(|l| l.name == "count").unwrap().value,
+        "3"
+    );
     assert_eq!(
         locals.iter().find(|l| l.name == "name").unwrap().value,
         "\"wren\""
@@ -82,9 +85,17 @@ fn step_over_from_line1_of_module_vars() {
         r.is_ok()
     });
 
-    assert_eq!(session.wait_stopped(), Some(1), "should stop at line 1 (breakpoint)");
+    assert_eq!(
+        session.wait_stopped(),
+        Some(1),
+        "should stop at line 1 (breakpoint)"
+    );
     session.step_over();
-    assert_eq!(session.wait_stopped(), Some(2), "step over from line 1 should land on line 2");
+    assert_eq!(
+        session.wait_stopped(),
+        Some(2),
+        "step over from line 1 should land on line 2"
+    );
     session.resume();
     assert!(handle.join().unwrap());
 }

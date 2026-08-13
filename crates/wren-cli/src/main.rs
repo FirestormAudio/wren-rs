@@ -20,9 +20,9 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use wren_core::vm::{CBackendError, CWrenVm};
 #[cfg(feature = "inspect")]
 use wren_cli::parse_inspect;
+use wren_core::vm::{CBackendError, CWrenVm};
 
 mod diagnostics;
 mod repl;

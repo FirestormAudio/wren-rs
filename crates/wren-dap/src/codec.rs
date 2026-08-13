@@ -13,7 +13,10 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<serde_json::
             return if content_length.is_none() {
                 Ok(None)
             } else {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF mid-header"))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF mid-header",
+                ))
             };
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -21,9 +24,10 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<serde_json::
             break; // end of headers
         }
         if let Some(value) = trimmed.strip_prefix("Content-Length:") {
-            content_length = Some(value.trim().parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length")
-            })?);
+            content_length =
+                Some(value.trim().parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length")
+                })?);
         }
         // Other headers are ignored.
     }
@@ -31,8 +35,8 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<serde_json::
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"))?;
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
-    let value = serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let value =
+        serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(value))
 }
 

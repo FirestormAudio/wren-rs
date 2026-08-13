@@ -281,7 +281,12 @@ impl WrenSlotApi for CSlotApi {
 
     fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) {
         unsafe {
-            ffi::wrenGetListElement(self.vm, list_slot as c_int, index as c_int, elem_slot as c_int)
+            ffi::wrenGetListElement(
+                self.vm,
+                list_slot as c_int,
+                index as c_int,
+                elem_slot as c_int,
+            );
         };
     }
 

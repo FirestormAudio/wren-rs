@@ -23,14 +23,12 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     // Verify the submodule is initialized before attempting anything else.
-    if !vm_dir.join("wren_vm.c").exists() {
-        panic!(
-            "ext/wren submodule is not initialized ({})\n\n\
-             Run:  git submodule update --init\n\
-             or add `submodules: true` to your actions/checkout step.",
-            vm_dir.join("wren_vm.c").display()
-        );
-    }
+    assert!(vm_dir.join("wren_vm.c").exists(), 
+        "ext/wren submodule is not initialized ({})\n\n\
+         Run:  git submodule update --init\n\
+         or add `submodules: true` to your actions/checkout step.",
+        vm_dir.join("wren_vm.c").display()
+    );
 
     // ── 1. Patch C VM sources at build time ────────────────────────
     //
@@ -117,11 +115,9 @@ fn main() {
         // GATED on the target name so the single-threaded `wasm32-wasip1` build
         // (Task 3.1) and host builds are completely unaffected.
         let threads = env::var("TARGET")
-            .map(|t| t.contains("threads"))
-            .unwrap_or(false)
+            .is_ok_and(|t| t.contains("threads"))
             || env::var("CARGO_CFG_TARGET_FEATURE")
-                .map(|f| f.split(',').any(|feat| feat == "atomics"))
-                .unwrap_or(false);
+                .is_ok_and(|f| f.split(',').any(|feat| feat == "atomics"));
         if threads {
             build
                 .flag("-matomics")
@@ -473,18 +469,20 @@ fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
 /// macro, and call sites at both dispatch variants.
 fn patch_wren_vm_debug(src: &str) -> String {
     // D1: globals + setter, inserted before runInterpreter.
-    let anchor =
-        "static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)";
+    let anchor = "static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)";
     let globals = "// [patched by build.rs] Debug hook (enabled by `debug` feature).\n\
         typedef void (*WrenDebugHookFn)(WrenVM* vm, ObjFiber* fiber, uint8_t* ip);\n\
         static WrenDebugHookFn wrenDebugHook = NULL;\n\
         void shimSetDebugHook(WrenDebugHookFn fn) { wrenDebugHook = fn; }\n\n";
     let d1 = src.replacen(anchor, &format!("{globals}{anchor}"), 1);
-    assert_ne!(src, d1.as_str(), "wren_vm.c debug globals patch target not found");
+    assert_ne!(
+        src,
+        d1.as_str(),
+        "wren_vm.c debug globals patch target not found"
+    );
 
     // D2: define DEBUG_HOOK after the no-trace branch of the trace macro.
-    let trace_anchor =
-        "    #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)\n  #endif";
+    let trace_anchor = "    #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)\n  #endif";
     let macro_def = format!(
         "{trace_anchor}\n\n  \
          // [patched by build.rs] Debug hook fires each instruction when installed.\n  \
@@ -492,14 +490,22 @@ fn patch_wren_vm_debug(src: &str) -> String {
          wrenDebugHook(vm, fiber, ip); }} }} while (false)"
     );
     let d2 = d1.replacen(trace_anchor, &macro_def, 1);
-    assert_ne!(d1.as_str(), d2.as_str(), "wren_vm.c DEBUG_HOOK macro anchor not found");
+    assert_ne!(
+        d1.as_str(),
+        d2.as_str(),
+        "wren_vm.c DEBUG_HOOK macro anchor not found"
+    );
 
     // D3: call DEBUG_HOOK at both dispatch sites (computed-goto + switch).
     let d3 = d2.replace(
         "DEBUG_TRACE_INSTRUCTIONS();",
         "DEBUG_TRACE_INSTRUCTIONS(); DEBUG_HOOK();",
     );
-    assert_ne!(d2.as_str(), d3.as_str(), "wren_vm.c dispatch call-site anchor not found");
+    assert_ne!(
+        d2.as_str(),
+        d3.as_str(),
+        "wren_vm.c dispatch call-site anchor not found"
+    );
 
     // D4: error-hook globals + setter, inserted alongside the D1 globals (before
     // runInterpreter). A second insertion keeps the diff localized.
@@ -507,14 +513,16 @@ fn patch_wren_vm_debug(src: &str) -> String {
         typedef void (*WrenDebugErrorHookFn)(WrenVM* vm, ObjFiber* fiber);\n\
         static WrenDebugErrorHookFn wrenDebugErrorHook = NULL;\n\
         void shimSetDebugErrorHook(WrenDebugErrorHookFn fn) { wrenDebugErrorHook = fn; }\n\n";
-    let anchor =
-        "static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)";
+    let anchor = "static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)";
     let d4 = d3.replacen(anchor, &format!("{err_globals}{anchor}"), 1);
-    assert_ne!(d3.as_str(), d4.as_str(), "wren_vm.c error-hook globals anchor not found");
+    assert_ne!(
+        d3.as_str(),
+        d4.as_str(),
+        "wren_vm.c error-hook globals anchor not found"
+    );
 
     // D5: define DEBUG_ERROR_HOOK next to DEBUG_HOOK (after the no-trace branch).
-    let trace_anchor =
-        "    #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)\n  #endif";
+    let trace_anchor = "    #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)\n  #endif";
     let err_macro = format!(
         "{trace_anchor}\n\n  \
          // [patched by build.rs] Error hook fires at a runtime error, before unwind.\n  \
@@ -522,12 +530,24 @@ fn patch_wren_vm_debug(src: &str) -> String {
          wrenDebugErrorHook(vm, fiber); }} }} while (false)"
     );
     let d5 = d4.replacen(trace_anchor, &err_macro, 1);
-    assert_ne!(d4.as_str(), d5.as_str(), "wren_vm.c DEBUG_ERROR_HOOK macro anchor not found");
+    assert_ne!(
+        d4.as_str(),
+        d5.as_str(),
+        "wren_vm.c DEBUG_ERROR_HOOK macro anchor not found"
+    );
 
     // D6: splice the hook call into RUNTIME_ERROR, after STORE_FRAME, before the
     // unwind. `runtimeError(vm);` appears only in the RUNTIME_ERROR macro body.
-    let d6 = d5.replacen("runtimeError(vm);", "DEBUG_ERROR_HOOK(); runtimeError(vm);", 1);
-    assert_ne!(d5.as_str(), d6.as_str(), "wren_vm.c RUNTIME_ERROR splice target not found");
+    let d6 = d5.replacen(
+        "runtimeError(vm);",
+        "DEBUG_ERROR_HOOK(); runtimeError(vm);",
+        1,
+    );
+    assert_ne!(
+        d5.as_str(),
+        d6.as_str(),
+        "wren_vm.c RUNTIME_ERROR splice target not found"
+    );
 
     d6
 }

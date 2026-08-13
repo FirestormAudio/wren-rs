@@ -226,8 +226,12 @@ impl<'src> Compiler<'src> {
         {
             let end = self.bytecode.len() as u32;
             for (name, slot, start) in core::mem::take(&mut self.open_locals) {
-                self.debug_locals
-                    .push(DebugLocal { name, slot, start, end });
+                self.debug_locals.push(DebugLocal {
+                    name,
+                    slot,
+                    start,
+                    end,
+                });
             }
         }
 
@@ -320,7 +324,13 @@ impl<'src> Compiler<'src> {
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<(Vec<Instruction>, Vec<Value>, Vec<Span>, Vec<DebugLocal>, Vec<DebugClass>)> {
+    ) -> WrenResult<(
+        Vec<Instruction>,
+        Vec<Value>,
+        Vec<Span>,
+        Vec<DebugLocal>,
+        Vec<DebugClass>,
+    )> {
         use wren_syntax::parser::parse;
 
         log::debug!("Starting compile, source length = {} bytes", source.len());
@@ -399,9 +409,12 @@ impl<'src> Compiler<'src> {
             {
                 let end = compiler.bytecode.len() as u32;
                 for (name, slot, start) in core::mem::take(&mut compiler.open_locals) {
-                    compiler
-                        .debug_locals
-                        .push(DebugLocal { name, slot, start, end });
+                    compiler.debug_locals.push(DebugLocal {
+                        name,
+                        slot,
+                        start,
+                        end,
+                    });
                 }
             }
             Ok((
