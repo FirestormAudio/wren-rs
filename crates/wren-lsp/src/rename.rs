@@ -36,13 +36,10 @@ pub fn rename(
     uri: &Url,
     source: &str,
 ) -> Option<WorkspaceEdit> {
-    let name = if let Some(def) = index.definition_at(offset) {
-        def.name.clone()
-    } else if let Some(sym_ref) = index.reference_at(offset) {
-        sym_ref.name.clone()
-    } else {
-        return None;
-    };
+    let name = index
+        .definition_at(offset)
+        .map(|def| def.name.clone())
+        .or_else(|| index.reference_at(offset).map(|r| r.name.clone()))?;
 
     let mut edits = Vec::new();
 

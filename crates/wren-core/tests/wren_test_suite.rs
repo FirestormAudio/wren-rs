@@ -362,7 +362,7 @@ fn run_wren_test(path: &str) {
                     i + 1,
                     expected,
                     captured.len(),
-                    &*captured
+                    *captured
                 );
             }
         }

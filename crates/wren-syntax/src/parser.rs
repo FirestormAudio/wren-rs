@@ -764,11 +764,7 @@ impl<'src> Parser<'src> {
         // Parse attributes
         let mut attributes = Vec::new();
         while self.check(TokenType::Hash) {
-            if let Some(attr) = self.parse_attribute() {
-                attributes.push(attr);
-            } else {
-                return None;
-            }
+            attributes.push(self.parse_attribute()?);
             while self.match_token(TokenType::Line) {}
         }
 
