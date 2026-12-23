@@ -15,5 +15,12 @@ libm = "0.2"
 wren-compiler = { workspace = true }
 wren-syntax = { workspace = true }
 
+[dev-dependencies]
+libtest-mimic = "0.8"
+
+[[test]]
+name = "wren_test_suite"
+harness = false # It makes a test of each .wren file
+
 [lints]
 workspace = true
