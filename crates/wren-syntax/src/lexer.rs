@@ -670,6 +670,15 @@ impl<'src> Lexer<'src> {
         self.make_token(token_type)
     }
 
+    /// Whether the next token is a dot, which stays unread.
+    pub(crate) fn next_is_dot(&mut self) -> bool {
+        let (current, line) = (self.current, self.line);
+        self.skip_whitespace();
+        let is_dot = self.peek() == '.' && self.peek_next() != '.';
+        (self.current, self.line) = (current, line);
+        is_dot
+    }
+
     /// Scan the next token from source.
     pub fn scan_token(&mut self) -> Token {
         if let Some(error_token) = self.skip_whitespace() {

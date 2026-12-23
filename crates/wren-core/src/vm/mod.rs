@@ -36,25 +36,30 @@ pub mod opcodes;
 pub mod serialize;
 #[cfg(feature = "debug")]
 pub use self::debug::{
-    BreakpointSpec, Breakpoints, DebugSession, DebugStop, Detach, EvalOutcome, ExceptionFilters,
-    FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope, ThreadInfo, Variable,
+    render_primitive, BreakpointSpec, Breakpoints, DebugHook, DebugSession, DebugStop, Detach,
+    EvalOutcome, ExceptionFilters, FnBreakInput, FrameInfo, FunctionBreakpoints, NewLine,
+    OutputWriter, Pause, Program, Resume, Scope, ThreadInfo, ValueKind, Variable,
 };
 mod trampolines;
 
+pub(crate) use self::trampolines::CSlotApi;
 use self::trampolines::{call_foreign, BoundMethod, BoundMethods, BuiltIn};
 
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::rc::Rc;
 
-use crate::compiler::Compiler;
 use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 use crate::foreign::{
-    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi, WrenType,
+    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, HandleTable,
+    IntoWren, Lent, NewSlots, Out, RawVm, Value as WrenValue, WrenForeign, WrenSlotApi, WrenType,
 };
 use crate::objects::{FinalizerFn, ForeignMethodFn, ObjFunction};
-use crate::value::Value;
+use wren_compiler::Compiler;
+use wren_compiler::Value;
 
 use wren_syntax::modules;
 
@@ -70,7 +75,14 @@ type LoadModuleFn = Option<Box<dyn Fn(&str) -> Option<String>>>;
 // ── Write callback trampoline ──────────────────────────────────────────
 
 /// User-provided write function stored as user data on the C VM.
+///
+/// The first two fields are the C side's `ShimUserData`.
+#[repr(C)]
 struct UserData {
+    finalize_symbol: Cell<c_int>,
+    /// Whether something borrows from the slots and objects of the VM, or it is
+    /// cleaning up an object.
+    lent: Cell<bool>,
     write_fn: Box<dyn Fn(&str)>,
     /// What went wrong since the last [`UserData::take_errors`].
     errors: RefCell<RuntimeError>,
@@ -86,6 +98,16 @@ struct UserData {
     bound_methods: RefCell<BoundMethods>,
     /// Modules that are not the built-in ones, although they have such a name.
     replaced_modules: RefCell<HashSet<String>>,
+    /// Where the classes of foreign types are.
+    classes: RefCell<HashMap<TypeId, ClassVariable>>,
+    handles: Rc<HandleTable>,
+}
+
+/// A module variable. Modules are never freed, and keep the order of variables.
+#[derive(Clone, Copy)]
+struct ClassVariable {
+    module: *mut ffi::ObjModule,
+    index: c_int,
 }
 
 impl UserData {
@@ -121,9 +143,7 @@ unsafe extern "C" fn write_trampoline(vm: *mut ffi::WrenVM, text: *const c_char)
         return;
     }
     let ud = unsafe { &*(user_data as *const UserData) };
-    if let Ok(s) = unsafe { CStr::from_ptr(text) }.to_str() {
-        (ud.write_fn)(s);
-    }
+    (ud.write_fn)(&unsafe { CStr::from_ptr(text) }.to_string_lossy());
 }
 
 unsafe extern "C" fn error_trampoline(
@@ -329,7 +349,7 @@ unsafe fn build_c_function_static(
     c_module: *mut ffi::ObjModule,
     function: &ObjFunction,
     serialized: &SerializedFunction,
-    string_pool: &crate::pools::StringPool,
+    string_pool: &wren_compiler::StringPool,
 ) -> *mut ffi::ObjFn {
     unsafe {
         let c_fn = new_c_function(vm, c_module, function, serialized);
@@ -367,7 +387,7 @@ unsafe fn fill_c_function(
     c_fn: *mut ffi::ObjFn,
     function: &ObjFunction,
     serialized: &SerializedFunction,
-    string_pool: &crate::pools::StringPool,
+    string_pool: &wren_compiler::StringPool,
 ) {
     // Set debug name.
     let name = &function.name;
@@ -375,14 +395,11 @@ unsafe fn fill_c_function(
         ffi::shimSetFunctionName(vm, c_fn, name.as_ptr().cast(), name.len() as c_int);
     }
 
-    // Add constants.
+    // Add constants. The nested functions are in the same order.
+    let mut nested_functions = serialized.nested_functions.iter().peekable();
     for (const_idx, value) in function.constants.iter().enumerate() {
-        let is_nested_fn = serialized
-            .nested_functions
-            .iter()
-            .find(|(idx, _, _)| *idx == const_idx as u16);
-
-        if let Some((_idx, nested_serialized, nested_fn)) = is_nested_fn {
+        let nested = nested_functions.next_if(|(idx, _, _)| usize::from(*idx) == const_idx);
+        if let Some((_, nested_serialized, nested_fn)) = nested {
             unsafe {
                 // Attach the child before filling it in, so that it is reachable.
                 let nested = new_c_function(vm, c_module, nested_fn, nested_serialized);
@@ -434,12 +451,14 @@ unsafe fn fill_c_function(
         }
     }
 
-    // Register per-local debug info keyed by ObjFn* for the debugger.
+    // Register debug info keyed by ObjFn* for the debugger.
     #[cfg(feature = "debug")]
-    {
-        if !serialized.debug_locals.is_empty() {
-            debug::register_debug_info(c_fn as usize, serialized.debug_locals.clone());
-        }
+    if debug::is_attached() {
+        debug::register_debug_info(
+            c_fn as usize,
+            serialized.debug_locals.clone(),
+            serialized.debug_upvalues.clone(),
+        );
     }
 }
 
@@ -448,7 +467,7 @@ unsafe fn add_constant_to_c_fn_static(
     vm: *mut ffi::WrenVM,
     c_fn: *mut ffi::ObjFn,
     value: &Value,
-    string_pool: &crate::pools::StringPool,
+    string_pool: &wren_compiler::StringPool,
 ) {
     match value {
         Value::Number(n) => {
@@ -583,9 +602,9 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
         }
         // The VM would call a null pointer to create an object.
         None => {
-            let message = format!("there is no foreign class '{class}' in module '{module}'");
+            let message = format!("Could not find foreign class '{class}'.");
             let allocate = move |_: &dyn WrenSlotApi| Err(WrenError::Foreign(message.clone()));
-            let allocate = ForeignMethodFn::Closure(std::rc::Rc::new(allocate));
+            let allocate = ForeignMethodFn::Closure(Rc::new(allocate));
             (Some(BoundMethod::Rust(allocate)), None)
         }
     };
@@ -615,7 +634,8 @@ pub struct CWrenVm {
 impl CWrenVm {
     /// Create a new `CWrenVm` with the given write function for `System.print`.
     ///
-    /// The write function receives each piece of text output by the Wren program.
+    /// The write function receives each piece of text output by the Wren program, with
+    /// other characters in place of invalid UTF-8.
     pub fn new(write_fn: impl Fn(&str) + 'static) -> Self {
         Self::new_internal(write_fn, None, None, None, None)
     }
@@ -694,6 +714,8 @@ impl CWrenVm {
             "CWrenVm::new_internal: starting (has_load={has_load}, has_resolve={has_resolve})"
         );
         let user_data = Box::new(UserData {
+            finalize_symbol: Cell::new(-1),
+            lent: Cell::new(false),
             write_fn: Box::new(write_fn),
             errors: RefCell::default(),
             resolve_module_fn: resolve_fn,
@@ -702,6 +724,8 @@ impl CWrenVm {
             class_registry,
             bound_methods: RefCell::default(),
             replaced_modules: RefCell::default(),
+            classes: RefCell::default(),
+            handles: HandleTable::new(),
         });
 
         unsafe {
@@ -742,6 +766,7 @@ impl CWrenVm {
             ffi::wrenInterpret(vm, module.as_ptr(), source.as_ptr());
             log::debug!("CWrenVm::new_internal: core init done");
 
+            user_data.handles.open(vm);
             Self { vm, user_data }
         }
     }
@@ -768,9 +793,39 @@ impl CWrenVm {
         }
     }
 
+    /// The value of a top-level variable, such as a function to call later.
+    ///
+    /// This and calls from Rust use the slots of [`WrenSlotApi`] themselves.
+    pub fn variable(&mut self, module: &str, name: &str) -> WrenResult<WrenValue<'_>> {
+        self.get_variable(module, name, 0)?;
+        Ok(self.result())
+    }
+
+    /// Create a Wren value.
+    pub fn create(&mut self, value: impl IntoWren) -> WrenResult<Handle> {
+        let slot = self.get_slot_count();
+        // SAFETY: the VM is live.
+        let _slots = unsafe { NewSlots::new(self.vm) };
+        self.ensure_slots(slot + 1);
+        // SAFETY: the slot exists, and nothing uses those after it.
+        value.into_wren(unsafe { Out::new(self.vm, slot, slot + 1) })?;
+        Handle::from_slot(self, slot)
+    }
+
+    /// The value in slot 0, which must exist.
+    pub(crate) fn result(&mut self) -> WrenValue<'_> {
+        // SAFETY: as long as the VM is borrowed, nothing can change the slot or
+        // run a garbage collection.
+        unsafe { WrenValue::new(self.vm, ffi::shimSlotValue(self.vm, 0)) }
+    }
+
+    pub(crate) fn raw(&mut self) -> *mut ffi::WrenVM {
+        self.vm
+    }
+
     /// Attach a debugger hook to this VM's thread. Call before `interpret`.
     #[cfg(feature = "debug")]
-    pub fn attach_debugger(&mut self, hook: debug::DebugHook) {
+    pub fn attach_debugger(&mut self, hook: DebugHook) {
         debug::install(hook);
     }
 
@@ -785,7 +840,12 @@ impl CWrenVm {
 
 impl RawVm for CWrenVm {
     fn raw_vm(&self) -> *mut ffi::WrenVM {
+        assert!(!self.user_data.lent.get(), "the VM is in use");
         self.vm
+    }
+
+    fn lend(&self) -> Lent<'_> {
+        Lent::new(Some(&self.user_data.lent))
     }
 }
 
@@ -807,8 +867,53 @@ pub(crate) unsafe fn finish_run(
     Err(user_data.take_errors().into())
 }
 
+/// The table with the handles of `vm`.
+///
+/// # Safety
+/// `vm` must be the live VM of a [`CWrenVm`].
+pub(crate) unsafe fn handle_table<'a>(vm: *mut ffi::WrenVM) -> &'a Rc<HandleTable> {
+    unsafe { &(*(ffi::wrenGetUserData(vm) as *const UserData)).handles }
+}
+
+/// The class for objects that hold a `T`.
+///
+/// # Safety
+/// `vm` must be the live VM of a [`CWrenVm`].
+pub(crate) unsafe fn class_value<T: WrenForeign>(vm: *mut ffi::WrenVM) -> WrenResult<u64> {
+    let user_data = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
+    let known = user_data.classes.borrow().get(&TypeId::of::<T>()).copied();
+    let variable = match known {
+        Some(variable) => variable,
+        None => {
+            let (module, class) = (T::module_name(), T::class_name());
+            let api = CSlotApi { vm };
+            if !api.has_module(module) {
+                return Err(format!("There is no module '{module}'.").into());
+            }
+            if !api.has_variable(module, class) {
+                let message = format!("There is no variable '{class}' in module '{module}'.");
+                return Err(message.into());
+            }
+            let c_module = CString::new(module).unwrap_or_default();
+            // SAFETY: the module and the variable exist.
+            let variable = unsafe {
+                let module = ffi::shimGetOrCreateModule(vm, c_module.as_ptr());
+                let (name, length) = (class.as_ptr().cast(), class.len() as c_int);
+                let index = ffi::shimFindVariable(vm, module, name, length);
+                ClassVariable { module, index }
+            };
+            let mut classes = user_data.classes.borrow_mut();
+            classes.insert(TypeId::of::<T>(), variable);
+            variable
+        }
+    };
+    // SAFETY: the variable exists.
+    Ok(unsafe { ffi::shimModuleVariable(variable.module, variable.index) })
+}
+
 impl Drop for CWrenVm {
     fn drop(&mut self) {
+        self.user_data.handles.close();
         // `user_data` is dropped after this: finalizers run here, and the VM
         // refers to the bound methods.
         unsafe { ffi::wrenFreeVM(self.vm) };

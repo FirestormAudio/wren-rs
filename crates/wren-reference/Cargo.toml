@@ -1,14 +1,19 @@
 [package]
 name = "wren-reference"
-description = "The upstream Wren compiler and VM, to compare wren-core against. Test only."
+description = "The upstream Wren compiler and VM, to compare the VMs against. Test only."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+## Also compares `wren-vm` with a budget and a debugger.
+watched = ["wren-vm/budget", "wren-vm/debugger"]
+
 [dev-dependencies]
 wren-core = { workspace = true }
+wren-vm = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }

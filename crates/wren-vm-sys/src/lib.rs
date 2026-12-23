@@ -289,6 +289,8 @@ extern "C" {
         length: c_int,
     ) -> c_int;
 
+    pub fn shimHasMethodSymbol(vm: *mut WrenVM, signature: *const c_char, length: usize) -> bool;
+
     pub fn shimMakeClosureHandle(vm: *mut WrenVM, func: *mut ObjFn) -> *mut WrenHandle;
 
     pub fn shimRunClosure(vm: *mut WrenVM, func: *mut ObjFn) -> WrenInterpretResult;
@@ -300,13 +302,38 @@ extern "C" {
 
     pub fn shimTypedFinalizer(data: *mut c_void);
     pub fn shimSlotIsTypedClass(vm: *mut WrenVM, slot: c_int) -> bool;
-    pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
     pub fn shimSlotIsMapKey(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn shimCallSlots(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
     pub fn shimHasCallingModule(vm: *mut WrenVM) -> bool;
 
+    pub fn shimSlots(vm: *mut WrenVM) -> *const u64;
+    pub fn shimTruncateSlots(vm: *mut WrenVM, count: c_int);
+
+    pub fn shimSlotValue(vm: *mut WrenVM, slot: c_int) -> u64;
+    pub fn shimSetSlotValue(vm: *mut WrenVM, slot: c_int, value: u64);
+    pub fn shimValueString(value: u64, length: *mut u32) -> *const c_char;
+    pub fn shimValueList(value: u64, elements: *mut *const u64, count: *mut c_int) -> bool;
+    pub fn shimValueMap(
+        value: u64,
+        entries: *mut *const u64,
+        capacity: *mut c_int,
+        count: *mut c_int,
+    ) -> bool;
+    pub fn shimValueIsFunction(value: u64) -> bool;
+    pub fn shimValueTypedForeign(vm: *mut WrenVM, value: u64) -> *mut c_void;
+    pub fn shimNewHandle(vm: *mut WrenVM, value: u64) -> *mut WrenHandle;
+    pub fn shimHandleValue(handle: *mut WrenHandle) -> u64;
+    pub fn shimModuleVariable(module: *mut ObjModule, index: c_int) -> u64;
+
     pub fn shimSetCallForeignFn(
-        func: Option<unsafe extern "C" fn(vm: *mut WrenVM, method: *const c_void)>,
+        func: Option<
+            unsafe extern "C" fn(
+                vm: *mut WrenVM,
+                method: *const c_void,
+                slots: *const u64,
+                count: c_int,
+            ),
+        >,
     );
 
     pub fn shimSetCompileFn(
@@ -342,19 +369,13 @@ extern "C" {
     /// The caller fiber of `fiber` (the fiber suspended waiting on it), or NULL.
     /// Read-only; valid only while the VM is parked.
     pub fn shimDebugFiberCaller(fiber: *mut ObjFiber) -> *mut ObjFiber;
-    pub fn shimDebugCurrentLine(fiber: *mut ObjFiber) -> c_int;
     pub fn shimDebugFrameCount(fiber: *mut ObjFiber) -> c_int;
-    pub fn shimDebugFrameLine(fiber: *mut ObjFiber, index: c_int) -> c_int;
+    /// Line of the instruction at a byte offset of a frame's function, or -1.
+    pub fn shimDebugFrameLineAt(fiber: *mut ObjFiber, index: c_int, offset: c_int) -> c_int;
     pub fn shimDebugFrameName(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
     pub fn shimDebugFrameModule(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
     pub fn shimDebugFrameFn(fiber: *mut ObjFiber, index: c_int) -> *const c_void;
     pub fn shimDebugFrameIp(fiber: *mut ObjFiber, index: c_int) -> c_int;
-    pub fn shimDebugRenderSlot(
-        vm: *mut WrenVM,
-        fiber: *mut ObjFiber,
-        index: c_int,
-        slot: c_int,
-    ) -> *const c_char;
     /// Render an arbitrary Wren Value (opaque u64 handle) to a C string.
     /// The handle is valid only while the VM is parked; Rust must not
     /// dereference it. Result is a pointer into a thread-local C buffer.
@@ -362,6 +383,8 @@ extern "C" {
     /// Read the raw Value (opaque u64 handle) from frame `index`'s local
     /// slot `slot`. Returns NULL_VAL (NaN-tagged null) if out of bounds.
     pub fn shimDebugSlotValue(fiber: *mut ObjFiber, index: c_int, slot: c_int) -> u64;
+    /// Value of a variable of an outer function that a frame's function uses.
+    pub fn shimDebugUpvalue(fiber: *mut ObjFiber, index: c_int, upvalue: c_int) -> u64;
     /// Classify a value: 0=leaf, 1=list, 2=map, 3=instance.
     pub fn shimDebugValueKind(vm: *mut WrenVM, value: u64) -> c_int;
     /// Number of elements in a list value.

@@ -55,6 +55,13 @@ pub use wren_core::*;
 // Re-export proc macros
 pub use wren_macros::{wren, wren_methods, WrenForeign};
 
+// The values of scripts, not the constants of the compiler.
+pub use std::cell::{Ref, RefMut};
+pub use wren_core::foreign::{List, Map, Mismatch, Out, Value};
+
+// The same name as in `wren-vm`.
+pub use wren_core::WrenError as Error;
+
 // Re-export the C-backend VM as the primary VM type
 pub use wren_core::vm::CWrenVm as WrenVm;
 
@@ -72,11 +79,11 @@ mod readmes {
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use crate::foreign::{
-        ForeignClassMethods, ForeignClassRegistry, ForeignMethodRegistry, FromSlot, ToSlot,
-        TypedSlot, WrenForeign, WrenSlotApi, WrenType,
+        ForeignClassMethods, ForeignClassRegistry, ForeignMethodRegistry, FromSlot, FromWren,
+        Function, Handle, IntoWren, List, Map, Mismatch, Out, ToSlot, TypedSlot, Value,
+        WrenForeign, WrenSlotApi, WrenType,
     };
     pub use crate::objects::ForeignMethodFn;
-    pub use crate::value::Value;
-    pub use crate::{WrenError, WrenResult, WrenVm};
+    pub use crate::{Error, Ref, RefMut, WrenError, WrenResult, WrenVm};
     pub use wren_macros::{wren, wren_methods, WrenForeign};
 }

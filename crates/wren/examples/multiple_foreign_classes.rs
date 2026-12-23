@@ -128,7 +128,7 @@ fn main() {
         System.print("Origin: (%(p.x), %(p.y))")
         p.translate(3, 4)
         System.print("After translate(3, 4): (%(p.x), %(p.y))")
-        System.print("Distance to origin: %(p.distanceTo(0, 0))")
+        System.print("Distance to origin: %(p.distance_to(0, 0))")
 
         // --- Timer ---
         System.print("\n=== Timer ===")

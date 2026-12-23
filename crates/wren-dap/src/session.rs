@@ -6,11 +6,12 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use wren_core::modules;
 use wren_core::vm::{
-    Breakpoints, CWrenVm, DebugSession, Detach, ExceptionFilters, FunctionBreakpoints, Pause,
+    Breakpoints, DebugSession, Detach, ExceptionFilters, FunctionBreakpoints, Pause,
 };
 
 use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
+use crate::VmKind;
 
 /// The name of the module in the file at `path`. Programs and breakpoints both
 /// get theirs from here, so that they match.
@@ -29,7 +30,7 @@ fn source_path(module: &str) -> Option<String> {
 
 /// Commands the reader thread forwards to the driver.
 pub enum DriverCommand {
-    Launch { program: String },
+    Launch { program: String, vm: VmKind },
     Continue { request: Value },
     Threads { request: Value },
     StackTrace { request: Value },
@@ -81,8 +82,8 @@ pub fn spawn_driver(ctx: DriverContext) -> Sender<DriverCommand> {
         // the detached VM thread, not on channel close.
         while let Ok(cmd) = rx.recv() {
             match cmd {
-                DriverCommand::Launch { program } => {
-                    session = Some(launch(&ctx, &program));
+                DriverCommand::Launch { program, vm } => {
+                    session = Some(launch(&ctx, &program, vm));
                     run_until_stop(&writer, &seq, session.as_ref().unwrap());
                 }
                 DriverCommand::Continue { request } => {
@@ -255,7 +256,7 @@ pub fn spawn_driver(ctx: DriverContext) -> Sender<DriverCommand> {
 }
 
 /// Spawn the VM thread for `program` and return the controller session.
-fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
+fn launch(ctx: &DriverContext, program: &str, vm: VmKind) -> DebugSession {
     let DriverContext {
         writer,
         seq,
@@ -293,8 +294,7 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
                 ),
             );
         };
-        let mut vm = CWrenVm::with_files(write_fn, &module);
-        vm.attach_debugger(hook);
+        let mut vm = vm.create(write_fn, &module, hook);
         // Runtime errors show up as stops, but nothing else reports these.
         if let Err(error) = vm.interpret(&module, &source) {
             write(
@@ -306,7 +306,6 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
                 ),
             );
         }
-        vm.detach_debugger();
     });
 
     session
@@ -352,6 +351,15 @@ fn run_until_stop(writer: &Writer, seq: &Arc<Seq>, session: &DebugSession) {
                 return;
             }
         }
+    }
+}
+
+/// Read the `vm` field from a `launch` request's arguments, if there is one.
+pub fn launch_vm(request: &Value) -> Result<Option<VmKind>, String> {
+    match &request["arguments"]["vm"] {
+        Value::Null => Ok(None),
+        Value::String(name) => name.parse().map(Some),
+        _ => Err("'vm' must be a string".to_string()),
     }
 }
 

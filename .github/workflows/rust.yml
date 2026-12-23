@@ -89,7 +89,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # A target without std, so that using it by accident is an error.
       - run: >
-          cargo check -p wren-syntax -p wren-analyzer --no-default-features
+          cargo check -p wren-syntax -p wren-analyzer -p wren-compiler -p wren-vm
+          --no-default-features
+          --target thumbv7em-none-eabihf
+      - run: >
+          cargo check -p wren-vm --features budget,debugger
           --target thumbv7em-none-eabihf
 
   wren-tests:
@@ -105,6 +109,29 @@ jobs:
       - name: Run .wren test suite
         run: cargo test -p wren-core --test wren_test_suite
 
+  wren-vm-features:
+    name: wren-vm (${{ matrix.features || 'default features' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # With the first two, there is a second interpreter loop. The other crates in
+        # the workspace turn some of these on, so test this one on its own.
+        features: ["", budget, debugger, "budget,debugger,std"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p wren-vm --all-targets --features "${{ matrix.features }}" -- -D warnings
+      - run: cargo test -p wren-vm --features "${{ matrix.features }}"
+      - run: cargo test -p wren-vm --no-default-features --features "${{ matrix.features }}"
+      - run: cargo test -p wren-reference --features watched
+        if: matrix.features == 'budget,debugger,std'
+
   c-asserts:
     name: C assertions
     runs-on: ubuntu-latest
@@ -117,7 +144,7 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p wren-core --features debug --tests
+      - run: cargo test -p wren-core -p wren --features wren-core/debug --tests
 
   address-sanitizer:
     name: AddressSanitizer
@@ -133,7 +160,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The explicit target keeps build scripts and macros uninstrumented.
       - run: >
-          cargo test -p wren-core --features debug --tests
+          cargo test -p wren-core -p wren --features wren-core/debug --tests
           --target x86_64-unknown-linux-gnu
 
   vscode:

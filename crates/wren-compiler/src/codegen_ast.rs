@@ -1,0 +1,298 @@
+//! AST → Bytecode code generation pass.
+//!
+//! This module implements the second half of the two-pass compilation pipeline.
+//! Phase 1 (parsing) is handled by `wren-syntax` which produces an AST.
+//! Phase 2 (codegen) walks the AST and emits `Instruction`s, `Value` constants,
+//! and source-span mappings — the same output format as the old single-pass compiler.
+//!
+//! The codegen reuses all existing `Compiler` infrastructure: `emit_instruction`,
+//! `make_constant`, `emit_jump`/`patch_jump`, `begin_scope`/`end_scope`,
+//! `push_scope`/`pop_scope`, `resolve_nonmodule`, `call_method`, etc.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use wren_syntax::ast::*;
+use wren_syntax::span::Span;
+
+use crate::Instruction;
+
+use super::types::*;
+use super::Compiler;
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+impl Compiler<'_> {
+    /// Emit an instruction with an AST span.
+    ///
+    /// Also sets `current_span` so that subsequent instructions emitted by
+    /// shared helpers (e.g. `call_method`, `end_scope`) inherit the same span.
+    pub(crate) fn emit_at(&mut self, instruction: Instruction, span: Span) {
+        self.current_span = span;
+        self.emit_instruction(instruction);
+    }
+
+    // ─── Module / Definitions ─────────────────────────────────────────
+
+    /// Top-level entry: compile a parsed [`Module`] into bytecode.
+    pub(crate) fn compile_module_ast(&mut self, module: &Module) {
+        for def in &module.definitions {
+            self.compile_definition_ast(def);
+        }
+    }
+
+    /// Report module variables that are used but not defined anywhere.
+    pub(crate) fn check_undefined_variables(&mut self) {
+        if !self.had_error {
+            let undefined_vars: Vec<_> = self
+                .module_variables
+                .iter()
+                .filter_map(|var| Some((var.name.clone(), var.first_use?)))
+                .collect();
+            for (name, use_span) in undefined_vars {
+                self.error_at_span(
+                    use_span,
+                    &format!("Variable '{name}' is used but not defined."),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn compile_definition_ast(&mut self, def: &Definition) {
+        match &def.kind {
+            DefinitionKind::Class(class) => {
+                self.compile_class_ast(class, &def.attributes);
+            }
+            DefinitionKind::Variable(var) => {
+                self.compile_var_decl_ast(var);
+            }
+            DefinitionKind::Import(import) => {
+                self.compile_import_ast(import);
+            }
+            DefinitionKind::Statement(stmt) => {
+                self.compile_stmt_ast(stmt);
+            }
+        }
+    }
+
+    // ─── Variable Declaration ─────────────────────────────────────────
+
+    fn compile_var_decl_ast(&mut self, var: &VarDecl) {
+        let span = var.name_span;
+
+        if var.name.len() > 64 {
+            self.error_at_span(span, "Variable name cannot be longer than 64 characters.");
+        }
+
+        // Compile initializer (or Null)
+        if let Some(ref init) = var.initializer {
+            self.compile_expr_ast(init);
+        } else {
+            self.emit_at(Instruction::Null, span);
+        }
+
+        // Define variable
+        if self.scope_depth < 0 {
+            // Module-level
+            if let Some(index) = self.define_module_variable(&var.name, span) {
+                self.emit_at(Instruction::StoreModuleVar(index), var.span);
+                self.emit_at(Instruction::Pop, var.span);
+            }
+        } else {
+            // Local
+            self.add_local(var.name.clone());
+        }
+    }
+
+    // ─── Import ───────────────────────────────────────────────────────
+
+    fn compile_import_ast(&mut self, import: &ImportStmt) {
+        let span = import.module_span;
+
+        // Module name string constant
+        let module_value = self.vm.new_string(&import.module_name);
+        let module_const = self.make_constant(module_value);
+        self.emit_at(Instruction::ImportModule(module_const), span);
+        self.emit_at(Instruction::Pop, span);
+
+        // Import variables
+        for var in &import.variables {
+            let var_span = var.name_span;
+
+            let source_value = self.vm.new_string(&var.name);
+            let source_const = self.make_constant(source_value);
+            self.emit_at(Instruction::ImportVariable(source_const), var.span);
+
+            let dest_name = var.alias.as_deref().unwrap_or(&var.name);
+
+            if self.scope_depth < 0 {
+                if let Some(index) = self.define_module_variable(dest_name, var_span) {
+                    self.emit_at(Instruction::StoreModuleVar(index), var.span);
+                    self.emit_at(Instruction::Pop, var.span);
+                }
+            } else {
+                self.add_local(dest_name.to_string());
+            }
+        }
+    }
+
+    // ─── Statements ───────────────────────────────────────────────────
+
+    fn compile_stmt_ast(&mut self, stmt: &Stmt) {
+        let span = stmt.span;
+
+        match &stmt.kind {
+            StmtKind::Expression(expr) => {
+                self.compile_expr_ast(expr);
+                self.emit_at(Instruction::Pop, span);
+            }
+            StmtKind::If { .. } => self.compile_if_ast(stmt),
+            StmtKind::While { condition, body } => {
+                self.start_loop();
+
+                self.compile_expr_ast(condition);
+                self.test_exit_loop();
+
+                self.compile_stmt_ast(body);
+                self.current_span = body.span;
+                self.end_loop(body.span);
+            }
+            StmtKind::For {
+                variable,
+                variable_span,
+                sequence,
+                body,
+            } => {
+                self.compile_for_ast(variable, variable_span, sequence, body);
+            }
+            StmtKind::Return(expr) => {
+                let in_initializer = self.is_initializer();
+
+                if let Some(return_expr) = expr {
+                    if in_initializer {
+                        self.error_at_span(span, "A constructor cannot return a value");
+                    }
+                    self.compile_expr_ast(return_expr);
+                } else if in_initializer {
+                    self.emit_at(Instruction::LoadLocal(0), span);
+                } else {
+                    self.emit_at(Instruction::Null, span);
+                }
+                self.emit_at(Instruction::Return, span);
+            }
+            StmtKind::Break => {
+                if self.current_loop.is_none() {
+                    self.error_at_span(span, "Cannot use 'break' outside of a loop");
+                    return;
+                }
+                let scope_depth = self.current_loop.as_ref().unwrap().scope_depth;
+                self.current_span = span;
+                self.discard_locals(scope_depth + 1);
+                let jump = self.emit_jump(Instruction::Jump(0), span);
+                if let Some(ref mut loop_info) = self.current_loop {
+                    loop_info.breaks.push(jump);
+                }
+            }
+            StmtKind::Continue => {
+                if self.current_loop.is_none() {
+                    self.error_at_span(span, "Cannot use 'continue' outside of a loop");
+                    return;
+                }
+                let (scope_depth, loop_start) = {
+                    let l = self.current_loop.as_ref().unwrap();
+                    (l.scope_depth, l.start)
+                };
+                self.current_span = span;
+                self.discard_locals(scope_depth + 1);
+                if !self.code.push_loop(loop_start, span) {
+                    self.error_jump_too_far(span);
+                }
+            }
+            StmtKind::Block(definitions) => {
+                self.begin_scope();
+                for def in definitions {
+                    self.compile_definition_ast(def);
+                }
+                self.current_span = span;
+                self.end_scope();
+            }
+            StmtKind::VarDecl(var) => {
+                self.compile_var_decl_ast(var);
+            }
+        }
+    }
+
+    /// Compiles `else if` in a loop, as there can be many.
+    fn compile_if_ast(&mut self, mut stmt: &Stmt) {
+        let end = stmt.span;
+        let mut end_jumps = Vec::new();
+        while let StmtKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } = &stmt.kind
+        {
+            self.compile_expr_ast(condition);
+            let else_jump = self.emit_jump(Instruction::JumpIf(0), condition.span);
+            self.compile_stmt_ast(then_branch);
+            if else_branch.is_some() {
+                end_jumps.push(self.emit_jump(Instruction::Jump(0), then_branch.span));
+            }
+            self.patch_jump(else_jump, then_branch.span);
+
+            let Some(next) = else_branch else { break };
+            stmt = next;
+            if !matches!(stmt.kind, StmtKind::If { .. }) {
+                self.compile_stmt_ast(stmt);
+            }
+        }
+        for jump in end_jumps.into_iter().rev() {
+            self.patch_jump(jump, end);
+        }
+    }
+
+    /// For-loop desugaring (matches existing compiler behavior exactly).
+    fn compile_for_ast(&mut self, var_name: &str, _var_span: &Span, sequence: &Expr, body: &Stmt) {
+        let span = sequence.span;
+
+        self.begin_scope();
+
+        // var seq_ = <sequence>
+        self.compile_expr_ast(sequence);
+        let seq_index = LocalIndex(self.locals.len());
+        self.add_local(String::from("seq "));
+        let seq_slot = seq_index.to_stack_slot(self.in_function);
+
+        // var iter_ = null
+        self.emit_at(Instruction::Null, span);
+        let iter_index = LocalIndex(self.locals.len());
+        self.add_local(String::from("iter "));
+        let iter_slot = iter_index.to_stack_slot(self.in_function);
+
+        // while (iter_ = seq_.iterate(iter_))
+        self.start_loop();
+
+        self.emit_at(Instruction::LoadLocal(seq_slot.as_u8()), span);
+        self.emit_at(Instruction::LoadLocal(iter_slot.as_u8()), span);
+        self.call_method(1, "iterate(_)");
+        self.emit_at(Instruction::StoreLocal(iter_slot.as_u8()), span);
+        self.test_exit_loop();
+
+        // var <variable> = seq_.iteratorValue(iter_)
+        self.emit_at(Instruction::LoadLocal(seq_slot.as_u8()), span);
+        self.emit_at(Instruction::LoadLocal(iter_slot.as_u8()), span);
+        self.call_method(1, "iteratorValue(_)");
+
+        self.begin_scope();
+        self.add_local(var_name.to_string());
+
+        // body
+        self.compile_stmt_ast(body);
+
+        self.current_span = body.span;
+        self.end_scope();
+        self.end_loop(body.span);
+        self.end_scope();
+    }
+}

@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use wren_syntax::ast::Diagnostic;
+pub use wren_compiler::CompileError;
 
 /// Anything that can go wrong when using Wren from Rust.
 #[derive(Debug, Clone)]
@@ -17,24 +17,6 @@ pub enum WrenError {
     InvalidModuleName(String),
 }
 
-/// Why a module does not compile.
-#[derive(Debug, Clone)]
-pub struct CompileError {
-    /// The module's name.
-    pub module: String,
-    /// The module's source code, which the diagnostics refer to.
-    pub source: String,
-    /// What is wrong, and where.
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-impl CompileError {
-    /// The 1-based line on which `diagnostic` starts.
-    pub fn line(&self, diagnostic: &Diagnostic) -> usize {
-        diagnostic.span.start_line_col(&self.source).0
-    }
-}
-
 /// An error that no fiber caught.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeError {
@@ -42,6 +24,9 @@ pub struct RuntimeError {
     pub message: String,
     /// The calls that led to the error, innermost first.
     pub trace: Vec<StackFrame>,
+    /// How many calls are missing in the middle of the trace. The C VM leaves none
+    /// out.
+    pub omitted: usize,
     /// Errors in modules that failed to compile while the script was running,
     /// which is the usual cause when an import fails.
     pub compile_errors: Vec<CompileError>,
@@ -64,26 +49,9 @@ impl fmt::Display for WrenError {
         match self {
             Self::Compile(error) => error.fmt(f),
             Self::Runtime(error) => error.fmt(f),
-            Self::Foreign(message) => write!(f, "Foreign error: {message}"),
+            Self::Foreign(message) => f.write_str(message),
             Self::InvalidModuleName(name) => write!(f, "Invalid module name: {name:?}"),
         }
-    }
-}
-
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
-            if index > 0 {
-                writeln!(f)?;
-            }
-            let line = self.line(diagnostic);
-            write!(
-                f,
-                "[{} line {line}] Error: {}",
-                self.module, diagnostic.message
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -93,7 +61,10 @@ impl fmt::Display for RuntimeError {
             writeln!(f, "{error}")?;
         }
         f.write_str(&self.message)?;
-        for frame in &self.trace {
+        for (index, frame) in self.trace.iter().enumerate() {
+            if self.omitted > 0 && index == self.trace.len() / 2 {
+                write!(f, "\n... {} more calls", self.omitted)?;
+            }
             write!(f, "\n{frame}")?;
         }
         Ok(())
@@ -112,7 +83,6 @@ impl fmt::Display for StackFrame {
 }
 
 impl std::error::Error for WrenError {}
-impl std::error::Error for CompileError {}
 impl std::error::Error for RuntimeError {}
 
 /// Result type for Wren operations

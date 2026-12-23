@@ -1,6 +1,6 @@
 # Wren
 
-**A Rust compiler frontend, embedding API, and language toolchain for the [Wren](http://wren.io/) scripting language.**
+**A compiler, embedding APIs, and tools for the [Wren](http://wren.io/) scripting language, in Rust.**
 
 [![CI](https://github.com/FirestormAudio/wren-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/FirestormAudio/wren-rs/actions/workflows/rust.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -43,10 +43,10 @@ while (!adjectives.isDone) System.print(adjectives.call())
 * **Wren is embeddable.** Wren is intended for embedding in applications.
     It has no dependencies and a small standard library.
 
-> **Note:** This project does **not** contain a Rust reimplementation of the VM.
-> Wren source is compiled to bytecode by a Rust-written frontend, which is then
-> passed to the upstream C VM from [wren-lang/wren](https://github.com/wren-lang/wren)
-> (bundled as a static library via FFI) for execution.
+> **Note:** The compiler is written in Rust. Its bytecode runs on the C VM of
+> [wren-lang/wren](https://github.com/wren-lang/wren), which is included and is the
+> default. [`wren-vm`](crates/wren-vm) is an experimental second VM, in Rust without
+> unsafe code. Programs have to choose it.
 
 ## Crate Overview
 
@@ -54,12 +54,14 @@ This workspace contains these crates:
 
 | Crate | Description |
 |---|---|
+| [`wren-vm`](crates/wren-vm) | Experimental VM in Rust without unsafe code, with its own embedding API. Can limit the memory and run time of scripts, and works without `std` |
+| [`wren-compiler`](crates/wren-compiler) | Compiles Wren to bytecode, for both VMs — `no_std` compatible |
 | [`wren-core`](crates/wren-core) | The compiler, and safe access to the C VM: running code, foreign classes, slots, debugging |
 | [`wren-vm-sys`](crates/wren-vm-sys) | The upstream C VM from `ext/wren` with raw bindings, compiled at build time |
 | [`wren-syntax`](crates/wren-syntax) | Standalone Wren lexer, parser, and AST — `no_std` compatible, no runtime dependency |
 | [`wren-analyzer`](crates/wren-analyzer) | Static analyzer and linter; produces a symbol index and diagnostics from the AST |
 | [`wren-lsp`](crates/wren-lsp) | Full Language Server Protocol server (completions, go-to-definition, rename, formatting, and more) |
-| [`wren-dap`](crates/wren-dap) | Debug Adapter Protocol server — line breakpoints, call-stack inspection, stepping, and local-variable views over stdio |
+| [`wren-dap`](crates/wren-dap) | Debug Adapter Protocol server — line breakpoints, call-stack inspection, stepping, and local-variable views over stdio, with either VM |
 | [`wren-cli`](crates/wren-cli) | Command-line interpreter (`wren` binary) for running `.wren` scripts |
 | [`wren-macros`](crates/wren-macros) | Proc-macro helpers — `#[derive(WrenForeign)]`, `#[wren_methods]` |
 | [`wren`](crates/wren) | High-level Rust embedding API (facade over `wren-core` + `wren-macros`) |
@@ -87,6 +89,9 @@ cargo run --bin wren --release -- examples/classes.wren
 
 # Run the game of life demo
 cargo run --bin wren --release -- examples/game_of_life.wren
+
+# Use the VM in Rust
+cargo run --bin wren --release -- --vm rust examples/classes.wren
 ```
 
 ### Embedding in Rust

@@ -5,11 +5,12 @@
 //! ## Usage
 //!
 //! ```text
-//! wren <script.wren>
+//! wren [--vm c|rust] [script.wren]
 //! ```
 //!
 //! The CLI reads the given `.wren` file, compiles it with the Rust frontend,
-//! and executes the resulting bytecode on the C Wren VM.
+//! and executes the resulting bytecode on the C Wren VM, or on the one in Rust.
+//! Without a file, it starts an interactive session.
 //!
 //! ## Module loading
 //!
@@ -20,34 +21,34 @@ use std::env;
 use std::fs;
 use std::process;
 
-#[cfg(feature = "inspect")]
-use wren_cli::parse_inspect;
-use wren_core::vm::CWrenVm;
+use wren_cli::{Options, USAGE};
 use wren_core::{modules, WrenError};
 
 mod diagnostics;
 mod repl;
+mod vm;
 
 fn main() {
     env_logger::init();
 
     let args: Vec<String> = env::args().collect();
 
-    // No arguments → launch interactive REPL.
-    if args.len() < 2 {
-        repl::Repl::new().run();
+    let options = Options::parse(&args).unwrap_or_else(|error| {
+        eprint!("wren: {error}\n\n{USAGE}");
+        process::exit(64); // EX_USAGE
+    });
+    if options.help {
+        print!("{USAGE}");
         return;
     }
 
     #[cfg(feature = "inspect")]
-    if let Some(port) = parse_inspect(&args) {
-        // The script path is the first non-flag argument.
-        let script = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned();
-        match script {
+    if let Some(port) = options.inspect {
+        match options.script {
             Some(path) => {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
                 println!("wren: waiting for debugger on {addr}");
-                if let Err(e) = wren_dap::server::serve_tcp(addr, path) {
+                if let Err(e) = wren_dap::server::serve_tcp(addr, path, options.vm.into()) {
                     eprintln!("wren: inspect server error: {e}");
                     process::exit(70);
                 }
@@ -60,7 +61,10 @@ fn main() {
         }
     }
 
-    let file_path = &args[1];
+    let Some(file_path) = &options.script else {
+        repl::Repl::new(options.vm).run();
+        return;
+    };
 
     // Read the script file
     let source = match fs::read(file_path) {
@@ -72,7 +76,7 @@ fn main() {
     };
 
     let module_name = modules::module_name(file_path);
-    let mut vm = CWrenVm::with_files(|text| print!("{text}"), &module_name);
+    let mut vm = vm::create(options.vm, |text| print!("{text}"), &module_name);
 
     match vm.interpret(&module_name, &source) {
         Ok(()) => process::exit(0),

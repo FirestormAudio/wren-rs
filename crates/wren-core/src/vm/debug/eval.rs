@@ -1,18 +1,13 @@
 //! Evaluates expressions that are entered in the debugger. They can read values
 //! but not call methods, since the VM is in the middle of running the program.
 
-use std::os::raw::c_int;
-
-use super::super::ffi::{self, ObjFiber, WrenVM};
-use super::hook::DebugHook;
-use super::info::{class_fields, DEBUG_INFO};
-use super::inspect::{cstr, value_ref};
+use super::inspect::Stop;
+use super::program::{render_primitive, Program, ValueKind};
 use super::session::EvalOutcome;
 
-/// An evaluated value: either a live VM value handle, or a computed primitive.
-/// Handles are opaque u64s valid only while the VM is parked at a breakpoint.
-pub(super) enum EvalValue {
-    Handle(u64),
+/// An evaluated value: either one of the program, or a computed primitive.
+pub(super) enum EvalValue<V> {
+    Handle(V),
     Num(f64),
     Bool(bool),
     Str(String),
@@ -32,29 +27,21 @@ pub(super) enum Prim {
     Null,
 }
 
-/// Extract a primitive from any `EvalValue`. For `Handle` variants the value
-/// is inspected via the C shims; non-primitive handles return an error.
-/// This must only be called while the VM is parked (handles are valid).
-pub(super) fn to_prim(value: EvalValue) -> Result<Prim, String> {
-    match value {
-        EvalValue::Num(n) => Ok(Prim::Num(n)),
-        EvalValue::Bool(b) => Ok(Prim::Bool(b)),
-        EvalValue::Str(s) => Ok(Prim::Str(s)),
-        EvalValue::Null => Ok(Prim::Null),
-        EvalValue::Handle(h) => unsafe {
-            if ffi::shimDebugValueIsNull(h) != 0 {
-                Ok(Prim::Null)
-            } else if ffi::shimDebugValueIsNum(h) != 0 {
-                Ok(Prim::Num(ffi::shimDebugValueAsNum(h)))
-            } else if ffi::shimDebugValueIsBool(h) != 0 {
-                Ok(Prim::Bool(ffi::shimDebugValueAsBool(h) != 0))
-            } else if ffi::shimDebugValueIsString(h) != 0 {
-                Ok(Prim::Str(cstr(ffi::shimDebugValueAsCStr(h))))
-            } else {
-                Err("operand is not a primitive value".to_string())
-            }
+/// Extract a primitive from any `EvalValue`. Other values return an error.
+pub(super) fn to_prim<P: Program>(program: &P, value: EvalValue<P::Value>) -> Result<Prim, String> {
+    Ok(match value {
+        EvalValue::Num(n) => Prim::Num(n),
+        EvalValue::Bool(b) => Prim::Bool(b),
+        EvalValue::Str(s) => Prim::Str(s),
+        EvalValue::Null => Prim::Null,
+        EvalValue::Handle(value) => match program.kind(value) {
+            ValueKind::Null => Prim::Null,
+            ValueKind::Num(n) => Prim::Num(n),
+            ValueKind::Bool(b) => Prim::Bool(b),
+            ValueKind::String(s) => Prim::Str(s),
+            _ => return Err("operand is not a primitive value".to_string()),
         },
-    }
+    })
 }
 
 /// Wren truthiness: only `false` and `null` are falsey.
@@ -63,7 +50,7 @@ pub(super) fn truthy(p: &Prim) -> bool {
 }
 
 /// Convert a `Prim` back to an `EvalValue`.
-pub(super) fn prim_to_eval(p: Prim) -> EvalValue {
+pub(super) fn prim_to_eval<V>(p: Prim) -> EvalValue<V> {
     match p {
         Prim::Num(n) => EvalValue::Num(n),
         Prim::Bool(b) => EvalValue::Bool(b),
@@ -73,11 +60,11 @@ pub(super) fn prim_to_eval(p: Prim) -> EvalValue {
 }
 
 /// Evaluate a binary operation on two primitive operands.
-pub(super) fn eval_binary(
+pub(super) fn eval_binary<V>(
     op: wren_syntax::ast::BinaryOp,
     l: Prim,
     r: Prim,
-) -> Result<EvalValue, String> {
+) -> Result<EvalValue<V>, String> {
     use wren_syntax::ast::BinaryOp as B;
     match op {
         // Arithmetic — numbers only; Add also concatenates two strings.
@@ -149,48 +136,43 @@ pub(super) fn eval_binary(
     }
 }
 
-/// Parse `expr`, walk the AST path nodes (no operators), then render.
-/// Two-phase: `eval_node` is pure (no hook), `render_eval` mutates hook.
-pub(super) fn eval_expression(
-    vm: *mut WrenVM,
-    fiber: *mut ObjFiber,
-    hook: &mut DebugHook,
-    frame_index: i32,
+/// Evaluate an expression that was entered for a frame.
+pub(super) fn eval_expression<P: Program>(
+    stop: &mut Stop<'_, P>,
+    frame: P::Frame,
     expr: &str,
 ) -> Result<EvalOutcome, String> {
     let ast = parse_expression(expr)?;
-    let value = eval_node(vm, fiber, frame_index, &ast)?;
-    Ok(render_eval(vm, hook, value))
+    let value = eval_node(stop.program, frame, &ast)?;
+    Ok(EvalOutcome {
+        result: eval_value_to_string(stop.program, &value),
+        var_ref: match value {
+            EvalValue::Handle(value) => stop.value_ref(value),
+            _ => 0,
+        },
+    })
 }
 
 /// Walk an expression AST node and return an `EvalValue`.
-/// Must NOT touch `hook` — all reads go through shims or thread-local tables.
-pub(super) fn eval_node(
-    vm: *mut WrenVM,
-    fiber: *mut ObjFiber,
-    frame_index: i32,
+pub(super) fn eval_node<P: Program>(
+    program: &P,
+    frame: P::Frame,
     node: &wren_syntax::ast::Expr,
-) -> Result<EvalValue, String> {
+) -> Result<EvalValue<P::Value>, String> {
     use wren_syntax::ast::{ExprKind as K, UnaryOp};
     match &node.kind {
         K::Number(n) => Ok(EvalValue::Num(*n)),
         K::Bool(b) => Ok(EvalValue::Bool(*b)),
         K::Null => Ok(EvalValue::Null),
         K::String(bytes) => Ok(EvalValue::Str(String::from_utf8_lossy(bytes).into_owned())),
-        K::Grouping(inner) => eval_node(vm, fiber, frame_index, inner),
-        K::Variable(name) => resolve_variable(vm, fiber, frame_index, name)
+        K::Grouping(inner) => eval_node(program, frame, inner),
+        K::Variable(name) => resolve_variable(program, frame, name)
             .map(EvalValue::Handle)
             .ok_or_else(|| format!("unknown variable '{name}'")),
-        K::This => receiver_handle(fiber, frame_index)
+        K::This => Ok(EvalValue::Handle(program.receiver(frame))),
+        K::Field(name) => find_field(program, program.receiver(frame), name)
             .map(EvalValue::Handle)
-            .ok_or_else(|| "no receiver in this frame".to_string()),
-        K::Field(name) => {
-            let recv = receiver_handle(fiber, frame_index)
-                .ok_or_else(|| "no receiver in this frame".to_string())?;
-            find_field(vm, recv, name)
-                .map(EvalValue::Handle)
-                .ok_or_else(|| format!("no field '{name}'"))
-        }
+            .ok_or_else(|| format!("no field '{name}'")),
         K::DotCall {
             receiver,
             method,
@@ -198,21 +180,21 @@ pub(super) fn eval_node(
             block_arg: None,
             ..
         } => {
-            let recv = expect_handle(eval_node(vm, fiber, frame_index, receiver)?)?;
+            let recv = expect_handle(eval_node(program, frame, receiver)?)?;
             // Property access: look up the instance field `_<method>`.
             let field = format!("_{method}");
-            find_field(vm, recv, &field)
+            find_field(program, recv, &field)
                 .map(EvalValue::Handle)
                 .ok_or_else(|| format!("no field '{method}'"))
         }
         K::DotCall { .. } => Err("method calls are not supported in evaluate".to_string()),
         K::Subscript { receiver, args } if args.len() == 1 => {
-            let recv = expect_handle(eval_node(vm, fiber, frame_index, receiver)?)?;
-            let index = eval_node(vm, fiber, frame_index, &args[0])?;
-            index_value(vm, recv, index)
+            let recv = expect_handle(eval_node(program, frame, receiver)?)?;
+            let index = eval_node(program, frame, &args[0])?;
+            index_value(program, recv, index)
         }
         K::Unary { op, operand, .. } => {
-            let v = to_prim(eval_node(vm, fiber, frame_index, operand)?)?;
+            let v = to_prim(program, eval_node(program, frame, operand)?)?;
             match op {
                 UnaryOp::Negate => match v {
                     Prim::Num(n) => Ok(EvalValue::Num(-n)),
@@ -223,242 +205,150 @@ pub(super) fn eval_node(
             }
         }
         K::LogicalAnd { left, right } => {
-            let l = to_prim(eval_node(vm, fiber, frame_index, left)?)?;
+            let l = to_prim(program, eval_node(program, frame, left)?)?;
             if !truthy(&l) {
                 Ok(prim_to_eval(l))
             } else {
-                eval_node(vm, fiber, frame_index, right)
+                eval_node(program, frame, right)
             }
         }
         K::LogicalOr { left, right } => {
-            let l = to_prim(eval_node(vm, fiber, frame_index, left)?)?;
+            let l = to_prim(program, eval_node(program, frame, left)?)?;
             if truthy(&l) {
                 Ok(prim_to_eval(l))
             } else {
-                eval_node(vm, fiber, frame_index, right)
+                eval_node(program, frame, right)
             }
         }
         K::Binary {
             left, op, right, ..
         } => {
-            let l = to_prim(eval_node(vm, fiber, frame_index, left)?)?;
-            let r = to_prim(eval_node(vm, fiber, frame_index, right)?)?;
+            let l = to_prim(program, eval_node(program, frame, left)?)?;
+            let r = to_prim(program, eval_node(program, frame, right)?)?;
             eval_binary(*op, l, r)
         }
         _ => Err("unsupported expression".to_string()),
     }
 }
 
-/// Search in-scope locals at `frame_index`, then module variables, for `name`.
-/// Returns the VM value handle (u64) on a match, `None` otherwise.
-pub(super) fn resolve_variable(
-    vm: *mut WrenVM,
-    fiber: *mut ObjFiber,
-    frame_index: i32,
-    name: &str,
-) -> Option<u64> {
-    let count = unsafe { ffi::shimDebugFrameCount(fiber) };
-    if frame_index < 0 || frame_index >= count {
-        return None;
-    }
-    let raw = count - 1 - frame_index;
-    let fn_ptr = unsafe { ffi::shimDebugFrameFn(fiber, raw) } as usize;
-    let ip = unsafe { ffi::shimDebugFrameIp(fiber, raw) };
-    if fn_ptr == 0 || ip < 0 {
-        return None;
-    }
-    let ip = ip as u32;
-
-    // Search locals (in-scope by ip range) first.
-    let local_slot: Option<c_int> = DEBUG_INFO.with(|d| {
-        let map = d.borrow();
-        let locals = map.get(&fn_ptr)?;
-        locals
-            .iter()
-            .find(|l| ip >= l.start && ip < l.end && l.name == name)
-            .map(|l| l.slot as c_int)
-    });
-    if let Some(slot) = local_slot {
-        return Some(unsafe { ffi::shimDebugSlotValue(fiber, raw, slot) });
-    }
-
-    // Fall back to module variables.
-    let n = unsafe { ffi::shimDebugModuleVarCount(fiber, raw) };
-    for i in 0..n {
-        let var_name = cstr(unsafe { ffi::shimDebugModuleVarName(fiber, raw, i) });
-        if var_name == name {
-            return Some(unsafe { ffi::shimDebugModuleVarValue(fiber, raw, i) });
-        }
-    }
-
-    // Also check vm parameter for completeness (not touching hook).
-    let _ = vm;
-    None
-}
-
-/// Return the value handle for slot 0 (the receiver / `this`) of `frame_index`.
-pub(super) fn receiver_handle(fiber: *mut ObjFiber, frame_index: i32) -> Option<u64> {
-    let count = unsafe { ffi::shimDebugFrameCount(fiber) };
-    if frame_index < 0 || frame_index >= count {
-        return None;
-    }
-    let raw = count - 1 - frame_index;
-    Some(unsafe { ffi::shimDebugSlotValue(fiber, raw, 0) })
-}
-
-/// Look up an instance field by name on `instance_handle`.
-///
-/// `field_name` may start with `_` or not; it is normalized to the `_`-prefixed
-/// form that `class_fields` stores. Applies the `inherited` offset so that
-/// inherited fields at low indices are skipped over correctly.
-pub(super) fn find_field(vm: *mut WrenVM, instance_handle: u64, field_name: &str) -> Option<u64> {
-    // Must be an instance (kind == 3).
-    let kind = unsafe { ffi::shimDebugValueKind(vm, instance_handle) };
-    if kind != 3 {
-        return None;
-    }
-
-    // Normalize: ensure the name has the `_` prefix that CLASS_FIELDS uses.
-    let normalized;
-    let key: &str = if field_name.starts_with('_') {
-        field_name
-    } else {
-        normalized = format!("_{field_name}");
-        &normalized
+/// Search the variables of a frame, then those of its module, for `name`.
+fn resolve_variable<P: Program>(program: &P, frame: P::Frame, name: &str) -> Option<P::Value> {
+    let find = |variables: Vec<(String, P::Value)>| {
+        let mut variables = variables.into_iter();
+        variables.find(|(it, _)| it == name).map(|(_, value)| value)
     };
+    find(program.locals(frame)).or_else(|| find(program.module_variables(frame)))
+}
 
-    let class = cstr(unsafe { ffi::shimDebugInstanceClassName(vm, instance_handle) });
-    let names = class_fields(&class)?;
-    let n = unsafe { ffi::shimDebugInstanceFieldCount(instance_handle) };
-    let inherited = (n as usize).saturating_sub(names.len());
-
-    for i in 0..n {
-        if (i as usize) < inherited {
-            // Inherited slot — not in our name table, skip.
-            continue;
-        }
-        let registered = names.get(i as usize - inherited).map(String::as_str);
-        if registered == Some(key) {
-            return Some(unsafe { ffi::shimDebugInstanceFieldAt(instance_handle, i) });
-        }
+/// Look up a field by name, such as `_x`.
+fn find_field<P: Program>(program: &P, object: P::Value, name: &str) -> Option<P::Value> {
+    if !matches!(program.kind(object), ValueKind::Instance(_)) {
+        return None;
     }
-    None
+    // A field of a superclass can have the same name, and comes first.
+    let mut fields = program.children(object).into_iter().rev();
+    fields.find(|(it, _)| it == name).map(|(_, value)| value)
 }
 
 /// Index into a list or map value, returning the element as an `EvalValue::Handle`.
-pub(super) fn index_value(
-    vm: *mut WrenVM,
-    recv: u64,
-    index: EvalValue,
-) -> Result<EvalValue, String> {
-    let kind = unsafe { ffi::shimDebugValueKind(vm, recv) };
-    match kind {
-        1 => {
-            // List: index must be numeric.
-            let idx = match index {
-                EvalValue::Num(n) => n as i32,
+fn index_value<P: Program>(
+    program: &P,
+    receiver: P::Value,
+    index: EvalValue<P::Value>,
+) -> Result<EvalValue<P::Value>, String> {
+    let element = match program.kind(receiver) {
+        ValueKind::List(len) => {
+            let index = match to_prim(program, index) {
+                Ok(Prim::Num(n)) => n as i32,
                 _ => return Err("list index must be a number".to_string()),
             };
-            let len = unsafe { ffi::shimDebugListLen(recv) };
-            if idx < 0 || idx >= len {
-                return Err(format!("index {idx} out of bounds (length {len})"));
-            }
-            Ok(EvalValue::Handle(unsafe {
-                ffi::shimDebugListAt(recv, idx)
-            }))
+            let position = usize::try_from(index).ok().filter(|&index| index < len);
+            let Some(position) = position else {
+                return Err(format!("index {index} out of bounds (length {len})"));
+            };
+            program.children(receiver).swap_remove(position).1
         }
-        2 => {
-            // Map: compare rendered key to the rendered index value.
-            let index_rendered = render_index_key(vm, &index);
-            let cap = unsafe { ffi::shimDebugMapCapacity(recv) };
-            for i in 0..cap {
-                if unsafe { ffi::shimDebugMapEntryInUse(recv, i) } != 0 {
-                    let k = unsafe { ffi::shimDebugMapEntryKey(recv, i) };
-                    let key_s = cstr(unsafe { ffi::shimDebugRenderValue(vm, k) });
-                    if key_s == index_rendered {
-                        return Ok(EvalValue::Handle(unsafe {
-                            ffi::shimDebugMapEntryValue(recv, i)
-                        }));
-                    }
-                }
-            }
-            Err("key not found in map".to_string())
+        ValueKind::Map(_) => {
+            // The names of the entries are their rendered keys.
+            let key = eval_value_to_string(program, &index);
+            let mut entries = program.children(receiver).into_iter();
+            let entry = entries.find(|(it, _)| *it == key);
+            entry.ok_or("key not found in map")?.1
         }
-        _ => Err("subscript requires a list or map".to_string()),
-    }
+        _ => return Err("subscript requires a list or map".to_string()),
+    };
+    Ok(EvalValue::Handle(element))
 }
 
-/// Render an `EvalValue` as a string suitable for map-key comparison.
-pub(super) fn render_index_key(vm: *mut WrenVM, v: &EvalValue) -> String {
-    match v {
-        EvalValue::Num(n) => format_wren_num(*n),
-        EvalValue::Str(s) => format!("\"{s}\""),
-        EvalValue::Bool(b) => {
-            if *b {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        EvalValue::Null => "null".to_string(),
-        EvalValue::Handle(h) => cstr(unsafe { ffi::shimDebugRenderValue(vm, *h) }),
-    }
-}
-
-/// Format a Wren number, approximating `%.14g` (removes trailing zeros, no decimal
-/// point for integers in the safe range).
+/// Format a number like Wren's `toString`, which uses `%.14g`.
 pub(super) fn format_wren_num(n: f64) -> String {
-    if n.is_finite() && n.fract() == 0.0 && n.abs() < 1.0e15 {
-        format!("{}", n as i64)
+    if n.is_nan() {
+        return "nan".to_string();
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-infinity" } else { "infinity" }.to_string();
+    }
+    let scientific = format!("{n:.13e}");
+    let (digits, exponent) = scientific.split_once('e').expect("it has an exponent");
+    let exponent: i32 = exponent.parse().expect("it is a number");
+    let without_zeros = |text: &str| {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text.to_string()
+        }
+    };
+    if (-4..14).contains(&exponent) {
+        without_zeros(&format!("{n:.*}", (13 - exponent) as usize))
     } else {
-        format!("{n}")
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", without_zeros(digits), exponent.abs())
     }
 }
 
 /// Unwrap a `Handle` from an `EvalValue`, or error if it is a primitive.
-pub(super) fn expect_handle(v: EvalValue) -> Result<u64, String> {
+fn expect_handle<V>(v: EvalValue<V>) -> Result<V, String> {
     match v {
         EvalValue::Handle(h) => Ok(h),
         _ => Err("expected an object, got a primitive value".to_string()),
     }
 }
 
-/// Render an `EvalValue` as a plain string (no hook, no var_ref allocation).
-/// Used by logpoint formatting and as the string half of `render_eval`.
-pub(super) fn eval_value_to_string(vm: *mut WrenVM, value: &EvalValue) -> String {
-    match value {
-        EvalValue::Handle(h) => cstr(unsafe { ffi::shimDebugRenderValue(vm, *h) }),
-        EvalValue::Num(n) => format_wren_num(*n),
-        EvalValue::Bool(b) => {
-            if *b {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        EvalValue::Str(s) => format!("\"{s}\""),
-        EvalValue::Null => "null".to_string(),
-    }
+/// Render an `EvalValue` as a plain string.
+pub(super) fn eval_value_to_string<P: Program>(program: &P, value: &EvalValue<P::Value>) -> String {
+    let kind = match value {
+        EvalValue::Handle(value) => return program.render(*value),
+        EvalValue::Num(n) => ValueKind::Num(*n),
+        EvalValue::Bool(b) => ValueKind::Bool(*b),
+        EvalValue::Str(s) => ValueKind::String(s.clone()),
+        EvalValue::Null => ValueKind::Null,
+    };
+    render_primitive(&kind).unwrap_or_default()
 }
 
-/// Render an `EvalValue` into an `EvalOutcome`.
-/// For handles: renders via `shimDebugRenderValue` and allocates a var_ref if
-/// the value is expandable (list/map/instance).
-/// For primitives: formats as a string, var_ref = 0.
-/// Only this function touches `hook` (borrow discipline).
-pub(super) fn render_eval(vm: *mut WrenVM, hook: &mut DebugHook, value: EvalValue) -> EvalOutcome {
-    match value {
-        EvalValue::Handle(h) => {
-            let result = eval_value_to_string(vm, &EvalValue::Handle(h));
-            let vr = value_ref(vm, hook, h);
-            EvalOutcome {
-                result,
-                var_ref: vr,
-            }
+#[cfg(test)]
+mod tests {
+    use super::format_wren_num;
+
+    #[test]
+    fn numbers_look_like_in_wren() {
+        for (number, text) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (10.0, "10"),
+            (0.1 + 0.2, "0.3"),
+            (1.0 / 3.0, "0.33333333333333"),
+            (-1234.5, "-1234.5"),
+            (1e13, "10000000000000"),
+            (1e14, "1e+14"),
+            (99_999_999_999_999.9, "1e+14"),
+            (1.5e300, "1.5e+300"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (f64::NEG_INFINITY, "-infinity"),
+            (f64::NAN, "nan"),
+        ] {
+            assert_eq!(format_wren_num(number), text);
         }
-        other => EvalOutcome {
-            result: eval_value_to_string(vm, &other),
-            var_ref: 0,
-        },
     }
 }

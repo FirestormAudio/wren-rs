@@ -1,14 +1,10 @@
-//! Heap-allocated object types.
-//!
-//! These types define the Rust-side representation of Wren objects.
-//! Runtime behaviour is handled by the C VM; the Rust side only
-//! uses these during compilation.
+//! Foreign methods and finalizers.
 
-mod function;
-
-pub use function::{ObjFunction, UpvalueCapture};
+pub use wren_compiler::{ObjFunction, UpvalueCapture};
 
 use core::fmt;
+
+use crate::foreign::binding::TypedMethod;
 
 /// Type alias for a boxed foreign method closure.
 pub type ForeignMethodClosure =
@@ -30,6 +26,8 @@ pub enum ForeignMethodFn {
     /// Capturing closure — `Rc::clone` on copy, used for C-API bridging or
     /// other cases where the method captures external state.
     Closure(ForeignMethodClosure),
+    /// A method from the macros in `wren-macros`.
+    Typed(TypedMethod),
 }
 
 impl ForeignMethodFn {
@@ -39,6 +37,7 @@ impl ForeignMethodFn {
         match self {
             ForeignMethodFn::Plain(f) => f(vm),
             ForeignMethodFn::Closure(f) => f(vm),
+            ForeignMethodFn::Typed(method) => method.call(vm),
         }
     }
 }
@@ -49,6 +48,7 @@ impl Clone for ForeignMethodFn {
         match self {
             ForeignMethodFn::Plain(f) => ForeignMethodFn::Plain(*f),
             ForeignMethodFn::Closure(f) => ForeignMethodFn::Closure(f.clone()),
+            ForeignMethodFn::Typed(method) => ForeignMethodFn::Typed(*method),
         }
     }
 }
@@ -68,6 +68,9 @@ impl fmt::Debug for ForeignMethodFn {
                 write!(f, "ForeignMethodFn::Plain({:p})", *ptr as *const ())
             }
             ForeignMethodFn::Closure(_) => write!(f, "ForeignMethodFn::Closure(...)"),
+            ForeignMethodFn::Typed(method) => {
+                write!(f, "ForeignMethodFn::Typed({:p})", method.address())
+            }
         }
     }
 }

@@ -38,13 +38,17 @@ cargo test -p wren-lsp
 # Run the tests of the debugger, which is an optional feature
 cargo test -p wren-core --features debug
 
+# Run the tests of the VM in Rust with its optional features, and with none
+cargo test -p wren-vm --features budget,debugger,std
+cargo test -p wren-vm --no-default-features
+
 # Compare with upstream Wren on random programs
 cargo test -p wren-reference
 
 # Check the C code. The first enables its assertions, the second needs nightly.
-CFLAGS=-DDEBUG cargo test -p wren-core --features debug --tests
+CFLAGS=-DDEBUG cargo test -p wren-core -p wren --features wren-core/debug --tests
 RUSTFLAGS=-Zsanitizer=address CFLAGS="-fsanitize=address -fno-omit-frame-pointer" \
-    cargo +nightly test -p wren-core --features debug --tests --target x86_64-unknown-linux-gnu
+    cargo +nightly test -p wren-core -p wren --features wren-core/debug --tests --target x86_64-unknown-linux-gnu
 ```
 
 ### Formatting & Linting
@@ -65,7 +69,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 | Crate | Description |
 |---|---|
 | `wren-syntax` | Lexer, parser and AST, and how imports are resolved (`no_std`) |
-| `wren-core` | Compiler, and safe access to the VM: foreign classes, slots, the debugger |
+| `wren-compiler` | Compiles to bytecode (`no_std`) |
+| `wren-vm` | Experimental VM in Rust, without unsafe code (`no_std`) |
+| `wren-core` | Safe access to the C VM: foreign classes, slots, the debugger |
 | `wren-vm-sys` | The C VM from `ext/wren`, with a shim and raw bindings |
 | `wren-macros` | Proc macros (`#[wren_methods]`, `#[derive(WrenForeign)]`) |
 | `wren` | High-level Rust embedding API (re-exports core + macros) |
@@ -124,8 +130,8 @@ Examples help users understand how to use Wren. When adding examples:
 
 1. `wren-syntax` parses source code into an AST. All tools share this parser. It
    limits how deeply code can nest, because everything after it is recursive.
-2. `wren-core::compiler` turns the AST into instructions, and resolves variables
-   like upstream's compiler does.
+2. `wren-compiler` turns the AST into instructions, and resolves variables
+   like upstream's compiler does. Both VMs use it.
 3. `wren-core::vm::serialize` encodes them as the bytecode of the C VM, and
    `wren-core::vm` builds C function objects from that.
 4. The C VM runs them. It calls back into Rust for foreign methods, imports,
@@ -135,6 +141,15 @@ The C VM trusts its caller: its assertions are compiled out, so a wrong slot,
 type, or stack size corrupts memory. `wren-core` has to check everything that
 scripts or safe Rust code can influence. The behavior should be the same as
 upstream's, which `wren-reference` tests.
+
+`wren-vm` replaces steps 3 and 4. Its loader translates the bytecode into its own
+instructions, which a safe interpreter runs. `unsafe` is forbidden in this crate, so
+a mistake in it can be a panic or a wrong result, but should not corrupt memory.
+[docs/design/wren-vm-host-api.md](docs/design/wren-vm-host-api.md) describes its
+embedding API.
+
+The C VM stays the default. A change of the language or of the macros has to work
+with both: `crates/wren/tests/bindings` has the tests that they share.
 
 ## License
 

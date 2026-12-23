@@ -195,6 +195,14 @@ int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length)
                                 signature, (size_t)length);
 }
 
+bool shimHasMethodSymbol(WrenVM* vm, const char* signature, size_t length)
+{
+    // Finding a symbol takes long.
+    if (vm->methodNames.count <= MAX_METHODS) return true;
+    int symbol = wrenSymbolTableFind(&vm->methodNames, signature, length);
+    return symbol != -1 && symbol <= MAX_METHODS;
+}
+
 // ── Execution ──────────────────────────────────────────────────────────
 
 WrenHandle* shimMakeClosureHandle(WrenVM* vm, ObjFn* fn)
@@ -411,7 +419,8 @@ void shimSetCallForeignFn(ShimCallForeignFn fn)
 
 void shimCallForeign(WrenVM* vm, WrenForeignMethodFn method)
 {
-    callForeignFn(vm, (const void*)method);
+    callForeignFn(vm, (const void*)method, vm->apiStack,
+                  (int)(vm->fiber->stackTop - vm->apiStack));
 }
 
 ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
@@ -441,11 +450,27 @@ void shimTypedFinalizer(void* data)
     ((ShimForeignHeader*)data)->drop(data);
 }
 
+void shimFinalize(WrenVM* vm, WrenFinalizerFn finalizer, void* data)
+{
+    ShimUserData* user = (ShimUserData*)vm->config.userData;
+    bool before = user->lent;
+    user->lent = true;
+    finalizer(data);
+    user->lent = before;
+}
+
 // Whether [classObj] was bound with shimTypedFinalizer, which means that every
 // instance of it starts with a ShimForeignHeader.
 static bool isTypedForeignClass(WrenVM* vm, ObjClass* classObj)
 {
-    int symbol = wrenSymbolTableFind(&vm->methodNames, "<finalize>", 10);
+    // Symbols keep their index, and finding one takes long.
+    ShimUserData* data = (ShimUserData*)vm->config.userData;
+    if (data->finalizeSymbol < 0)
+    {
+        data->finalizeSymbol =
+            wrenSymbolTableFind(&vm->methodNames, "<finalize>", 10);
+    }
+    int symbol = data->finalizeSymbol;
     if (symbol < 0 || symbol >= classObj->methods.count) return false;
 
     Method* method = &classObj->methods.data[symbol];
@@ -457,15 +482,6 @@ bool shimSlotIsTypedClass(WrenVM* vm, int slot)
 {
     Value value = vm->apiStack[slot];
     return IS_CLASS(value) && isTypedForeignClass(vm, AS_CLASS(value));
-}
-
-void* shimSlotTypedForeign(WrenVM* vm, int slot)
-{
-    Value value = vm->apiStack[slot];
-    if (!IS_FOREIGN(value)) return NULL;
-
-    ObjForeign* foreign = AS_FOREIGN(value);
-    return isTypedForeignClass(vm, foreign->obj.classObj) ? foreign->data : NULL;
 }
 
 bool shimSlotIsMapKey(WrenVM* vm, int slot)
@@ -492,29 +508,96 @@ bool shimHasCallingModule(WrenVM* vm)
            fiber->frames[fiber->numFrames - 2].closure->fn->module != NULL;
 }
 
-// ── Debug inspection ───────────────────────────────────────────────────
+// ── Values ─────────────────────────────────────────────────────────────
 
-int shimDebugCurrentLine(ObjFiber* fiber)
+// The host passes values around as uint64_t.
+typedef char ValuesAreNanTagged[WREN_NAN_TAGGING ? 1 : -1];
+
+const uint64_t* shimSlots(WrenVM* vm)
 {
-    if (fiber == NULL || fiber->numFrames == 0) return -1;
-    CallFrame* frame = &fiber->frames[fiber->numFrames - 1];
-    ObjFn* fn = frame->closure->fn;
-    int offset = (int)(frame->ip - fn->code.data);
-    if (offset < 0 || offset >= fn->code.count) return -1;
-    return fn->debug->sourceLines.data[offset];
+    return vm->apiStack;
 }
+
+void shimTruncateSlots(WrenVM* vm, int count)
+{
+    if (count < wrenGetSlotCount(vm)) vm->fiber->stackTop = vm->apiStack + count;
+}
+
+uint64_t shimSlotValue(WrenVM* vm, int slot)
+{
+    return vm->apiStack[slot];
+}
+
+void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value)
+{
+    vm->apiStack[slot] = value;
+}
+
+const char* shimValueString(uint64_t value, uint32_t* length)
+{
+    if (!IS_STRING(value)) return NULL;
+    *length = AS_STRING(value)->length;
+    return AS_CSTRING(value);
+}
+
+bool shimValueList(uint64_t value, const uint64_t** elements, int* count)
+{
+    if (!IS_LIST(value)) return false;
+    *elements = AS_LIST(value)->elements.data;
+    *count = AS_LIST(value)->elements.count;
+    return true;
+}
+
+bool shimValueMap(uint64_t value, const uint64_t** entries, int* capacity,
+                  int* count)
+{
+    if (!IS_MAP(value)) return false;
+    ObjMap* map = AS_MAP(value);
+    *entries = (const uint64_t*)map->entries;
+    *capacity = (int)map->capacity;
+    *count = (int)map->count;
+    return true;
+}
+
+bool shimValueIsFunction(uint64_t value)
+{
+    return IS_CLOSURE(value);
+}
+
+void* shimValueTypedForeign(WrenVM* vm, uint64_t value)
+{
+    if (!IS_FOREIGN(value)) return NULL;
+
+    ObjForeign* foreign = AS_FOREIGN(value);
+    return isTypedForeignClass(vm, foreign->obj.classObj) ? foreign->data : NULL;
+}
+
+WrenHandle* shimNewHandle(WrenVM* vm, uint64_t value)
+{
+    return wrenMakeHandle(vm, value);
+}
+
+uint64_t shimHandleValue(WrenHandle* handle)
+{
+    return handle->value;
+}
+
+uint64_t shimModuleVariable(ObjModule* module, int index)
+{
+    return module->variables.data[index];
+}
+
+// ── Debug inspection ───────────────────────────────────────────────────
 
 int shimDebugFrameCount(ObjFiber* fiber)
 {
     return fiber == NULL ? 0 : fiber->numFrames;
 }
 
-int shimDebugFrameLine(ObjFiber* fiber, int index)
+int shimDebugFrameLineAt(ObjFiber* fiber, int index, int offset)
 {
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return -1;
-    CallFrame* frame = &fiber->frames[index];
-    ObjFn* fn = frame->closure->fn;
-    int offset = (int)(frame->ip - fn->code.data);
+    ObjFn* fn = fiber->frames[index].closure->fn;
     if (offset < 0 || offset >= fn->code.count) return -1;
     return fn->debug->sourceLines.data[offset];
 }
@@ -556,17 +639,6 @@ const char* shimDebugRenderValue(WrenVM* vm, uint64_t value)
     return buf;
 }
 
-const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot)
-{
-    static SHIM_THREAD_LOCAL char empty[1];
-    empty[0] = '\0';
-    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return empty;
-    CallFrame* frame = &fiber->frames[index];
-    ObjFn* fn = frame->closure->fn;
-    if (slot < 0 || slot >= fn->maxSlots) return empty;
-    return shimDebugRenderValue(vm, (uint64_t)frame->stackStart[slot]);
-}
-
 uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot)
 {
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;
@@ -574,6 +646,14 @@ uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot)
     ObjFn* fn = frame->closure->fn;
     if (slot < 0 || slot >= fn->maxSlots) return (uint64_t)NULL_VAL;
     return (uint64_t)frame->stackStart[slot];
+}
+
+uint64_t shimDebugUpvalue(ObjFiber* fiber, int index, int upvalue)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;
+    ObjClosure* closure = fiber->frames[index].closure;
+    if (upvalue < 0 || upvalue >= closure->fn->numUpvalues) return (uint64_t)NULL_VAL;
+    return (uint64_t)*closure->upvalues[upvalue]->value;
 }
 
 // ── Value-kind + structured expansion ─────────────────────────────────────

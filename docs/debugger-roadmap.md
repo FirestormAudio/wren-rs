@@ -1,6 +1,7 @@
 # Wren debugger — roadmap and rejected alternatives
 
-The source-level debugger (`wren-core`'s `debug` feature, the `wren-dap` adapter,
+The source-level debugger (`wren-core`'s `debug` feature, `wren-vm`'s `debugger`
+feature, the `wren-dap` adapter,
 and the VS Code integration) is feature-complete for everyday use. This file
 records what was deliberately left unbuilt and what was considered and rejected,
 so neither has to be rediscovered.
@@ -12,7 +13,7 @@ engineering backlog, not a user manual.
 ## Not yet built
 
 **Data breakpoints / watchpoints.** Break when a variable's value changes. The
-largest remaining item: the C VM has no write barrier to hook, so it needs
+largest remaining item: the VMs have no write barrier to hook, so it needs
 per-line change-detection polling of watched slots inside the debug hook. Cost
 scales with the number of watches, not the program.
 
@@ -65,6 +66,7 @@ The design specs and implementation plans that guided this work lived in
 `docs/superpowers/` and were removed once it shipped. They remain in git
 history — `git log --diff-filter=D --stat -- docs/superpowers` will find the
 removal commit. Architecture rationale that outlived those documents now
-lives next to the code it explains: the parked-hook / thread-local dispatch model
-at the top of `crates/wren-core/src/vm/debug/mod.rs`, and the build-time C patching
+lives next to the code it explains: how the hook works with both VMs, and the
+parked-hook / thread-local dispatch model, at the top of
+`crates/wren-core/src/vm/debug/mod.rs`, and the build-time C patching
 in `crates/wren-vm-sys/build.rs`.

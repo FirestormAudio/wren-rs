@@ -15,10 +15,11 @@ use rustyline::error::ReadlineError;
 use rustyline::history::FileHistory;
 use rustyline::{Config, Editor};
 
-use wren_core::vm::CWrenVm;
+use wren_cli::VmKind;
 use wren_core::{modules, WrenError};
 
 use crate::diagnostics;
+use crate::vm::{self, Interpreter};
 
 // ─── Prelude ──────────────────────────────────────────────────────────────────
 
@@ -144,15 +145,16 @@ fn net_depth(s: &str) -> i32 {
 // ─── REPL ─────────────────────────────────────────────────────────────────────
 
 pub struct Repl {
-    vm: CWrenVm,
+    vm: Box<dyn Interpreter>,
     editor: Editor<(), FileHistory>,
     history_path: Option<std::path::PathBuf>,
 }
 
 impl Repl {
-    pub fn new() -> Self {
+    pub fn new(kind: VmKind) -> Self {
         // VM with stdout output and filesystem module loading.
-        let vm = CWrenVm::with_files(
+        let vm = vm::create(
+            kind,
             |text| {
                 print!("{text}");
                 let _ = std::io::stdout().flush();

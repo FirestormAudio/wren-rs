@@ -8,10 +8,10 @@
 //! - Jump offset recalculation (instruction index → byte offset)
 //! - `Closure` upvalue inlining
 
-use crate::compiler::Instruction;
 use crate::objects::{ObjFunction, UpvalueCapture};
-use crate::pools::FunctionPool;
-use crate::value::Value;
+use wren_compiler::FunctionPool;
+use wren_compiler::Instruction;
+use wren_compiler::Value;
 
 use super::opcodes::*;
 
@@ -69,7 +69,9 @@ pub struct SerializedFunction {
     pub source_lines: Vec<i32>,
     /// Per-local debug info, remapped to byte offsets. Empty unless compiled
     /// under an attached debugger.
-    pub debug_locals: Vec<crate::compiler::types::DebugLocal>,
+    pub debug_locals: Vec<wren_compiler::DebugLocal>,
+    /// Names of the variables of outer functions that it uses. Also empty then.
+    pub debug_upvalues: Vec<String>,
 }
 
 /// Serialize a Rust `ObjFunction`'s instructions into C-compatible bytecode.
@@ -360,7 +362,7 @@ pub fn serialize(
     let debug_locals = function
         .debug_locals
         .iter()
-        .map(|dl| crate::compiler::types::DebugLocal {
+        .map(|dl| wren_compiler::DebugLocal {
             name: dl.name.clone(),
             slot: dl.slot,
             start: offset_map.get(dl.start as usize).copied().unwrap_or(0) as u32,
@@ -377,6 +379,7 @@ pub fn serialize(
         nested_functions,
         source_lines,
         debug_locals,
+        debug_upvalues: function.debug_upvalues.clone(),
     }
 }
 
@@ -444,6 +447,7 @@ mod tests {
             name: String::new(),
             source_spans: vec![Span::point(0), Span::point(2)],
             debug_locals: vec![],
+            debug_upvalues: vec![],
             max_slots: 2,
             code_size: 2,
         };
@@ -492,6 +496,7 @@ mod tests {
             name: String::new(),
             source_spans: vec![],
             debug_locals: vec![],
+            debug_upvalues: vec![],
             max_slots: 2,
             code_size: 2,
         };
@@ -503,7 +508,7 @@ mod tests {
 
     #[test]
     fn debug_locals_remap_to_byte_offsets() {
-        use crate::compiler::types::DebugLocal;
+        use wren_compiler::DebugLocal;
         let function_pool = FunctionPool::new();
         let function = ObjFunction {
             arity: 0,
@@ -519,6 +524,7 @@ mod tests {
                 start: 1,
                 end: 3,
             }],
+            debug_upvalues: vec![],
             max_slots: 3,
             code_size: 3,
         };

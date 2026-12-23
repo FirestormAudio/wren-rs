@@ -1,0 +1,47 @@
+[package]
+name = "wren-vm"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "VM for the Wren programming language in safe Rust"
+readme = "README.md"
+# The tests share files with other crates of the workspace, and so only work in it.
+exclude = ["/benches", "/tests"]
+
+[features]
+default = ["macros", "meta", "random"]
+## The macros that make Rust types usable as foreign classes.
+macros = ["dep:wren-macros"]
+## The module `meta`, which compiles code at run time.
+meta = []
+## The module `random`.
+random = []
+## `Vm::set_budget`, which limits how long scripts run. This and `debugger` add a
+## second instance of the interpreter loop, which only runs if it is needed.
+budget = []
+## `Vm::attach_debugger`.
+debugger = []
+## `Config::with_files`, which loads modules from files.
+std = []
+
+[dependencies]
+hashbrown = "0.16"
+libm = "0.2"
+wren-compiler = { workspace = true }
+wren-macros = { workspace = true, optional = true }
+wren-syntax = { workspace = true }
+
+[dev-dependencies]
+libtest-mimic = "0.8"
+
+[[test]]
+name = "wren_test_suite"
+harness = false # It makes a test of each .wren file
+
+[lints]
+workspace = true

@@ -1829,11 +1829,23 @@ dependencies = [
  "ariadne",
  "assert_cmd",
  "env_logger",
+ "log",
  "predicates",
  "rustyline",
  "tempfile",
  "wren-core",
  "wren-dap",
+ "wren-syntax",
+ "wren-vm",
+]
+
+[[package]]
+name = "wren-compiler"
+version = "0.5.0"
+dependencies = [
+ "hashbrown 0.16.1",
+ "log",
+ "strum",
  "wren-syntax",
 ]
 
@@ -1843,10 +1855,9 @@ version = "0.5.0"
 dependencies = [
  "env_logger",
  "hashbrown 0.16.1",
- "libm",
  "libtest-mimic",
  "log",
- "strum",
+ "wren-compiler",
  "wren-macros",
  "wren-syntax",
  "wren-vm-sys",
@@ -1859,6 +1870,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wren-core",
+ "wren-vm",
 ]
 
 [[package]]
@@ -1893,6 +1905,7 @@ version = "0.5.0"
 dependencies = [
  "cc",
  "wren-core",
+ "wren-vm",
 ]
 
 [[package]]
@@ -1900,6 +1913,18 @@ name = "wren-syntax"
 version = "0.5.0"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "wren-vm"
+version = "0.5.0"
+dependencies = [
+ "hashbrown 0.16.1",
+ "libm",
+ "libtest-mimic",
+ "wren-compiler",
+ "wren-macros",
+ "wren-syntax",
 ]
 
 [[package]]

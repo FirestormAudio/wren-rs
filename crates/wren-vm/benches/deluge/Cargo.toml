@@ -1,0 +1,36 @@
+[package]
+name = "wren-deluge-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Compares the C VM and the safe Rust VM of Wren on the Synthstrom Deluge"
+
+# Not part of the wren-rs workspace: this builds only with a nightly toolchain.
+[workspace]
+
+[features]
+default = ["usb-log"]
+## Write the results to a USB serial port.
+usb-log = ["deluge-sdk/usb-log"]
+## Write the results to RTT, for a debug probe. Use with `--no-default-features`.
+rtt = ["deluge-sdk/rtt"]
+## Link the Rust VM, but only run the C VM.
+c-only = []
+
+[dependencies]
+wren-vm = { path = "../.." }
+
+[target.'cfg(target_os = "none")'.dependencies]
+# This version is not on crates.io. setup.sh finds a checkout.
+deluge-sdk = "0.2.0"
+log = { version = "0.4", features = ["release_max_level_info"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = true

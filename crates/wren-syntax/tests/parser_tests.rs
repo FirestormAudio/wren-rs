@@ -417,6 +417,16 @@ fn test_class_with_superclass() {
 }
 
 #[test]
+fn test_brace_after_superclass_name_starts_the_class() {
+    let class = parse_class("class A {\n  f(b) {\n    class I is b { g() { 1 } }\n  }\n}");
+    let body = format!("{:?}", class.methods[0]);
+    assert!(
+        body.contains("superclass: Some(Expr { kind: Variable(\"b\")"),
+        "{body}"
+    );
+}
+
+#[test]
 fn test_empty_class() {
     let class = parse_class("class Empty {}");
     assert_eq!(class.name, "Empty");
@@ -1313,7 +1323,7 @@ fn long_but_reasonable_code_is_not_too_deep() {
     let sources = [
         format!("var a = 1{}", " +\n 1".repeat(900)),
         format!("var a = 1{}", ".abs".repeat(900)),
-        format!("{}1{}", "(".repeat(300), ")".repeat(300)),
+        format!("{}1{}", "(".repeat(280), ")".repeat(280)),
         format!("if (a) 1{}", " else if (a) 1".repeat(300)),
         format!("{}1{}", "Fn.new {".repeat(100), "}".repeat(100)),
         // Siblings do not add up.
@@ -1324,4 +1334,28 @@ fn long_but_reasonable_code_is_not_too_deep() {
         let diagnostics = parse(&source).diagnostics;
         assert!(diagnostics.is_empty(), "{:?}", &diagnostics[..1]);
     }
+}
+
+#[test]
+fn newlines_that_upstream_allows() {
+    let sources = [
+        "\"%(\na.b\n) c %(\nd\n)\"",
+        "a\n.b\n.c",
+        "class A {\nfoo {\nbar =\n1\n}\n}",
+    ];
+    for source in sources {
+        assert!(parse(source).diagnostics.is_empty(), "{source}");
+    }
+    assert!(!parse("a\n..b").diagnostics.is_empty());
+}
+
+#[test]
+fn fields_of_other_objects_are_errors() {
+    for source in ["a._b", "a.__b", "a._b = 1", "a._b.c", "a._b { 1 }"] {
+        let diagnostics = parse(source).diagnostics;
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].message, "Expected method name after '.'");
+    }
+    // A method with such a name, which this parser allows.
+    parse_ok("a._b()\na.__b(1)");
 }

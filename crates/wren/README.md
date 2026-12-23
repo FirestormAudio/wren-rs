@@ -106,15 +106,39 @@ fn main() {
 }
 ```
 
+### Calling Wren
+
+```rust
+use wren::prelude::*;
+
+fn main() -> Result<(), Error> {
+    let mut vm = WrenVm::new(|text| print!("{text}"));
+    vm.interpret("main", "var area = Fn.new {|width, height| width * height }")?;
+
+    let area: Function = vm.variable("main", "area")?.to()?;
+    let size: f64 = area.call(&mut vm, (3, 4.5))?.to()?;
+    assert_eq!(size, 13.5);
+
+    let list = vm.create(vec!["a", "b"])?;
+    let text: String = list.invoke(&mut vm, "join(_)", (", ",))?.to()?;
+    assert_eq!(text, "a, b");
+    Ok(())
+}
+```
+
+A foreign method can keep a `Function` or any other value as a `Handle`, to use it
+after the method returned. The C VM can't be called while one runs.
+
 ## Limits
 
 Scripts can only reach what you register or let them import. They are not limited
 in time or memory though: a script can loop forever or allocate until the process
 is killed. The VM is C code that was not written to run hostile bytecode or
-scripts, so run those in a separate process.
+scripts, so run those in a separate process. The experimental VM in Rust,
+[`wren-vm`](../wren-vm), can limit both, and shares the macros with this crate.
 
 Code can nest about a hundred closures or several hundred parentheses deep.
-Beyond that, it is a compile error.
+Beyond that, it is a compile error. Compiling needs up to 300 KB of stack in optimized builds.
 
 ## Examples
 
@@ -142,4 +166,4 @@ cargo run --package wren --example error_handling
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for details.

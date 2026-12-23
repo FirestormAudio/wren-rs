@@ -74,6 +74,10 @@ int shimModuleVariableCount(ObjModule* module);
 // Intern a method signature in vm->methodNames. Returns its symbol index.
 int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length);
 
+// Whether instructions can refer to the method, which wrenMakeCallHandle()
+// requires. They only have 16 bits for it.
+bool shimHasMethodSymbol(WrenVM* vm, const char* signature, size_t length);
+
 // ── Execution ──────────────────────────────────────────────────────────
 
 // Create a WrenHandle* wrapping an ObjClosure for the given ObjFn.
@@ -113,11 +117,56 @@ void shimTypedFinalizer(void* data);
 // Whether [slot] holds a class bound with shimTypedFinalizer.
 bool shimSlotIsTypedClass(WrenVM* vm, int slot);
 
-// The data of the typed foreign object in [slot], or NULL if it isn't one.
-void* shimSlotTypedForeign(WrenVM* vm, int slot);
+// The start of the user data of each VM that has foreign objects.
+typedef struct
+{
+    // The symbol of the finalizers, or -1 if it is not known yet.
+    int finalizeSymbol;
+    // Whether the host can't use the VM now, as in a finalizer.
+    bool lent;
+} ShimUserData;
+
+// Call [finalizer]. build.rs makes wren_vm.c use this for all finalizers.
+void shimFinalize(WrenVM* vm, WrenFinalizerFn finalizer, void* data);
 
 // Whether the value in [slot] can be used as a key in a map.
 bool shimSlotIsMapKey(WrenVM* vm, int slot);
+
+// ── Values ─────────────────────────────────────────────────────────────
+//
+// A value that is not in a slot or a handle must be reachable from one.
+
+// All slots. They move when more are created.
+const uint64_t* shimSlots(WrenVM* vm);
+
+// Remove all slots from [count] on.
+void shimTruncateSlots(WrenVM* vm, int count);
+
+uint64_t shimSlotValue(WrenVM* vm, int slot);
+void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value);
+
+// The bytes of a string, or NULL if [value] isn't one.
+const char* shimValueString(uint64_t value, uint32_t* length);
+
+// Get the elements of a list. Returns false if [value] isn't one.
+bool shimValueList(uint64_t value, const uint64_t** elements, int* count);
+
+// Get the entries of a map, each of which is a key and a value. The key of an
+// unused entry is undefined. Returns false if [value] isn't a map.
+bool shimValueMap(uint64_t value, const uint64_t** entries, int* capacity,
+                  int* count);
+
+// Whether [value] is a function object.
+bool shimValueIsFunction(uint64_t value);
+
+// The data of a typed foreign object, or NULL if [value] isn't one.
+void* shimValueTypedForeign(WrenVM* vm, uint64_t value);
+
+WrenHandle* shimNewHandle(WrenVM* vm, uint64_t value);
+uint64_t shimHandleValue(WrenHandle* handle);
+
+// The module variable with the [index] that shimFindVariable() returned.
+uint64_t shimModuleVariable(ObjModule* module, int index);
 
 // ── Calls from the host ────────────────────────────────────────────────
 
@@ -149,7 +198,9 @@ void shimSetCompileFn(ShimCompileFn fn);
 
 // Calls a foreign method. Every WrenForeignMethodFn in the VM is really a
 // pointer to data that only the host can interpret, which is passed as [method].
-typedef void (*ShimCallForeignFn)(WrenVM* vm, const void* method);
+// [slots] are the [count] slots that it is called with.
+typedef void (*ShimCallForeignFn)(WrenVM* vm, const void* method,
+                                  const uint64_t* slots, int count);
 
 // Install the function that calls foreign methods. Like the compiler, this has
 // to be done before the first VM is created.
@@ -160,14 +211,12 @@ void shimCallForeign(WrenVM* vm, WrenForeignMethodFn method);
 
 // ── Debug inspection ───────────────────────────────────────────────────
 
-// Source line for the top frame's current instruction pointer, or -1.
-int shimDebugCurrentLine(ObjFiber* fiber);
-
 // Number of active call frames in [fiber].
 int shimDebugFrameCount(ObjFiber* fiber);
 
-// Source line for frame [index]'s current instruction pointer, or -1.
-int shimDebugFrameLine(ObjFiber* fiber, int index);
+// Source line of the instruction at byte [offset] of frame [index]'s function,
+// or -1.
+int shimDebugFrameLineAt(ObjFiber* fiber, int index, int offset);
 
 // Debug name of frame [index]'s function (never NULL; "" if unavailable).
 const char* shimDebugFrameName(ObjFiber* fiber, int index);
@@ -187,15 +236,14 @@ int shimDebugFrameIp(ObjFiber* fiber, int index);
 // is used; Rust must never dereference the u64 directly.
 const char* shimDebugRenderValue(WrenVM* vm, uint64_t value);
 
-// Render the value in frame [index]'s local slot [slot] to a string. Delegates
-// to shimDebugRenderValue after bounds-checking. The result points into a
-// thread-local buffer valid until the next call on this thread.
-const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot);
-
 // Return the raw Value (as an opaque uint64_t handle) from frame [index]'s
 // local slot [slot]. Returns NULL_VAL if any argument is out of bounds.
 // The handle is valid only while the VM is parked.
 uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot);
+
+// The value of variable [upvalue] of an outer function that frame [index]'s
+// function uses. Returns NULL_VAL if any argument is out of bounds.
+uint64_t shimDebugUpvalue(ObjFiber* fiber, int index, int upvalue);
 
 // ── Value-kind classification and structured expansion ─────────────────────
 //

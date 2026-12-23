@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Wren programming language VM"
+keywords.workspace = true
+categories.workspace = true
+description = "Safe access to the C VM of the Wren programming language"
 readme = "../../README.md"
 
 [lib]
@@ -14,10 +16,9 @@ name = "wren_core"
 crate-type = ["rlib"]
 
 [dependencies]
-libm = { version = "0.2", default-features = false }
 log = "0.4"
 hashbrown = "0.16"
-strum = { version = "0.27", default-features = false, features = ["derive"] }
+wren-compiler = { workspace = true }
 wren-syntax = { workspace = true }
 wren-vm-sys = { workspace = true }
 
@@ -27,9 +28,6 @@ libtest-mimic = "0.8"
 wren-macros = { workspace = true }
 
 [features]
-default = ["libm-arch"]
-libm-arch = ["libm/arch"]            # Use platform-specific asm for libm (disable for Miri)
-force-soft-floats = ["libm/force-soft-floats"]  # Force software float impl (for Miri)
 debug = ["wren-vm-sys/debug"]                           # Source-level debugger hook in the C VM
 
 [[example]]
