@@ -114,11 +114,8 @@ pub fn derive_wren_foreign(input: TokenStream) -> TokenStream {
                                 field_getters.push(quote! {
                                     fn #getter_name(vm: &dyn wren_core::foreign::WrenSlotApi) -> wren_core::error::WrenResult<()> {
                                         use wren_core::foreign::{FromSlot, ToSlot};
-                                        let self_ptr = unsafe { vm.get_slot_foreign(0) };
-                                        if self_ptr.is_null() {
-                                            return Err(wren_core::error::WrenError::Foreign("Expected foreign object in slot 0".to_string()));
-                                        }
-                                        let self_ref = unsafe { &*(self_ptr as *const #name) };
+                                        // SAFETY: the pointer was type-checked and the receiver is alive.
+                                        let self_ref = unsafe { &*wren_core::foreign::foreign_ptr::<#name>(vm, 0)? };
                                         self_ref.#field_name.to_slot(vm, 0)?;
                                         Ok(())
                                     }
@@ -160,28 +157,10 @@ pub fn derive_wren_foreign(input: TokenStream) -> TokenStream {
                 use wren_core::foreign::{FromSlot, ToSlot};
 
                 // Register class allocator
-                class_registry.register(
-                    "main",
-                    stringify!(#name),
-                    Self::wren_allocator(),
-                    None, // No finalizer by default
-                );
+                class_registry.register_type::<Self>("main", stringify!(#name));
 
                 // Register field getters
                 #(#field_getters)*
-            }
-
-            /// Get the allocator function for this class
-            fn wren_allocator() -> wren_core::ForeignMethodFn {
-                wren_core::ForeignMethodFn::Closure(std::rc::Rc::new(|vm: &dyn wren_core::foreign::WrenSlotApi| {
-                    let instance = Self::allocate(vm)?;
-                    let size = std::mem::size_of::<Self>();
-                    let data = unsafe { vm.set_slot_new_foreign(0, 0, size) };
-                    unsafe {
-                        std::ptr::write(data as *mut Self, instance);
-                    }
-                    Ok(())
-                }))
             }
 
             /// Generate the base Wren foreign class declaration
@@ -587,11 +566,7 @@ fn generate_wrapper_function(
         // Constructor: allocate foreign object and call constructor
         quote! {
             let instance = #self_ty::#method_name(#(#param_list),*);
-            let size = std::mem::size_of::<#self_ty>();
-            let data = unsafe { vm.set_slot_new_foreign(0, 0, size) };
-            unsafe {
-                std::ptr::write(data as *mut #self_ty, instance);
-            }
+            wren_core::foreign::new_foreign(vm, 0, 0, instance)?;
         }
     } else if is_static {
         // Static method: call associated function
@@ -611,11 +586,9 @@ fn generate_wrapper_function(
     } else {
         // Instance method: extract self from slot 0
         let self_extraction = quote! {
-            let self_ptr = unsafe { vm.get_slot_foreign(0) };
-            if self_ptr.is_null() {
-                return Err(wren_core::error::WrenError::Foreign("Expected foreign object in slot 0".to_string()));
-            }
-            let self_ref = unsafe { &mut *(self_ptr as *mut #self_ty) };
+            // SAFETY: the pointer was type-checked and the receiver is alive.
+            // Arguments are copies, so nothing else refers to the value.
+            let self_ref = unsafe { &mut *wren_core::foreign::foreign_ptr::<#self_ty>(vm, 0)? };
         };
 
         let return_handling = if matches!(&sig.output, ReturnType::Default) {

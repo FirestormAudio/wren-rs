@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use wren::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenForeign};
+use wren::foreign::{ForeignClassRegistry, ForeignMethodRegistry};
 use wren::WrenVm;
 use wren_macros::{wren, wren_methods, WrenForeign};
 

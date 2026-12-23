@@ -39,8 +39,8 @@ pub use pools::{FunctionPool, StringPool};
 
 // Foreign method support
 pub use foreign::{
-    ForeignClassMethods, ForeignClassRegistry, ForeignMethodRegistry, FromSlot, ToSlot, TypedSlot,
-    WrenForeign, WrenSlotApi, WrenType,
+    foreign_ptr, new_foreign, Finalizer, ForeignClassMethods, ForeignClassRegistry,
+    ForeignMethodRegistry, FromSlot, ToSlot, TypedSlot, WrenForeign, WrenSlotApi, WrenType,
 };
 pub use objects::{FinalizerFn, ForeignMethodFn};
 

@@ -405,6 +405,48 @@ ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
     return NULL;
 }
 
+// ── Typed foreign objects ──────────────────────────────────────────────
+
+void shimTypedFinalizer(void* data)
+{
+    ((ShimForeignHeader*)data)->drop(data);
+}
+
+// Whether [classObj] was bound with shimTypedFinalizer, which means that every
+// instance of it starts with a ShimForeignHeader.
+static bool isTypedForeignClass(WrenVM* vm, ObjClass* classObj)
+{
+    int symbol = wrenSymbolTableFind(&vm->methodNames, "<finalize>", 10);
+    if (symbol < 0 || symbol >= classObj->methods.count) return false;
+
+    Method* method = &classObj->methods.data[symbol];
+    return method->type == METHOD_FOREIGN &&
+           method->as.foreign == (WrenForeignMethodFn)shimTypedFinalizer;
+}
+
+bool shimSlotIsTypedClass(WrenVM* vm, int slot)
+{
+    Value value = vm->apiStack[slot];
+    return IS_CLASS(value) && isTypedForeignClass(vm, AS_CLASS(value));
+}
+
+void* shimSlotTypedForeign(WrenVM* vm, int slot)
+{
+    Value value = vm->apiStack[slot];
+    if (!IS_FOREIGN(value)) return NULL;
+
+    ObjForeign* foreign = AS_FOREIGN(value);
+    return isTypedForeignClass(vm, foreign->obj.classObj) ? foreign->data : NULL;
+}
+
+int shimCallArity(WrenVM* vm, WrenHandle* method)
+{
+    if (vm->fiber == NULL || vm->apiStack == NULL) return SHIM_CALL_NO_SLOTS;
+    if (vm->fiber->numFrames != 0) return SHIM_CALL_REENTRANT;
+    if (!IS_CLOSURE(method->value)) return SHIM_CALL_NOT_A_METHOD;
+    return AS_CLOSURE(method->value)->fn->arity;
+}
+
 // ── Debug inspection ───────────────────────────────────────────────────
 
 int shimDebugCurrentLine(ObjFiber* fiber)

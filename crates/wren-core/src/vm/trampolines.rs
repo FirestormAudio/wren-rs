@@ -9,11 +9,10 @@
 //! [`release_vm_slots`]) and can be reused by future VMs, preventing unbounded
 //! growth in long-lived processes that create and destroy many VMs.
 
-use std::ffi::{CStr, CString};
-use std::os::raw::c_int;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::error::WrenError;
-use crate::foreign::{WrenSlotApi, WrenType};
+use crate::foreign::{RawVm, WrenSlotApi};
 use crate::objects::{FinalizerFn, ForeignMethodFn};
 
 use super::ffi;
@@ -150,18 +149,13 @@ unsafe fn dispatch_foreign_method(vm: *mut ffi::WrenVM, idx: usize) {
         return;
     };
 
-    // Create a temporary slot API wrapper over the C VM.
     let slot_api = CSlotApi { vm };
-    if let Err(e) = method.call(&slot_api) {
-        // Convert Rust error to Wren fiber abort.
-        let msg = format!("{e}");
-        let c_msg =
-            CString::new(msg).unwrap_or_else(|_| CString::new("foreign method error").unwrap());
-        unsafe {
-            ffi::wrenEnsureSlots(vm, 1);
-            ffi::wrenSetSlotString(vm, 0, c_msg.as_ptr());
-            ffi::wrenAbortFiber(vm, 0);
-        }
+    // A panic must not unwind into C, so it aborts the fiber like an error does.
+    let result = catch_unwind(AssertUnwindSafe(|| method.call(&slot_api)))
+        .unwrap_or_else(|_| Err(WrenError::Foreign("foreign method panicked".to_string())));
+    if let Err(e) = result {
+        slot_api.set_slot_string(0, &e.to_string());
+        slot_api.abort_fiber(0);
     }
 }
 
@@ -175,7 +169,9 @@ unsafe fn dispatch_finalizer(data: *mut std::ffi::c_void, idx: usize) {
         log::error!("dispatch_finalizer: slot {idx} is empty (use-after-free)");
         return;
     };
-    finalizer(data as *mut u8);
+    if catch_unwind(AssertUnwindSafe(|| finalizer(data as *mut u8))).is_err() {
+        log::error!("a foreign finalizer panicked");
+    }
 }
 
 // ── Trampoline pool ───────────────────────────────────────────────────
@@ -236,148 +232,17 @@ make_finalizer_trampolines!(
     50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
 );
 
-// ── CSlotApi — lightweight WrenSlotApi over the C VM ──────────────────
+// ── CSlotApi ──────────────────────────────────────────────────────────
 
-/// Temporary slot API wrapper for C VM foreign method calls.
-///
-/// This implements `WrenSlotApi` by delegating directly to the C Wren
-/// slot functions. It is constructed on-the-fly at each foreign call
-/// boundary and is not stored persistently.
+/// The slot API handed to a foreign method for the duration of one call.
 struct CSlotApi {
     vm: *mut ffi::WrenVM,
 }
 
-impl WrenSlotApi for CSlotApi {
-    fn get_slot_count(&self) -> usize {
-        unsafe { ffi::wrenGetSlotCount(self.vm) as usize }
-    }
-
-    fn ensure_slots(&self, count: usize) {
-        unsafe { ffi::wrenEnsureSlots(self.vm, count as c_int) };
-    }
-
-    fn get_slot_bool(&self, slot: usize) -> crate::error::WrenResult<bool> {
-        Ok(unsafe { ffi::wrenGetSlotBool(self.vm, slot as c_int) })
-    }
-
-    fn get_slot_double(&self, slot: usize) -> crate::error::WrenResult<f64> {
-        Ok(unsafe { ffi::wrenGetSlotDouble(self.vm, slot as c_int) })
-    }
-
-    fn get_slot_string(&self, slot: usize) -> crate::error::WrenResult<String> {
-        let ptr = unsafe { ffi::wrenGetSlotString(self.vm, slot as c_int) };
-        if ptr.is_null() {
-            return Err(WrenError::Foreign("null string in slot".to_string()));
-        }
-        Ok(unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .unwrap_or("")
-            .to_string())
-    }
-
-    fn get_list_count(&self, slot: usize) -> usize {
-        unsafe { ffi::wrenGetListCount(self.vm, slot as c_int) as usize }
-    }
-
-    fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) {
-        unsafe {
-            ffi::wrenGetListElement(
-                self.vm,
-                list_slot as c_int,
-                index as c_int,
-                elem_slot as c_int,
-            );
-        };
-    }
-
-    fn set_slot_bool(&self, slot: usize, value: bool) {
-        unsafe { ffi::wrenSetSlotBool(self.vm, slot as c_int, value) };
-    }
-
-    fn set_slot_double(&self, slot: usize, value: f64) {
-        unsafe { ffi::wrenSetSlotDouble(self.vm, slot as c_int, value) };
-    }
-
-    fn set_slot_null(&self, slot: usize) {
-        unsafe { ffi::wrenSetSlotNull(self.vm, slot as c_int) };
-    }
-
-    fn set_slot_string(&self, slot: usize, value: &str) {
-        let c_str = CString::new(value).unwrap_or_default();
-        unsafe { ffi::wrenSetSlotString(self.vm, slot as c_int, c_str.as_ptr()) };
-    }
-
-    fn get_slot_type(&self, slot: usize) -> WrenType {
-        let t = unsafe { ffi::wrenGetSlotType(self.vm, slot as c_int) };
-        match t {
-            ffi::CWrenType::Bool => WrenType::Bool,
-            ffi::CWrenType::Num => WrenType::Num,
-            ffi::CWrenType::Foreign => WrenType::Foreign,
-            ffi::CWrenType::List => WrenType::List,
-            ffi::CWrenType::Map => WrenType::Map,
-            ffi::CWrenType::Null => WrenType::Null,
-            ffi::CWrenType::String => WrenType::String,
-            ffi::CWrenType::Unknown => WrenType::Unknown,
-        }
-    }
-
-    unsafe fn set_slot_new_foreign(&self, slot: usize, class_slot: usize, size: usize) -> *mut u8 {
-        unsafe {
-            ffi::wrenSetSlotNewForeign(self.vm, slot as c_int, class_slot as c_int, size) as *mut u8
-        }
-    }
-
-    unsafe fn get_slot_foreign(&self, slot: usize) -> *mut u8 {
-        unsafe { ffi::wrenGetSlotForeign(self.vm, slot as c_int) as *mut u8 }
-    }
-
-    fn get_variable(&self, module: &str, name: &str, slot: usize) {
-        let module_c = CString::new(module).unwrap_or_default();
-        let name_c = CString::new(name).unwrap_or_default();
-        unsafe { ffi::wrenGetVariable(self.vm, module_c.as_ptr(), name_c.as_ptr(), slot as c_int) };
-    }
-
-    fn abort_fiber(&self, slot: usize) {
-        unsafe { ffi::wrenAbortFiber(self.vm, slot as c_int) };
-    }
-
-    fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
-        let sig = CString::new(signature).unwrap_or_default();
-        unsafe { ffi::wrenMakeCallHandle(self.vm, sig.as_ptr()) }
-    }
-
-    fn call(&self, method: *mut ffi::WrenHandle) -> crate::error::WrenResult<()> {
-        // NOTE: `wrenCall` runs the interpreter on the top-level API stub
-        // fiber and must NOT be invoked reentrantly from inside a foreign
-        // method. See the trait doc on `WrenSlotApi::call`. `CSlotApi` is the
-        // wrapper handed to foreign methods, so this delegation exists for
-        // trait completeness; callers must ensure they are at host top level.
-        match unsafe { ffi::wrenCall(self.vm, method) } {
-            ffi::WrenInterpretResult::Success => Ok(()),
-            ffi::WrenInterpretResult::CompileError => {
-                Err(WrenError::Foreign("wrenCall: compile error".to_string()))
-            }
-            ffi::WrenInterpretResult::RuntimeError => {
-                Err(WrenError::Foreign("wrenCall: runtime error".to_string()))
-            }
-        }
-    }
-
-    fn get_slot_handle(&self, slot: usize) -> *mut ffi::WrenHandle {
-        unsafe { ffi::wrenGetSlotHandle(self.vm, slot as c_int) }
-    }
-
-    fn set_slot_handle(&self, slot: usize, handle: *mut ffi::WrenHandle) {
-        unsafe { ffi::wrenSetSlotHandle(self.vm, slot as c_int, handle) };
-    }
-
-    fn release_handle(&self, handle: *mut ffi::WrenHandle) {
-        if !handle.is_null() {
-            unsafe { ffi::wrenReleaseHandle(self.vm, handle) };
-        }
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+impl RawVm for CSlotApi {
+    fn raw_vm(&self) -> *mut ffi::WrenVM {
+        self.vm
     }
 }
+
+impl WrenSlotApi for CSlotApi {}

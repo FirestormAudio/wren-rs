@@ -88,6 +88,35 @@ WrenInterpretResult shimRunClosure(WrenVM* vm, ObjFn* fn);
 void shimPushRoot(WrenVM* vm, ObjFn* fn);
 void shimPopRoot(WrenVM* vm);
 
+// ── Typed foreign objects ──────────────────────────────────────────────
+
+// Prefix of every foreign object whose class uses shimTypedFinalizer. The Rust
+// side stores the value and its type identity after this field.
+typedef struct
+{
+    void (*drop)(void* data);
+} ShimForeignHeader;
+
+// The finalizer shared by all typed foreign classes. It doubles as the marker
+// that identifies such a class.
+void shimTypedFinalizer(void* data);
+
+// Whether [slot] holds a class bound with shimTypedFinalizer.
+bool shimSlotIsTypedClass(WrenVM* vm, int slot);
+
+// The data of the typed foreign object in [slot], or NULL if it isn't one.
+void* shimSlotTypedForeign(WrenVM* vm, int slot);
+
+// ── Calls from the host ────────────────────────────────────────────────
+
+#define SHIM_CALL_NO_SLOTS -1
+#define SHIM_CALL_REENTRANT -2
+#define SHIM_CALL_NOT_A_METHOD -3
+
+// The number of slots wrenCall() needs for [method] (receiver included), or
+// one of the SHIM_CALL_* codes if calling it now would be invalid.
+int shimCallArity(WrenVM* vm, WrenHandle* method);
+
 // ── Compile-module callback ────────────────────────────────────────────
 
 // Install a Rust-side compile callback that replaces the C compiler for

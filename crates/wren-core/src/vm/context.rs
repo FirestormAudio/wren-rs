@@ -12,7 +12,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CString;
 
 use crate::compiler::CompilationContext;
 use crate::objects::ForeignMethodFn;
@@ -108,9 +107,12 @@ impl CompilationContext for CBackendContext {
             return idx;
         }
 
-        let c_name = CString::new(name).unwrap();
         let idx = unsafe {
-            ffi::shimEnsureMethodSymbol(self.vm, c_name.as_ptr(), name.len() as std::os::raw::c_int)
+            ffi::shimEnsureMethodSymbol(
+                self.vm,
+                name.as_ptr().cast(),
+                name.len() as std::os::raw::c_int,
+            )
         };
         let idx = idx as u32;
         cache.insert(name.to_string(), idx);
@@ -125,12 +127,11 @@ impl CompilationContext for CBackendContext {
             }
         }
 
-        let c_name = CString::new(name).unwrap();
         let idx = unsafe {
             ffi::shimFindVariable(
                 self.vm,
                 self.module,
-                c_name.as_ptr(),
+                name.as_ptr().cast(),
                 name.len() as std::os::raw::c_int,
             )
         };
@@ -151,12 +152,11 @@ impl CompilationContext for CBackendContext {
             return idx;
         }
 
-        let c_name = CString::new(name).unwrap();
         let idx = unsafe {
             ffi::shimDefineVariable(
                 self.vm,
                 self.module,
-                c_name.as_ptr(),
+                name.as_ptr().cast(),
                 name.len() as std::os::raw::c_int,
             )
         };

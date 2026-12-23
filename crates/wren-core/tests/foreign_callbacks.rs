@@ -67,21 +67,26 @@ fn foreign_method_stores_fn_handle_and_host_invokes_it() {
     vm.ensure_slots(1);
     let call_handle = vm.make_call_handle("call()");
     assert!(!call_handle.is_null(), "make_call_handle returned null");
-    vm.set_slot_handle(0, fn_handle);
-    vm.call(call_handle).expect("call should succeed");
+    // SAFETY: both handles belong to this VM and are still held.
+    unsafe { vm.set_slot_handle(0, fn_handle) };
+    unsafe { vm.call(call_handle) }.expect("call should succeed");
 
     assert_eq!(output.lock().unwrap().as_str(), "callback fired\n");
 
     // Invoke it a second time to prove the handle is reusable.
     vm.ensure_slots(1);
-    vm.set_slot_handle(0, fn_handle);
-    vm.call(call_handle).expect("second call should succeed");
+    // SAFETY: both handles belong to this VM and are still held.
+    unsafe { vm.set_slot_handle(0, fn_handle) };
+    unsafe { vm.call(call_handle) }.expect("second call should succeed");
     assert_eq!(
         output.lock().unwrap().as_str(),
         "callback fired\ncallback fired\n"
     );
 
     // Release the handles so their referents can be collected.
-    vm.release_handle(call_handle);
-    vm.release_handle(fn_handle);
+    // SAFETY: neither handle is used again.
+    unsafe {
+        vm.release_handle(call_handle);
+        vm.release_handle(fn_handle);
+    }
 }

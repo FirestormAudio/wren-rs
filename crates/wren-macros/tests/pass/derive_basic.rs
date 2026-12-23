@@ -9,8 +9,8 @@ struct Counter {
 
 fn main() {
     // Verify the derived trait impl exists
-    let _size = Counter::size_of();
-    // Verify __register_base and wren_allocator are generated
+    assert_eq!(Counter::class_name(), "Counter");
+    // Verify __register_base is generated
     let _decl = Counter::__wren_declaration_base();
     assert!(_decl.contains("foreign class Counter"));
 }

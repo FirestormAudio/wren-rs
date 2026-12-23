@@ -1,6 +1,6 @@
 // Example: Foreign classes using derive macros
 
-use wren::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenForeign};
+use wren::foreign::{ForeignClassRegistry, ForeignMethodRegistry};
 use wren::WrenVm;
 use wren_macros::{wren, wren_methods, WrenForeign};
 

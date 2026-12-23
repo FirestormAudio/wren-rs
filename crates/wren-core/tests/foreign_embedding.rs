@@ -4,7 +4,7 @@
 //! work identically on `CWrenVm` as they do on `WrenVm`.
 
 use std::sync::{Arc, Mutex};
-use wren_core::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenForeign};
+use wren_core::foreign::{ForeignClassRegistry, ForeignMethodRegistry};
 use wren_core::vm::CWrenVm;
 use wren_macros::{wren, wren_methods, WrenForeign};
 

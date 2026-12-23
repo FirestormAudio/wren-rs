@@ -3,7 +3,7 @@
 //! This is the C-backend equivalent of `wren/examples/foreign_codegen_example.rs`.
 //! The `#[derive(WrenForeign)]` + `#[wren_methods]` code is identical.
 
-use wren_core::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenForeign};
+use wren_core::foreign::{ForeignClassRegistry, ForeignMethodRegistry};
 use wren_core::vm::CWrenVm;
 use wren_macros::{wren, wren_methods, WrenForeign};
 

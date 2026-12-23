@@ -48,7 +48,7 @@ use std::os::raw::{c_char, c_int};
 use std::sync::{Arc, Mutex};
 
 use crate::compiler::{Compiler, Instruction};
-use crate::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenSlotApi, WrenType};
+use crate::foreign::{Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi};
 use crate::objects::ObjFunction;
 use crate::value::Value;
 use wren_syntax::ast::Diagnostic;
@@ -76,6 +76,8 @@ pub enum CBackendError {
     RuntimeError(String),
     /// FFI / null pointer error.
     NullPointer(&'static str),
+    /// The module name contains a NUL byte, which the C VM cannot represent.
+    InvalidModuleName(String),
 }
 
 impl std::fmt::Display for CBackendError {
@@ -84,6 +86,7 @@ impl std::fmt::Display for CBackendError {
             Self::CompileError { message, .. } => write!(f, "compile error: {message}"),
             Self::RuntimeError(msg) => write!(f, "runtime error: {msg}"),
             Self::NullPointer(ctx) => write!(f, "null pointer: {ctx}"),
+            Self::InvalidModuleName(name) => write!(f, "invalid module name: {name:?}"),
         }
     }
 }
@@ -624,11 +627,16 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
                     };
                 };
                 ud.registered_method_indices.borrow_mut().push(allocate_idx);
-                let finalize = class_methods.finalize.and_then(|fin| {
-                    let (c_fn, idx) = register_c_finalizer(fin)?;
-                    ud.registered_finalizer_indices.borrow_mut().push(idx);
-                    Some(c_fn)
-                });
+                let finalize: ffi::WrenFinalizerFn = match class_methods.finalize {
+                    Finalizer::None => None,
+                    Finalizer::DropValue => Some(ffi::shimTypedFinalizer),
+                    Finalizer::Raw(finalizer) => {
+                        register_c_finalizer(finalizer).map(|(c_fn, idx)| {
+                            ud.registered_finalizer_indices.borrow_mut().push(idx);
+                            c_fn
+                        })
+                    }
+                };
                 return ffi::WrenForeignClassMethods {
                     allocate: Some(allocate_fn),
                     finalize,
@@ -786,7 +794,8 @@ impl CWrenVm {
     /// to C format, and executes on the C VM.
     pub fn interpret(&mut self, module_name: &str, source: &str) -> Result<()> {
         // 1. Create or get the C module.
-        let c_module_name = CString::new(module_name).unwrap();
+        let c_module_name = CString::new(module_name)
+            .map_err(|_| CBackendError::InvalidModuleName(module_name.to_string()))?;
         let c_module = unsafe { ffi::shimGetOrCreateModule(self.vm, c_module_name.as_ptr()) };
         if c_module.is_null() {
             return Err(CBackendError::NullPointer("shimGetOrCreateModule"));
@@ -865,7 +874,8 @@ impl CWrenVm {
         string_pool: &crate::pools::StringPool,
         function_pool: &crate::pools::FunctionPool,
     ) -> Result<()> {
-        let c_module_name = CString::new(module_name).unwrap();
+        let c_module_name = CString::new(module_name)
+            .map_err(|_| CBackendError::InvalidModuleName(module_name.to_string()))?;
         let c_module = unsafe { ffi::shimGetOrCreateModule(self.vm, c_module_name.as_ptr()) };
         if c_module.is_null() {
             return Err(CBackendError::NullPointer("shimGetOrCreateModule"));
@@ -962,150 +972,22 @@ impl CWrenVm {
 
 // ── WrenSlotApi implementation for CWrenVm ─────────────────────────────
 
-// The handle-taking methods cannot be `unsafe fn`: their signatures come from
-// the trait. The contract for the `WrenHandle` pointers they dereference is
-// documented on `WrenSlotApi` itself.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-impl WrenSlotApi for CWrenVm {
-    fn get_slot_count(&self) -> usize {
-        unsafe { ffi::wrenGetSlotCount(self.vm) as usize }
+impl RawVm for CWrenVm {
+    fn raw_vm(&self) -> *mut ffi::WrenVM {
+        self.vm
     }
+}
 
-    fn ensure_slots(&self, count: usize) {
-        unsafe { ffi::wrenEnsureSlots(self.vm, count as c_int) };
-    }
+impl WrenSlotApi for CWrenVm {}
 
-    fn get_slot_bool(&self, slot: usize) -> crate::error::WrenResult<bool> {
-        Ok(unsafe { ffi::wrenGetSlotBool(self.vm, slot as c_int) })
-    }
-
-    fn get_slot_double(&self, slot: usize) -> crate::error::WrenResult<f64> {
-        Ok(unsafe { ffi::wrenGetSlotDouble(self.vm, slot as c_int) })
-    }
-
-    fn get_slot_string(&self, slot: usize) -> crate::error::WrenResult<String> {
-        let ptr = unsafe { ffi::wrenGetSlotString(self.vm, slot as c_int) };
-        if ptr.is_null() {
-            return Err(crate::error::WrenError::Foreign(
-                "null string in slot".to_string(),
-            ));
-        }
-        Ok(unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .unwrap_or("")
-            .to_string())
-    }
-
-    fn get_list_count(&self, slot: usize) -> usize {
-        unsafe { ffi::wrenGetListCount(self.vm, slot as c_int) as usize }
-    }
-
-    fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) {
-        unsafe {
-            ffi::wrenGetListElement(
-                self.vm,
-                list_slot as c_int,
-                index as c_int,
-                elem_slot as c_int,
-            );
-        };
-    }
-
-    fn set_slot_bool(&self, slot: usize, value: bool) {
-        unsafe { ffi::wrenSetSlotBool(self.vm, slot as c_int, value) };
-    }
-
-    fn set_slot_double(&self, slot: usize, value: f64) {
-        unsafe { ffi::wrenSetSlotDouble(self.vm, slot as c_int, value) };
-    }
-
-    fn set_slot_null(&self, slot: usize) {
-        unsafe { ffi::wrenSetSlotNull(self.vm, slot as c_int) };
-    }
-
-    fn set_slot_string(&self, slot: usize, value: &str) {
-        let c_str = CString::new(value).unwrap_or_default();
-        unsafe { ffi::wrenSetSlotString(self.vm, slot as c_int, c_str.as_ptr()) };
-    }
-
-    fn get_slot_type(&self, slot: usize) -> WrenType {
-        let t = unsafe { ffi::wrenGetSlotType(self.vm, slot as c_int) };
-        match t {
-            ffi::CWrenType::Bool => WrenType::Bool,
-            ffi::CWrenType::Num => WrenType::Num,
-            ffi::CWrenType::Foreign => WrenType::Foreign,
-            ffi::CWrenType::List => WrenType::List,
-            ffi::CWrenType::Map => WrenType::Map,
-            ffi::CWrenType::Null => WrenType::Null,
-            ffi::CWrenType::String => WrenType::String,
-            ffi::CWrenType::Unknown => WrenType::Unknown,
-        }
-    }
-
-    unsafe fn set_slot_new_foreign(&self, slot: usize, class_slot: usize, size: usize) -> *mut u8 {
-        unsafe {
-            ffi::wrenSetSlotNewForeign(self.vm, slot as c_int, class_slot as c_int, size) as *mut u8
-        }
-    }
-
-    unsafe fn get_slot_foreign(&self, slot: usize) -> *mut u8 {
-        unsafe { ffi::wrenGetSlotForeign(self.vm, slot as c_int) as *mut u8 }
-    }
-
-    fn get_variable(&self, module: &str, name: &str, slot: usize) {
-        let module_c = CString::new(module).unwrap_or_default();
-        let name_c = CString::new(name).unwrap_or_default();
-        unsafe { ffi::wrenGetVariable(self.vm, module_c.as_ptr(), name_c.as_ptr(), slot as c_int) };
-    }
-
-    fn abort_fiber(&self, slot: usize) {
-        unsafe { ffi::wrenAbortFiber(self.vm, slot as c_int) };
-    }
-
-    fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
-        let sig = CString::new(signature).unwrap_or_default();
-        unsafe { ffi::wrenMakeCallHandle(self.vm, sig.as_ptr()) }
-    }
-
-    fn call(&self, method: *mut ffi::WrenHandle) -> crate::error::WrenResult<()> {
-        // Safe here: `CWrenVm` is the host handle, so callers invoke this from
-        // top-level context (no foreign-method frames active). See the trait
-        // doc on `WrenSlotApi::call` for the reentrancy constraint.
-        match unsafe { ffi::wrenCall(self.vm, method) } {
-            WrenInterpretResult::Success => Ok(()),
-            WrenInterpretResult::CompileError => Err(crate::error::WrenError::Foreign(
-                "wrenCall: compile error".to_string(),
-            )),
-            WrenInterpretResult::RuntimeError => {
-                let msg = self
-                    .runtime_errors
-                    .lock()
-                    .unwrap()
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "wrenCall: runtime error".to_string());
-                Err(crate::error::WrenError::Foreign(msg))
-            }
-        }
-    }
-
-    fn get_slot_handle(&self, slot: usize) -> *mut ffi::WrenHandle {
-        unsafe { ffi::wrenGetSlotHandle(self.vm, slot as c_int) }
-    }
-
-    fn set_slot_handle(&self, slot: usize, handle: *mut ffi::WrenHandle) {
-        unsafe { ffi::wrenSetSlotHandle(self.vm, slot as c_int, handle) };
-    }
-
-    fn release_handle(&self, handle: *mut ffi::WrenHandle) {
-        if !handle.is_null() {
-            unsafe { ffi::wrenReleaseHandle(self.vm, handle) };
-        }
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
+/// The most recent runtime error reported by `vm`, if any.
+///
+/// # Safety
+/// `vm` must have been created by [`CWrenVm`].
+pub(crate) unsafe fn last_runtime_error(vm: *mut ffi::WrenVM) -> Option<String> {
+    let user_data = unsafe { ffi::wrenGetUserData(vm) } as *const UserData;
+    let errors = unsafe { (*user_data).runtime_errors.lock() };
+    errors.unwrap().last().cloned()
 }
 
 impl Drop for CWrenVm {

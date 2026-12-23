@@ -177,6 +177,8 @@ extern "C" {
     pub fn wrenGetSlotDouble(vm: *mut WrenVM, slot: c_int) -> c_double;
     pub fn wrenGetSlotBool(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn wrenGetSlotString(vm: *mut WrenVM, slot: c_int) -> *const c_char;
+    pub fn wrenGetSlotBytes(vm: *mut WrenVM, slot: c_int, length: *mut c_int) -> *const c_char;
+    pub fn wrenSetSlotBytes(vm: *mut WrenVM, slot: c_int, bytes: *const c_char, length: usize);
     pub fn wrenGetSlotHandle(vm: *mut WrenVM, slot: c_int) -> *mut WrenHandle;
     pub fn wrenGetSlotForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
     pub fn wrenSetSlotNewForeign(
@@ -201,6 +203,7 @@ extern "C" {
         name: *const c_char,
         slot: c_int,
     );
+    pub fn wrenHasModule(vm: *mut WrenVM, module: *const c_char) -> bool;
     pub fn wrenHasVariable(vm: *mut WrenVM, module: *const c_char, name: *const c_char) -> bool;
 
     // User data
@@ -279,6 +282,11 @@ extern "C" {
     pub fn shimPushRoot(vm: *mut WrenVM, func: *mut ObjFn);
     pub fn shimPopRoot(vm: *mut WrenVM);
 
+    pub fn shimTypedFinalizer(data: *mut c_void);
+    pub fn shimSlotIsTypedClass(vm: *mut WrenVM, slot: c_int) -> bool;
+    pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
+    pub fn shimCallArity(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
+
     pub fn shimSetCompileModuleFn(
         func: Option<
             unsafe extern "C" fn(
@@ -289,6 +297,13 @@ extern "C" {
         >,
     );
 }
+
+/// `shimCallArity`: no slots have been set up.
+pub const SHIM_CALL_NO_SLOTS: c_int = -1;
+/// `shimCallArity`: a foreign method is running.
+pub const SHIM_CALL_REENTRANT: c_int = -2;
+/// `shimCallArity`: the handle does not hold a method.
+pub const SHIM_CALL_NOT_A_METHOD: c_int = -3;
 
 // ── Debug hook API (feature = "debug") ─────────────────────────────────
 

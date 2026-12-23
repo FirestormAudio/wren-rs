@@ -10,18 +10,3 @@ error[E0599]: no variant, associated function, or constant named `default` found
   = note: the following trait defines an item `default`, perhaps you need to implement it:
           candidate #1: `Default`
   = note: this error originates in the derive macro `WrenForeign` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0599]: no variant, associated function, or constant named `allocate` found for enum `NotAStruct` in the current scope
- --> tests/fail/derive_on_enum.rs:4:10
-  |
-4 | #[derive(WrenForeign)]
-  |          ^^^^^^^^^^^ variant, associated function, or constant not found in `NotAStruct`
-5 | enum NotAStruct {
-  | --------------- variant, associated function, or constant `allocate` not found for this enum
-  |
-  = help: items from traits can only be used if the trait is in scope
-  = note: this error originates in the derive macro `WrenForeign` (in Nightly builds, run with -Z macro-backtrace for more info)
-help: trait `WrenForeign` which provides `allocate` is implemented but not in scope; perhaps you want to import it
-  |
-1 + use wren_core::WrenForeign;
-  |
