@@ -45,9 +45,13 @@ pub(crate) const fn operator(name: &str) -> u16 {
 
 /// Numbers the signatures of all methods. A class has an array of methods, in
 /// which this is the index.
+///
+/// They are never freed, as in upstream. There can be up to 65536.
 pub(crate) struct Symbols {
     names: Vec<String>,
     numbers: HashMap<String, u16>,
+    /// About how much memory the other fields use, in bytes.
+    size: usize,
 }
 
 impl Symbols {
@@ -55,6 +59,7 @@ impl Symbols {
         let mut symbols = Self {
             names: Vec::new(),
             numbers: HashMap::new(),
+            size: 0,
         };
         for operator in OPERATORS {
             symbols.intern(operator);
@@ -75,7 +80,12 @@ impl Symbols {
         let number = u16::try_from(self.names.len()).ok()?;
         self.names.push(name.into());
         self.numbers.insert(name.into(), number);
+        self.size += 2 * (size_of::<String>() + name.len()) + 2 * size_of::<usize>();
         Some(number)
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
     }
 
     pub(crate) fn len(&self) -> usize {

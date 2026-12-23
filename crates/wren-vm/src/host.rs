@@ -62,8 +62,10 @@ pub(crate) struct Host {
     /// What the last fiber returned.
     pub(crate) result: Raw,
     /// If the error is from a call that a foreign method made, the functions that
-    /// led to it there.
-    pub(crate) trace: Vec<StackFrame>,
+    /// led to it there, and how many are missing in the middle.
+    pub(crate) trace: (Vec<StackFrame>, usize),
+    /// Something that is in use while garbage is collected.
+    pub(crate) kept: Raw,
 }
 
 impl Host {
@@ -75,13 +77,15 @@ impl Host {
             nested: Vec::new(),
             stub,
             result: Raw::NULL,
-            trace: Vec::new(),
+            trace: (Vec::new(), 0),
+            kept: Raw::NULL,
         }
     }
 
     /// Mark what Rust code uses.
     pub(crate) fn mark(&self, heap: &mut Heap) {
         heap.mark(self.stub.into());
+        heap.mark(self.kept);
         for call in &self.nested {
             call.mark(heap);
         }
@@ -117,8 +121,13 @@ impl Vm {
     }
 
     /// Create a value, and keep it alive with a handle.
+    ///
+    /// This fails if it needs more memory than
+    /// [`Config::max_heap_size`](crate::Config::max_heap_size) allows. Values that
+    /// neither scripts nor handles refer to are freed first.
     pub fn create(&mut self, value: impl IntoWren) -> Result<Handle, Error> {
         self.check_usable();
+        self.collect_if_needed(Raw::NULL)?;
         let raw = self.convert(value)?;
         Ok(Handle::new(&self.host.handles, raw))
     }

@@ -685,7 +685,7 @@ mod random {
         let (mut vm, output) = vm(
             &[],
             Config {
-                max_heap_size: 300_000,
+                max_heap_size: 500_000,
                 ..Config::default()
             },
         );

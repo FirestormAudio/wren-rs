@@ -138,7 +138,8 @@ fn install_functions(vm: &mut Vm) {
     });
     getter!(vm, "isNan", Value::bool, |number| number.is_nan());
     vm.primitive(vm.core.num, "toString", |vm, receiver, _, _| {
-        Ok(vm.string(&number_to_string(this(receiver))))
+        vm.heap
+            .try_string(number_to_string(this(receiver)).as_bytes())
     });
 
     binary!(vm, "atan(_)", "x value", Value::number, |y, x| {
@@ -215,12 +216,12 @@ fn bits(bits: u32) -> Value {
 #[inline(always)]
 fn range(vm: &mut Vm, from: Value, to: Value, inclusive: bool) -> Result<Value, Raised> {
     let to = vm.expect_number(to, "Right hand side of range")?;
-    let range = vm.heap.new_range(Range {
+    let range = vm.heap.try_new_range(Range {
         from: this(from),
         to,
         inclusive,
     });
-    Ok(range.into())
+    Ok(range?.into())
 }
 
 #[cfg(test)]

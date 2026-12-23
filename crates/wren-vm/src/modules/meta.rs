@@ -1,6 +1,7 @@
 //! The module `meta`, which compiles code at run time.
 
 use crate::heap::{Closure, List};
+use crate::loader::LoadError;
 use crate::modules::BuiltIn;
 use crate::value::Value;
 use crate::vm::{Raised, Vm};
@@ -18,6 +19,9 @@ pub(super) const MODULE: BuiltIn = BuiltIn {
 /// The arguments are the source code, whether it is an expression, and whether to
 /// report errors. Returns `null` if it does not compile.
 fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
+    // The copy, and what replaces bytes that aren't valid.
+    let size = vm.bytes(args[1]).map_or(0, <[u8]>::len) * 4;
+    vm.heap.check_available(size)?;
     let Some(source) = vm.c_string(args[1]) else {
         return vm.raise("Source code must be a string.");
     };
@@ -27,6 +31,7 @@ fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         return vm.raise("This has to be called from a method.");
     };
     let module = vm.module_of(caller.closure);
+    vm.check_source(&source)?;
     match vm.load(module, &source, args[2] == Value::TRUE) {
         Ok(function) => {
             let closure = Closure {
@@ -35,7 +40,8 @@ fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
             };
             Ok(vm.heap.new_closure(closure).into())
         }
-        Err(error) => {
+        Err(LoadError::OutOfMemory) => vm.raise("Out of memory."),
+        Err(LoadError::Compile(error)) => {
             if args[3] == Value::TRUE {
                 (vm.config.compile_error)(&error);
             }
@@ -53,6 +59,9 @@ fn module_variables(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         return Ok(Value::NULL);
     };
     let names = vm.program.modules[module].variable_names();
-    let items = names.map(|name| vm.heap.string(name.as_bytes())).collect();
-    Ok(vm.heap.new_list(List { items }).into())
+    let mut items = vm.heap.with_capacity(names.len())?;
+    for name in names {
+        items.push(vm.heap.try_string(name.as_bytes())?);
+    }
+    Ok(vm.heap.try_new_list(List { items })?.into())
 }

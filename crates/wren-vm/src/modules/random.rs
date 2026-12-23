@@ -92,7 +92,8 @@ fn allocate(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         class: Some(class),
         data: Some(Rc::new(RefCell::new(Well512::default()))),
     };
-    Ok(vm.heap.new_foreign(object).into())
+    vm.heap.check(size_of::<Well512>())?;
+    Ok(vm.heap.try_new_foreign(object)?.into())
 }
 
 fn generator(vm: &mut Vm, this: Value) -> Result<RefMut<'_, Well512>, Raised> {

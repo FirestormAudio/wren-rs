@@ -192,7 +192,7 @@ when the handle is replaced or the VM dropped.
   `&str` or `String`). If a method passes on the error of a call, the trace has the frames on both sides.
 - **Modules.** `Config::resolve_module` and `load_module` are optional callbacks. If there is no source for a module with bindings, the VM uses
   the declarations from the macros. The modules of the VM come last. Names of foreign classes and methods are looked up once, when the `class` statement runs.
-- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. Not implemented yet: `vm.set_budget(Some(n))` allows `n` loop iterations and
+- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. Creating a value from Rust fails if that exceeds `max_heap_size` by more than 1/8. Not implemented yet: `vm.set_budget(Some(n))` allows `n` loop iterations and
   calls. All raise ordinary errors. A spent budget stays spent, so a script that catches the error fails again at its next loop or call.
 - **Debugger.** Not implemented yet. `vm.attach_debugger(Box<dyn Debugger>)`. Its method `event(&mut self, Event, &Paused) -> Flow` runs at each new line and error,
   and can wait there, as `wren-dap` does. `Paused` shows fibers, frames, variables and fields. It can't call Wren, like today's evaluator.

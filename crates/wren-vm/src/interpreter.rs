@@ -1,15 +1,14 @@
 //! Runs the instructions.
 
-use alloc::vec::Vec;
 use core::hint::black_box;
 use core::mem::take;
 
 use crate::builtins::map;
 use crate::bytecode::{op, Word, NO_CONSTANT};
-use crate::error::{Error, RuntimeError};
+use crate::error::{Error, RuntimeError, TRACE_END};
 use crate::heap::{Class, Closure, Instance, List, Map, Method, Range, Upvalue};
 use crate::host::Call;
-use crate::loader::WINDOW;
+use crate::loader::{LoadError, WINDOW};
 use crate::symbols::operator;
 use crate::value::{Id, Kind, Value};
 use crate::vm::{Config, FunctionId, Raised, Vm};
@@ -48,26 +47,75 @@ impl Vm {
     /// This also ends successfully if the script suspends its last fiber. A later
     /// script can resume it.
     pub fn interpret(&mut self, module: &str, source: &str) -> Result<(), Error> {
+        self.check_usable();
+        self.make_room_for(source)
+            .map_err(|Raised| Error::Runtime(self.take_message()))?;
         let module = self.module(Some(module));
         // This code is not part of the VM, even if the module is.
         self.program.modules[module].find_foreign = None;
         let function = self.load(module, source, false);
-        let function = function.map_err(Error::Compile)?;
+        let function = function.map_err(|error| match error {
+            LoadError::Compile(error) => Error::Compile(error),
+            LoadError::OutOfMemory => {
+                self.error = self.messages.out_of_memory;
+                Error::Runtime(self.take_message())
+            }
+        })?;
         self.run_function(function)
+    }
+
+    /// Collect garbage if there is too much. An error if that does not help. Only what
+    /// scripts and handles refer to stays, and `kept`.
+    #[inline]
+    pub(crate) fn collect_if_needed(&mut self, kept: Value) -> Result<(), Error> {
+        if !self.heap.should_collect() {
+            return Ok(());
+        }
+        self.host.kept = kept;
+        let result = self.collect_garbage(self.running(), false);
+        self.host.kept = Value::NULL;
+        result.map_err(|Raised| Error::Runtime(self.take_message()))
+    }
+
+    /// Collect garbage before source code is loaded, if there is too much.
+    fn make_room_for(&mut self, source: &str) -> Result<(), Raised> {
+        let running = self.running();
+        let is_ready = !self.heap.should_collect() || self.collect_garbage(running, false).is_ok();
+        if is_ready && self.check_source(source).is_ok() {
+            return Ok(());
+        }
+        self.error = Value::NULL;
+        self.heap.take_shortage();
+        self.collect_garbage(running, true)?;
+        let result = self.check_source(source);
+        if let Some(shortage) = self.heap.take_shortage() {
+            self.error = self.messages.of(shortage);
+        }
+        result
     }
 
     /// The error that stopped the interpreter. Leaves the VM ready to run again.
     pub(crate) fn take_error(&mut self) -> RuntimeError {
-        let mut trace = take(&mut self.host.trace);
-        trace.extend(self.stack_trace());
+        // First those that led to the error in a call that a foreign method made.
+        let (mut trace, mut omitted) = take(&mut self.host.trace);
+        let (calls, others) = self.stack_trace();
+        trace.extend(calls);
+        omitted += others;
+        if trace.len() > 2 * TRACE_END {
+            let middle = TRACE_END..trace.len() - TRACE_END;
+            omitted += middle.len();
+            trace.drain(middle);
+        }
         let error = RuntimeError {
             message: self.error_text(),
             trace,
+            omitted,
         };
-        let stack = take(&mut self.stack);
-        self.leave(&stack);
+        let mut stack = take(&mut self.stack);
+        self.leave(&mut stack);
         self.stack = stack;
         self.error = Value::NULL;
+        self.failed = None;
         error
     }
 
@@ -264,18 +312,38 @@ fn remainder(a: Value, b: Value) -> Option<Value> {
 /// Run the code from `next` on, until no fiber is left to run. If there is an error
 /// that no fiber catches, [`Vm::frames`] are left as they were at that time.
 pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
-    while let Err(Raised) = execute(vm, next) {
+    loop {
+        // There already is an error if there was no memory for the stack.
+        if vm.error == Value::NULL {
+            let Err(failed) = execute(vm, next) else {
+                return Ok(());
+            };
+            if let Some(again) = vm.make_room(failed) {
+                next = again;
+                continue;
+            }
+            vm.failed = Some(failed);
+        }
         let mut stack = take(&mut vm.stack);
         let caller = vm.unwind(&mut stack);
         vm.stack = stack;
         next = caller.ok_or(Raised)?;
+        vm.failed = None;
     }
-    Ok(())
 }
 
-/// Run the code from `start` on, until a fiber fails or none is left to run.
+/// The constant that an instruction refers to. The interpreter is faster if it only
+/// has one copy of this, for the most frequent instruction.
+#[cold]
 #[inline(never)]
-fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
+fn constant(code: &[Word], word: Word, ip: usize) -> Value {
+    Value::from_bits(code[word.target(ip)].0)
+}
+
+/// Run the code from `start` on, until a fiber fails or none is left to run. Returns
+/// which function failed, and the instruction after the one that did.
+#[inline(never)]
+fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
     // Being local variables lets the compiler keep them in registers.
     let mut code = take(&mut vm.program.code);
     let mut stack = take(&mut vm.stack);
@@ -285,11 +353,26 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
     let mut frame = window(&mut stack, base);
 
     let result = 'run: loop {
-        /// Stop because of the error in `vm.error`.
+        macro_rules! here {
+            () => {
+                Frame {
+                    closure,
+                    ip: ip as u32,
+                    base,
+                }
+            };
+        }
+        /// Stop because of an error, see [`Raised`].
         macro_rules! fail {
             () => {
                 break 'run Err(Raised)
             };
+        }
+        macro_rules! raise {
+            ($message:expr) => {{
+                let _ = vm.raise::<()>($message);
+                fail!()
+            }};
         }
         /// Continue in another fiber, or in the same one if it failed.
         macro_rules! switch {
@@ -307,21 +390,6 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 continue 'run;
             }};
         }
-        macro_rules! here {
-            () => {
-                Frame {
-                    closure,
-                    ip: ip as u32,
-                    base,
-                }
-            };
-        }
-        macro_rules! raise {
-            ($message:expr) => {{
-                let _ = vm.raise::<()>($message);
-                fail!()
-            }};
-        }
         /// Do something that needs the whole VM, and return the result unless it is an
         /// error. Then `frame` has to be set again.
         macro_rules! outside {
@@ -337,7 +405,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
         }
         macro_rules! collect {
             () => {
-                outside!(vm.collect_garbage(closure, base))
+                outside!(vm.collect_garbage(Some((closure, base)), false))
             };
         }
 
@@ -423,7 +491,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         continue 'run;
                     }
                     op::CONSTANT => {
-                        frame[a] = vm.program.constants[word.d() as usize];
+                        frame[a] = Value::from_bits(code[word.target(ip)].0);
                         continue 'run;
                     }
                     op::GLOBAL => {
@@ -496,8 +564,8 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         // Calls check that there is room for a window after their
                         // receiver, but not the instructions above.
                         let size = (base + word.d()) as usize + WINDOW;
-                        if stack.len() < size {
-                            stack.resize(size, Value::NULL);
+                        if stack.len() < size && vm.grow_stack(&mut stack, size).is_err() {
+                            fail!();
                         }
                         frame = window(&mut stack, base);
                         continue 'run;
@@ -648,8 +716,9 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
 
                     op::CALL => (word.a(), word.b(), word.d() as u16),
                     op::SUPER => {
-                        let superclass = vm.program.constants[code[ip].d() as usize];
+                        let next = code[ip];
                         ip += 1;
+                        let superclass = constant(&code, next, ip);
                         let symbol = word.d() as u16;
                         let Some(superclass) = superclass.as_object::<Class>() else {
                             unreachable!("methods are bound before they are called");
@@ -671,7 +740,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         values[..count].copy_from_slice(&stack[at..at + count]);
                         let superclass = match next.d() {
                             NO_CONSTANT => None,
-                            constant => vm.program.constants[constant as usize].as_object(),
+                            _ => constant(&code, next, ip).as_object(),
                         };
                         let class = superclass.unwrap_or_else(|| vm.class_of(values[0]));
                         let symbol = u16::from_le_bytes([next.b(), next.c()]);
@@ -759,7 +828,10 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
 
                     op::CLOSURE | op::METHOD_CLOSURE => {
                         let function = FunctionId(word.d());
-                        frame[a] = vm.new_closure(function, closure, base).into();
+                        let Ok(new) = vm.new_closure(function, closure, base) else {
+                            fail!();
+                        };
+                        frame[a] = new.into();
                         continue 'run;
                     }
                     op::CLOSE_UPVALUES => {
@@ -772,7 +844,10 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                             raise!("Only classes can be constructed.");
                         };
                         let num_fields = vm.heap.class(class).num_fields;
-                        frame[0] = vm.heap.new_instance(class, num_fields).into();
+                        let Ok(instance) = vm.heap.try_new_instance(class, num_fields) else {
+                            fail!();
+                        };
+                        frame[0] = instance.into();
                         continue 'run;
                     }
                     op::CLASS => {
@@ -797,7 +872,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         continue 'run;
                     }
                     op::IMPORT_VARIABLE => {
-                        let name = vm.program.constants[word.d() as usize];
+                        let name = constant(&code, word, ip);
                         let Ok(value) = vm.import_variable(name) else {
                             fail!();
                         };
@@ -886,33 +961,25 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
         if vm.heap.should_collect() {
             collect!();
         }
-        if vm.frames.len() >= vm.config.max_call_depth {
-            raise!("Stack overflow.");
+        if vm.frames.len() == vm.frames.capacity() && vm.grow_frames().is_err() {
+            fail!();
+        }
+        let size = callee_base as usize + WINDOW;
+        if stack.len() < size && vm.grow_stack(&mut stack, size).is_err() {
+            fail!();
         }
         vm.frames.push(here!());
         closure = callee;
         ip = start as usize;
         base = callee_base;
-        if stack.len() < base as usize + WINDOW {
-            grow(&mut stack, base as usize + WINDOW);
-        }
         frame = window(&mut stack, base);
     };
 
-    if result.is_err() {
-        vm.frames.push(Frame {
-            closure,
-            ip: ip as u32,
-            base,
-        });
-    }
     vm.program.code = code;
     vm.stack = stack;
-    result
-}
-
-#[cold]
-#[inline(never)]
-pub(crate) fn grow(stack: &mut Vec<Value>, size: usize) {
-    stack.resize(size.max(stack.len() * 2), Value::NULL);
+    result.map_err(|Raised| Frame {
+        closure,
+        ip: ip as u32,
+        base,
+    })
 }

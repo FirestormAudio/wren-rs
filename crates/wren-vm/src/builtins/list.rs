@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 
+use crate::builtins::receiver;
 use crate::builtins::slice::Slice;
-use crate::builtins::{out_of_memory, receiver, with_capacity};
 use crate::heap::{List, Range};
 use crate::value::{Id, Value};
 use crate::vm::{Raised, Vm};
@@ -33,13 +33,13 @@ fn filled(vm: &mut Vm, _: Value, size: Value, value: Value) -> Result<Value, Rai
         return vm.raise("Size cannot be negative.");
     }
     let size = size as usize;
-    let mut items = with_capacity(vm, size)?;
+    let mut items = vm.heap.with_capacity(size)?;
     items.resize(size, value);
-    Ok(vm.heap.new_list(List { items }).into())
+    Ok(vm.heap.try_new_list(List { items })?.into())
 }
 
 fn new(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    Ok(vm.heap.new_list(List::default()).into())
+    Ok(vm.heap.try_new_list(List::default())?.into())
 }
 
 fn subscript(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Value, Raised> {
@@ -60,10 +60,10 @@ fn subscript_slowly(vm: &mut Vm, list: Id<List>, index: Value) -> Result<Value, 
         return vm.raise("Subscript must be a number or a range.");
     };
     let slice = Slice::new(vm, range, vm.heap.list(list).items.len())?;
-    let mut items = with_capacity(vm, slice.count)?;
+    let mut items = vm.heap.with_capacity(slice.count)?;
     let source = &vm.heap.list(list).items;
     items.extend(slice.indices().map(|index| source[index]));
-    Ok(vm.heap.new_list(List { items }).into())
+    Ok(vm.heap.try_new_list(List { items })?.into())
 }
 
 #[cold]
@@ -95,43 +95,14 @@ fn set_subscript_slowly(
 }
 
 fn add(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, Raised> {
-    push(vm, receiver(this), value)?;
+    vm.heap.push(receiver(this), value)?;
     Ok(value)
 }
 
 /// Adds an item of a list literal.
 fn add_core(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, Raised> {
-    push(vm, receiver(this), value)?;
+    vm.heap.push(receiver(this), value)?;
     Ok(this)
-}
-
-#[inline(always)]
-fn push(vm: &mut Vm, list: Id<List>, value: Value) -> Result<(), Raised> {
-    let items = &mut vm.heap.list_mut(list).items;
-    if items.len() < items.capacity() {
-        items.push(value);
-        return Ok(());
-    }
-    grow(vm, list)?;
-    vm.heap.push(list, value);
-    Ok(())
-}
-
-/// Make room for more items in a full list.
-#[cold]
-fn grow(vm: &mut Vm, list: Id<List>) -> Result<(), Raised> {
-    let max = vm.config.max_heap_size;
-    let items = &mut vm.heap.list_mut(list).items;
-    let before = size(items);
-    let additional = items.len().max(4);
-    if before.saturating_add(additional * size_of::<Value>()) > max
-        || items.try_reserve_exact(additional).is_err()
-    {
-        return out_of_memory(vm);
-    }
-    let after = size(items);
-    vm.heap.resized(before, after);
-    Ok(())
 }
 
 /// The memory that items use, in bytes.
@@ -159,7 +130,7 @@ fn insert(vm: &mut Vm, this: Value, index: Value, value: Value) -> Result<Value,
     // Inserting after the last item is fine.
     let index = vm.expect_index(index, len + 1, "Index")?;
     if len == vm.heap.list(list).items.capacity() {
-        grow(vm, list)?;
+        vm.heap.grow(list)?;
     }
     vm.heap.list_mut(list).items.insert(index, value);
     Ok(value)
@@ -214,10 +185,10 @@ fn take(vm: &mut Vm, list: Id<List>, index: usize) -> Value {
     let items = &mut vm.heap.list_mut(list).items;
     let removed = items.remove(index);
     if items.len() < items.capacity() / 4 {
-        let before = size(items);
-        items.shrink_to(items.capacity() / 2);
-        let after = size(items);
-        vm.heap.resized(before, after);
+        let mut items = core::mem::take(items);
+        let capacity = items.capacity() / 2;
+        vm.heap.shrink(&mut items, capacity);
+        vm.heap.list_mut(list).items = items;
     }
     removed
 }
@@ -465,7 +436,8 @@ mod tests {
             assert_eq!(result, out_of_memory);
         }
 
-        vm.config.max_heap_size = 1000;
+        list(&mut vm, &[]);
+        vm.heap.set_max(vm.heap.memory() + 1000);
         let result = call(&mut vm, class, "filled(_,_)", &[n(126.0), n(0.0)]);
         assert_eq!(result, out_of_memory);
         let list = call(&mut vm, class, "filled(_,_)", &[n(125.0), n(0.0)]).unwrap();

@@ -34,11 +34,16 @@ pub(crate) fn install_bool_and_null(vm: &mut Vm) {
         Ok(Value::bool(this == Value::FALSE))
     });
     vm.primitive(class, "toString", |vm, this, _, _| {
-        Ok(vm.string(if this == Value::TRUE { "true" } else { "false" }))
+        let text: &[u8] = if this == Value::TRUE {
+            b"true"
+        } else {
+            b"false"
+        };
+        vm.heap.try_string(text)
     });
     let class = vm.core.null;
     vm.primitive(class, "!", |_, _, _, _| Ok(Value::TRUE));
-    vm.primitive(class, "toString", |vm, _, _, _| Ok(vm.string("null")));
+    vm.primitive(class, "toString", |vm, _, _, _| vm.heap.try_string(b"null"));
 }
 
 fn equal(vm: &mut Vm, this: Value, other: Value, _: Value) -> Result<Value, Raised> {
@@ -67,7 +72,7 @@ fn to_string(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Rais
     let name = vm.heap.class(vm.class_of(this)).name;
     let name = vm.bytes(name).unwrap_or_default();
     let text = [b"instance of ", name].concat();
-    Ok(vm.heap.string(&text))
+    vm.heap.try_string(&text)
 }
 
 /// The class that a method of `Class` was called on. A class can inherit from a
@@ -109,7 +114,7 @@ mod tests {
     fn objects_have_default_operators() {
         let mut vm = Vm::bare(Config::default());
         let name = vm.string("Point");
-        let class = vm.new_class(name, vm.core.object, 0);
+        let class = vm.new_class(name, vm.core.object, 0).unwrap();
         let [a, b] = [(); 2].map(|()| Value::from(vm.heap.new_instance(class, 0)));
         for (signature, args, result) in [
             ("!", &[][..], Value::FALSE),
@@ -128,8 +133,8 @@ mod tests {
     fn is_looks_at_all_superclasses() {
         let mut vm = Vm::bare(Config::default());
         let names = ["Base", "Derived"].map(|name| vm.string(name));
-        let base = vm.new_class(names[0], vm.core.object, 0);
-        let derived = vm.new_class(names[1], base, 0);
+        let base = vm.new_class(names[0], vm.core.object, 0).unwrap();
+        let derived = vm.new_class(names[1], base, 0).unwrap();
         let object = Value::from(vm.heap.new_instance(derived, 0));
         for (value, class, result) in [
             (object, derived, true),

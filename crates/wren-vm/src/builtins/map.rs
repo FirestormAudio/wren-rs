@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use crate::builtins::{receiver, with_capacity};
+use crate::builtins::receiver;
 use crate::heap::{hash_bytes, Class, Entry, Map, Range, Str};
 use crate::value::{Id, Kind, Value};
 use crate::vm::{Raised, Vm};
@@ -146,7 +146,7 @@ fn find_object(vm: &mut Vm, map: Id<Map>, key: Value) -> Result<Result<usize, us
 }
 
 fn new(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    Ok(vm.heap.new_map(Map::default()).into())
+    Ok(vm.heap.try_new_map(Map::default())?.into())
 }
 
 fn subscript(vm: &mut Vm, this: Value, key: Value, _: Value) -> Result<Value, Raised> {
@@ -200,7 +200,7 @@ pub(crate) fn insert(vm: &mut Vm, id: Id<Map>, key: Value, value: Value) -> Resu
 #[cold]
 #[inline(never)]
 fn resize(vm: &mut Vm, map: Id<Map>, capacity: usize) -> Result<(), Raised> {
-    let mut entries: Vec<Entry> = with_capacity(vm, capacity)?;
+    let mut entries: Vec<Entry> = vm.heap.with_capacity(capacity)?;
     entries.resize(capacity, EMPTY);
     for &entry in &vm.heap.map(map).entries {
         let key = entry.key;
@@ -239,7 +239,10 @@ fn remove(vm: &mut Vm, this: Value, key: Value, _: Value) -> Result<Value, Raise
     if map.count == 0 {
         replace_entries(vm, id, Vec::new());
     } else if smaller >= MIN_CAPACITY && map.count < max_count(smaller) {
-        resize(vm, id, smaller)?;
+        // Without memory for the smaller table, the map keeps the one it has.
+        if resize(vm, id, smaller).is_err() {
+            vm.heap.take_shortage();
+        }
     }
     Ok(value)
 }
@@ -557,8 +560,8 @@ mod tests {
     #[test]
     fn huge_maps_are_an_error() {
         let mut vm = Vm::bare(Config::default());
-        vm.config.max_heap_size = 1000;
         let map = with_count(&mut vm, 24);
+        vm.heap.set_max(vm.heap.memory() + 1000);
         let out_of_memory: Result<Value, String> = Err("Out of memory.".into());
         for signature in ["[_]=(_)", "addCore_(_,_)"] {
             let result = call(&mut vm, map, signature, &[n(24.0), n(0.0)]);
