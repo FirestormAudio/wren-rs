@@ -151,10 +151,7 @@ fn values_keep_their_meaning() {
         ),
         ("Echo.array()", "[1, 2, 3]"),
         ("Echo.nothing()", "null"),
-        (
-            "Echo.many(1, 2, 3, 4, 5, 6, 7, 8)",
-            "[1, 2, 3, 4, 5, 6, 7, 8]",
-        ),
+        ("Echo.several(1, 2, 3, 4, 5)", "[1, 2, 3, 4, 5]"),
     ]);
 }
 

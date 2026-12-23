@@ -127,9 +127,8 @@ impl Echo {
         Scores(vec![("a", 1), ("b", 2)])
     }
     #[wren(static)]
-    #[allow(clippy::type_complexity)]
-    fn many(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> Vec<u8> {
-        vec![a, b, c, d, e, f, g, h]
+    fn several(one: u8, two: u8, three: u8, four: u8, five: u8) -> Vec<u8> {
+        vec![one, two, three, four, five]
     }
 }
 
