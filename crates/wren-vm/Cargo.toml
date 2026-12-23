@@ -1,0 +1,19 @@
+[package]
+name = "wren-vm"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "VM for the Wren programming language in safe Rust"
+readme = "README.md"
+
+[dependencies]
+hashbrown = "0.16"
+libm = "0.2"
+wren-compiler = { workspace = true }
+wren-syntax = { workspace = true }
+
+[lints]
+workspace = true

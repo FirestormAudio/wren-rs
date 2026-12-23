@@ -2,6 +2,7 @@
 members = [
     "crates/wren-vm-sys",
     "crates/wren-compiler",
+    "crates/wren-vm",
     "crates/wren-core",
     "crates/wren-cli",
     "crates/wren-macros",
@@ -48,6 +49,7 @@ inherits = "release"
 cc = "1"
 wren-syntax  = { path = "crates/wren-syntax",  version = "0.5.0", default-features = false }
 wren-compiler = { path = "crates/wren-compiler", version = "0.5.0" }
+wren-vm      = { path = "crates/wren-vm",      version = "0.5.0" }
 wren-vm-sys  = { path = "crates/wren-vm-sys",  version = "0.5.0" }
 wren-core    = { path = "crates/wren-core",    version = "0.5.0" }
 wren-macros  = { path = "crates/wren-macros",  version = "0.5.0" }
