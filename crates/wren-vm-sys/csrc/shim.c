@@ -450,6 +450,15 @@ void shimTypedFinalizer(void* data)
     ((ShimForeignHeader*)data)->drop(data);
 }
 
+void shimFinalize(WrenVM* vm, WrenFinalizerFn finalizer, void* data)
+{
+    ShimUserData* user = (ShimUserData*)vm->config.userData;
+    bool before = user->lent;
+    user->lent = true;
+    finalizer(data);
+    user->lent = before;
+}
+
 // Whether [classObj] was bound with shimTypedFinalizer, which means that every
 // instance of it starts with a ShimForeignHeader.
 static bool isTypedForeignClass(WrenVM* vm, ObjClass* classObj)

@@ -117,12 +117,17 @@ void shimTypedFinalizer(void* data);
 // Whether [slot] holds a class bound with shimTypedFinalizer.
 bool shimSlotIsTypedClass(WrenVM* vm, int slot);
 
-// The start of the user data of each VM that has typed foreign objects.
+// The start of the user data of each VM that has foreign objects.
 typedef struct
 {
     // The symbol of the finalizers, or -1 if it is not known yet.
     int finalizeSymbol;
+    // Whether the host can't use the VM now, as in a finalizer.
+    bool lent;
 } ShimUserData;
+
+// Call [finalizer]. build.rs makes wren_vm.c use this for all finalizers.
+void shimFinalize(WrenVM* vm, WrenFinalizerFn finalizer, void* data);
 
 // Whether the value in [slot] can be used as a key in a map.
 bool shimSlotIsMapKey(WrenVM* vm, int slot);

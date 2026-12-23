@@ -20,6 +20,7 @@ fn main() {
     let (vm, optional) = (wren.join("vm"), wren.join("optional"));
 
     let mut vm_patches = FOREIGN_CALLS.to_vec();
+    vm_patches.push(FINALIZERS);
     if env::var_os("CARGO_FEATURE_DEBUG").is_some() {
         vm_patches.extend(DEBUG_HOOKS);
     }
@@ -142,6 +143,13 @@ const FOREIGN_CALLS: [Patch; 6] = [
   }\n",
     ),
 ];
+
+/// Finalizers run in the middle of a garbage collection.
+const FINALIZERS: Patch = (
+    "  finalizer(foreign->data);\n",
+    1,
+    "  shimFinalize(vm, finalizer, foreign->data);\n",
+);
 
 /// Hooks for the debugger, which are called before each instruction and before
 /// a runtime error unwinds the stack.

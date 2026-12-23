@@ -76,10 +76,13 @@ type LoadModuleFn = Option<Box<dyn Fn(&str) -> Option<String>>>;
 
 /// User-provided write function stored as user data on the C VM.
 ///
-/// The C side reads the first field.
+/// The first two fields are the C side's `ShimUserData`.
 #[repr(C)]
 struct UserData {
     finalize_symbol: Cell<c_int>,
+    /// Whether something borrows from the slots and objects of the VM, or it is
+    /// cleaning up an object.
+    lent: Cell<bool>,
     write_fn: Box<dyn Fn(&str)>,
     /// What went wrong since the last [`UserData::take_errors`].
     errors: RefCell<RuntimeError>,
@@ -98,8 +101,6 @@ struct UserData {
     /// Where the classes of foreign types are.
     classes: RefCell<HashMap<TypeId, ClassVariable>>,
     handles: Rc<HandleTable>,
-    /// Whether something borrows from the slots and objects of the VM.
-    lent: Cell<bool>,
 }
 
 /// A module variable. Modules are never freed, and keep the order of variables.
@@ -714,6 +715,7 @@ impl CWrenVm {
         );
         let user_data = Box::new(UserData {
             finalize_symbol: Cell::new(-1),
+            lent: Cell::new(false),
             write_fn: Box::new(write_fn),
             errors: RefCell::default(),
             resolve_module_fn: resolve_fn,
@@ -724,7 +726,6 @@ impl CWrenVm {
             replaced_modules: RefCell::default(),
             classes: RefCell::default(),
             handles: HandleTable::new(),
-            lent: Cell::new(false),
         });
 
         unsafe {
