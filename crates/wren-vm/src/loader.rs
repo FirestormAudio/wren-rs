@@ -164,6 +164,7 @@ struct Context<'a> {
     globals: RefCell<&'a mut Vec<Value>>,
     strings: RefCell<StringPool>,
     functions: RefCell<FunctionPool>,
+    max_nesting: usize,
 }
 
 impl CompilationContext for Context<'_> {
@@ -209,6 +210,10 @@ impl CompilationContext for Context<'_> {
     fn module_name(&self) -> String {
         self.module_name.clone()
     }
+
+    fn max_nesting(&self) -> usize {
+        self.max_nesting
+    }
 }
 
 impl Vm {
@@ -225,11 +230,15 @@ impl Vm {
             symbols,
             functions,
             heap,
+            config,
             ..
         } = self;
         let Module {
-            name, variables, ..
+            name,
+            variables,
+            find_foreign,
         } = &mut program.modules[module];
+        let is_built_in = name.is_none() || find_foreign.is_some();
         let context = Context {
             module_name: name.clone().unwrap_or_else(|| "core".into()),
             symbols: RefCell::new(symbols),
@@ -237,6 +246,11 @@ impl Vm {
             globals: RefCell::new(&mut program.globals),
             strings: RefCell::default(),
             functions: RefCell::default(),
+            max_nesting: if is_built_in {
+                usize::MAX
+            } else {
+                config.max_code_nesting
+            },
         };
         let unit = if is_expression {
             Compiler::compile_expression(&context, source)?

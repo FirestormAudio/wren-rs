@@ -825,3 +825,29 @@ fn instances_of_metaclasses_are_not_classes() {
         "A"
     );
 }
+
+#[test]
+fn code_nests_up_to_the_limit() {
+    let nested = |depth| format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+    for (max_code_nesting, accepted, rejected) in [(500, 60, 90), (1000, 130, 160)] {
+        let run = |source: &str| {
+            let config = Config {
+                max_code_nesting,
+                ..Config::default()
+            };
+            vm(config).0.interpret("main", source)
+        };
+        assert!(run(&nested(accepted)).is_ok());
+        assert!(matches!(run(&nested(rejected)), Err(Error::Compile(_))));
+    }
+}
+
+#[test]
+fn built_in_code_is_not_limited() {
+    let config = Config {
+        max_code_nesting: 30,
+        ..Config::default()
+    };
+    let source = "import \"random\" for Random\nRandom.new(1).float()";
+    assert!(vm(config).0.interpret("main", source).is_ok());
+}
