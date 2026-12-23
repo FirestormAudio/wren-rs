@@ -1,0 +1,5 @@
+# The toolchain of deluge-sdk.
+[toolchain]
+channel = "nightly-2026-11-06"
+targets = ["armv7a-none-eabihf"]
+components = ["rust-src", "llvm-tools-preview", "rustfmt"]
