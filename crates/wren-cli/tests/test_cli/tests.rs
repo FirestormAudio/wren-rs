@@ -1,18 +1,9 @@
-//! Integration tests for the Wren CLI binary.
-//!
-//! Uses `assert_cmd` to run the `wren` binary and check exit codes and output.
+use super::*;
 
-use assert_cmd::cargo::cargo_bin_cmd;
-use predicates::prelude::*;
-use std::fs;
-use tempfile::TempDir;
-
-/// Helper: create a temp .wren file with the given source and return (dir, path).
-fn wren_file(source: &str) -> (TempDir, std::path::PathBuf) {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("test.wren");
-    fs::write(&path, source).unwrap();
-    (dir, path)
+fn wren() -> Command {
+    let mut command = cargo_bin_cmd!("wren");
+    command.args(["--vm", VM]);
+    command
 }
 
 // ============================================================================
@@ -25,7 +16,7 @@ fn test_no_args_launches_repl() {
     // drive the REPL interactively in a unit test, but we can at least
     // verify it does NOT exit immediately with a non-zero code when stdin
     // is a pipe (the REPL should read EOF and exit 0).
-    cargo_bin_cmd!("wren").assert().success();
+    wren().assert().success();
 }
 
 // ============================================================================
@@ -35,7 +26,7 @@ fn test_no_args_launches_repl() {
 #[test]
 fn test_hello_world() {
     let (_dir, path) = wren_file(r#"System.print("Hello, World!")"#);
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -45,7 +36,7 @@ fn test_hello_world() {
 #[test]
 fn test_arithmetic() {
     let (_dir, path) = wren_file("System.print(2 + 3 * 4)");
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -55,10 +46,7 @@ fn test_arithmetic() {
 #[test]
 fn test_empty_script() {
     let (_dir, path) = wren_file("");
-    cargo_bin_cmd!("wren")
-        .arg(path.to_str().unwrap())
-        .assert()
-        .success();
+    wren().arg(path.to_str().unwrap()).assert().success();
 }
 
 #[test]
@@ -70,7 +58,7 @@ var y = 20
 System.print(x + y)
 ",
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -93,7 +81,7 @@ var g = Greeter.new("Wren")
 g.greet()
 "#,
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -107,7 +95,7 @@ g.greet()
 #[test]
 fn test_compile_error_exits_65() {
     let (_dir, path) = wren_file("var x = +++");
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .failure()
@@ -117,7 +105,7 @@ fn test_compile_error_exits_65() {
 #[test]
 fn test_runtime_error_exits_70() {
     let (_dir, path) = wren_file(r#"Fiber.abort("test error")"#);
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .failure()
@@ -126,7 +114,7 @@ fn test_runtime_error_exits_70() {
 
 #[test]
 fn test_nonexistent_file_exits_66() {
-    cargo_bin_cmd!("wren")
+    wren()
         .arg("nonexistent_file_that_does_not_exist.wren")
         .assert()
         .failure()
@@ -171,7 +159,7 @@ Helper.greet()
     )
     .unwrap();
 
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(main_path.to_str().unwrap())
         .assert()
         .success()
@@ -194,7 +182,7 @@ if (x > 5) {
 }
 "#,
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -214,7 +202,7 @@ while (i <= 5) {
 System.print(sum)
 ",
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -232,7 +220,7 @@ for (i in 1..5) {
 System.print(sum)
 ",
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -252,7 +240,7 @@ System.print(list.count)
 System.print(list[1])
 ",
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -269,7 +257,7 @@ System.print(map.count)
 System.print(map["a"])
 "#,
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -292,7 +280,7 @@ var addFive = makeClosure.call(5)
 System.print(addFive.call(3))
 ",
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -313,7 +301,7 @@ var fiber = Fiber.new {
 fiber.call()
 "#,
     );
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(path.to_str().unwrap())
         .assert()
         .success()
@@ -338,7 +326,7 @@ fn test_imports_do_not_depend_on_the_current_directory() {
     )
     .unwrap();
     for (directory, script) in [(".", "app/main.wren"), ("app/lib", "../main.wren")] {
-        cargo_bin_cmd!("wren")
+        wren()
             .current_dir(dir.path().join(directory))
             .arg(script)
             .assert()
@@ -352,7 +340,7 @@ fn test_compile_error_in_import_is_shown() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("main.wren"), "import \"./broken\"").unwrap();
     fs::write(dir.path().join("broken.wren"), "var = 1").unwrap();
-    cargo_bin_cmd!("wren")
+    wren()
         .arg(dir.path().join("main.wren"))
         .assert()
         .code(70)

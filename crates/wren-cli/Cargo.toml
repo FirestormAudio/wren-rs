@@ -20,9 +20,11 @@ path = "src/lib.rs"
 [dependencies]
 wren-core   = { workspace = true }
 wren-syntax = { workspace = true }
+wren-vm     = { workspace = true, features = ["std"] }
 wren-dap    = { workspace = true, optional = true }
 ariadne = "0.6"
 env_logger = "0.11"
+log = "0.4"
 rustyline = "14"
 
 [features]

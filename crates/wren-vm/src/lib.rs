@@ -9,7 +9,7 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 mod builtins;
@@ -19,6 +19,8 @@ mod classes;
 pub mod debugger;
 mod error;
 mod fibers;
+#[cfg(feature = "std")]
+mod files;
 mod heap;
 mod host;
 mod interpreter;

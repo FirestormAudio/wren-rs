@@ -36,9 +36,9 @@ pub mod opcodes;
 pub mod serialize;
 #[cfg(feature = "debug")]
 pub use self::debug::{
-    BreakpointSpec, Breakpoints, DebugHook, DebugSession, DebugStop, Detach, EvalOutcome,
-    ExceptionFilters, FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope,
-    ThreadInfo, Variable,
+    render_primitive, BreakpointSpec, Breakpoints, DebugHook, DebugSession, DebugStop, Detach,
+    EvalOutcome, ExceptionFilters, FnBreakInput, FrameInfo, FunctionBreakpoints, NewLine,
+    OutputWriter, Pause, Program, Resume, Scope, ThreadInfo, ValueKind, Variable,
 };
 mod trampolines;
 

@@ -1829,12 +1829,14 @@ dependencies = [
  "ariadne",
  "assert_cmd",
  "env_logger",
+ "log",
  "predicates",
  "rustyline",
  "tempfile",
  "wren-core",
  "wren-dap",
  "wren-syntax",
+ "wren-vm",
 ]
 
 [[package]]
@@ -1868,6 +1870,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wren-core",
+ "wren-vm",
 ]
 
 [[package]]
