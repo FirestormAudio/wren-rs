@@ -63,8 +63,12 @@ pub struct Config {
     /// afterwards. A new VM needs about 120 KB on 32-bit systems and 170 KB on 64-bit
     /// ones, and more than twice as much while it is created, which has no limit.
     ///
-    /// This counts objects, stacks, code, and the names of variables and methods. The
-    /// latter two are never freed. The following can exceed the limit:
+    /// This counts objects, stacks, code, and the names of variables and methods. Names
+    /// are never freed, and there can be 65536 different ones of methods. So a script
+    /// that compiles code with the module `meta` can use those up for all later ones:
+    /// after scripts that you don't trust, create a new VM.
+    ///
+    /// The following can exceed the limit:
     ///
     /// - some small objects, such as error messages, and what is allocated once per
     ///   fiber or chunk of objects: up to about 40 KB,
@@ -81,7 +85,11 @@ pub struct Config {
     ///   configuration, which include the source code that they return.
     ///
     /// Memory can also be unavailable because it is split into parts that are too
-    /// small. A script fails if a collection frees less than 1/64 of the limit.
+    /// small, as objects are never moved. So a script that needs almost all of it can
+    /// fail with a limit that is larger than one that it works with. To make this rare,
+    /// garbage is collected at the latest when half of what was free after the last
+    /// time is in use, whatever the other settings say. A script also fails if less than
+    /// 1/64 of the limit is free after a collection.
     ///
     /// If the allocator has no memory for something large, that is the same error.
     pub max_heap_size: usize,
