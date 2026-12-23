@@ -146,6 +146,16 @@ impl Program {
         self.code.len() + count.max(self.code.len() / 2)
     }
 
+    /// How many bytes it needs to add this much code, while it grows.
+    fn size_of_growth(&mut self, count: usize) -> usize {
+        let room = self.code.capacity() - self.code.len();
+        if room >= count || self.find_free(count).is_some() {
+            return 0;
+        }
+        let word = size_of::<Word>() + size_of::<u32>();
+        self.grown(count).saturating_mul(word)
+    }
+
     /// The index of a foreign method. They are never freed, but there is only one of
     /// each, no matter how often a script defines its class.
     pub(crate) fn add_foreign(&mut self, heap: &mut Heap, method: ForeignBody) -> u32 {
@@ -561,13 +571,8 @@ impl Vm {
         if spare < functions {
             reserve_functions(&mut self.heap, &mut self.functions, functions)?;
         }
-        let room = self.program.code.capacity() - self.program.code.len();
-        if room < tokens && self.program.find_free(tokens).is_none() {
-            let word = size_of::<Word>() + size_of::<u32>();
-            size = size.saturating_add(self.program.grown(tokens).saturating_mul(word));
-        }
-        self.heap.check(size.saturating_add(copy))?;
-        self.heap.check_available(size)
+        size = size.saturating_add(self.program.size_of_growth(tokens));
+        self.heap.check_available(size.saturating_add(copy))
     }
 
     fn compile(
@@ -740,6 +745,10 @@ impl Vm {
         let range = original.start as usize..original.end as usize;
         // For copying, and then changing it.
         self.spend_work(range.len() * 32);
+        // This copy, and then the code of the program with another one.
+        let size = range.len() * (size_of::<Word>() + size_of::<u32>());
+        let growth = self.program.size_of_growth(range.len());
+        self.heap.check_available(size + growth)?;
         let mut code = self.heap.with_capacity(range.len())?;
         code.extend_from_slice(&self.program.code[range.clone()]);
         let mut lines = self.heap.with_capacity(range.len())?;

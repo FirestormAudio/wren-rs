@@ -1,6 +1,6 @@
 //! The module `meta`, which compiles code at run time.
 
-use crate::heap::{Closure, List};
+use crate::heap::{Closure, List, Str};
 use crate::loader::{LoadError, Module};
 use crate::modules::BuiltIn;
 use crate::value::Value;
@@ -63,10 +63,15 @@ fn module_variables(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         return Ok(Value::NULL);
     };
     vm.spend_work(name.len());
-    let names = vm.program.modules[module].variable_names();
-    vm.spend_work(names.len() * 32);
-    let mut items = vm.heap.with_capacity(names.len())?;
-    for name in names {
+    let names = || vm.program.modules[module].variable_names();
+    let count = names().len();
+    vm.spend_work(count * 32);
+    // Each of them could fit where not all do.
+    let sizes = names().map(|name| name.len() + size_of::<Str>());
+    let size = sizes.sum::<usize>() + count * size_of::<Value>();
+    vm.heap.check_available(size)?;
+    let mut items = vm.heap.with_capacity(count)?;
+    for name in names() {
         items.push(vm.heap.try_string(name.as_bytes())?);
     }
     Ok(vm.heap.try_new_list(List { items })?.into())

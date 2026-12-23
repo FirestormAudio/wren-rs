@@ -949,3 +949,43 @@ fn scripts_of_the_test_suite_are_limited() {
     println!("{count} scripts");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// An instruction runs again after a collection. That must not go on forever if there
+/// is room for each thing that it needs, but not for all of them.
+#[test]
+fn instructions_that_need_much_at_once_end() {
+    // In small parts, as compiling needs much more memory.
+    let mut methods = vec![String::new(); 100];
+    let mut variables = methods.clone();
+    for number in 0..10_000 {
+        writeln!(methods[number / 100], "method{number}() {{}}").unwrap();
+        writeln!(variables[number / 100], "var v{number}").unwrap();
+    }
+    for methods in &mut methods {
+        *methods = format!("{{\nclass A {{\n{methods}}}\n}}");
+    }
+    methods.push("class A {\n method9999() {}\n}".into());
+    variables.push("import \"meta\" for Meta".into());
+    for (setup, script) in [
+        (methods, "class B is A {}\nl.add(B)"),
+        #[cfg(feature = "meta")]
+        (variables, "l.add(Meta.getModuleVariables(\"main\"))"),
+    ] {
+        for limit in (3_000_000..3_600_000).step_by(20_000) {
+            let shown = format!("{script} with limit {limit}");
+            let script = format!("{{\n var l = []\n while (true) {{\n{script}\n}}\n}}");
+            let setup = setup.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut vm = Vm::new(config(limit));
+                for part in setup {
+                    vm.interpret("main", &part).unwrap();
+                }
+                drop(sender.send(vm.interpret("main", &script).unwrap_err().to_string()));
+            });
+            let result = receiver.recv_timeout(std::time::Duration::from_secs(20));
+            let error = result.unwrap_or_else(|_| panic!("{shown} doesn't end"));
+            assert!(error.starts_with("Out of memory."), "{shown}: {error}");
+        }
+    }
+}
