@@ -59,7 +59,7 @@ This workspace contains these crates:
 | [`wren-syntax`](crates/wren-syntax) | Standalone Wren lexer, parser, and AST — `no_std` compatible, no runtime dependency |
 | [`wren-analyzer`](crates/wren-analyzer) | Static analyzer and linter; produces a symbol index and diagnostics from the AST |
 | [`wren-lsp`](crates/wren-lsp) | Full Language Server Protocol server (completions, go-to-definition, rename, formatting, and more) |
-| [`wren-dap`](crates/wren-dap) | Debug Adapter Protocol server — line breakpoints, call-stack inspection, stepping, and local-variable views over stdio |
+| [`wren-dap`](crates/wren-dap) | Debug Adapter Protocol server — line breakpoints, call-stack inspection, stepping, and local-variable views over stdio, with either VM |
 | [`wren-cli`](crates/wren-cli) | Command-line interpreter (`wren` binary) for running `.wren` scripts |
 | [`wren-macros`](crates/wren-macros) | Proc-macro helpers — `#[derive(WrenForeign)]`, `#[wren_methods]` |
 | [`wren`](crates/wren) | High-level Rust embedding API (facade over `wren-core` + `wren-macros`) |

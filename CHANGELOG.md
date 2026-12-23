@@ -41,6 +41,7 @@ Compiler and tools:
 - The compiler is the crate `wren-compiler`, which works without `std`. `wren_core::compiler` still refers to it. `wren_core::value` and `wren_core::pools` are gone: use `wren_core::Value` and `wren_core::StringPool`
 - `wren-core` has no `libm-arch` and `force-soft-floats` features
 - `CompilationContext` has no methods for foreign methods, and none to read the pools
+- `wren_dap::server::run` and `serve_tcp` take the VM to use, and `wren` reports options that it does not know
 - `SymbolIndex` has `symbol_at`, `definitions_of` and `occurrences` instead of `find_definition`, `find_definitions` and `find_references`. `SymbolTable` is gone
 
 ### Added
@@ -53,6 +54,9 @@ Compiler and tools:
 - `Handle` and `Function` release themselves, and are errors with another VM. `Function::call`, `Handle::invoke`, `CWrenVm::variable` and `CWrenVm::create` use Wren code from safe Rust
 - Rename, references, definitions and the call hierarchy work across files in the language server, for all files in the workspace
 - Any number of foreign methods and finalizers. There was a limit of 256 and 64 per thread
+- `wren --vm rust` and `wren-dap --vm rust` run and debug scripts with the experimental VM in Rust, the crate `wren-vm`. The C VM is the default
+- `wren --help`
+- The debugger shows the variables of outer functions that a closure uses, and `this` in closures
 - `wren-reference`, which runs programs with this and with upstream's compiler and compares the results
 
 ### Changed
@@ -90,6 +94,8 @@ Compiler and tools:
 - The macros work in crates that only depend on `wren`
 - Renaming a symbol in the language server no longer renames everything else with the same name. It is refused if it is not certain what has to change
 - The analyzer reports module variables that are declared twice, have the name of a built-in class, or are used too early, and no longer reports parameters that are only assigned, or `this` in static methods
+- The debugger stops in each iteration of a loop that is in one line, steps over calls that switch fibers, and no longer stops at the end of each iteration or in built-in classes. Waiting functions show the line of their call
+- Text with invalid UTF-8 is printed with replaced characters. It used to be left out
 - Breakpoints only apply to the file they are in, not to all files with that name
 
 ### Removed
