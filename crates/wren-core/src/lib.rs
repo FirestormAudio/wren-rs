@@ -1,41 +1,29 @@
 //! # Wren Core
 //!
-//! Compiler, VM, and shared types for the Wren programming language.
+//! The C-backed VM for the Wren programming language.
 //!
-//! This crate provides the compiler that translates Wren source code into
-//! bytecode, plus the C-backed VM that executes it.
-//!
-//! ## Architecture
-//!
-//! `wren-core` contains both the Rust compiler frontend and the C VM
-//! backend.  The `vm` module serialises the Rust compiler's bytecode
-//! and hands it to the C Wren interpreter for execution.
+//! The `vm` module serialises the bytecode that `wren-compiler` produces, and
+//! hands it to the C Wren interpreter for execution.
 
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
 
 // Public modules
-pub mod compiler;
 pub mod error;
 pub mod foreign;
 pub mod objects;
-pub mod pools;
-pub mod value;
 pub mod vm;
 
 // ── Public re-exports ───────────────────────────────────────────────────
 
 // Compiler
-pub use compiler::{CompilationContext, Compiler, Instruction};
+pub use wren_compiler::{self as compiler, CompilationContext, Compiler, Instruction};
 
 // Error handling
 pub use error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 
-// Values + pool indices
-pub use value::{FunctionId, StringId, Value};
-
-// Constant pools
-pub use pools::{FunctionPool, StringPool};
+// Constants
+pub use wren_compiler::{FunctionId, FunctionPool, StringId, StringPool, Value};
 
 // Foreign method support
 pub use foreign::{

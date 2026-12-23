@@ -1,12 +1,6 @@
-//! Heap-allocated object types.
-//!
-//! These types define the Rust-side representation of Wren objects.
-//! Runtime behaviour is handled by the C VM; the Rust side only
-//! uses these during compilation.
+//! Foreign methods and finalizers.
 
-mod function;
-
-pub use function::{ObjFunction, UpvalueCapture};
+pub use wren_compiler::{ObjFunction, UpvalueCapture};
 
 use core::fmt;
 

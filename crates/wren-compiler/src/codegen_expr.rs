@@ -4,12 +4,17 @@
 //! variables, fields, static fields, literals, operators, method calls,
 //! subscripts, super calls, blocks/closures, string interpolation, etc.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
-use crate::compiler::Instruction;
-use crate::objects::UpvalueCapture;
+use crate::function::UpvalueCapture;
 use crate::value::Value;
+use crate::Instruction;
 
 use super::types::MethodSignature;
 use super::types::*;

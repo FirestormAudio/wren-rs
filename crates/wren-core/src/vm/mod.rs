@@ -48,13 +48,13 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 
-use crate::compiler::Compiler;
 use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 use crate::foreign::{
     Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi, WrenType,
 };
 use crate::objects::{FinalizerFn, ForeignMethodFn, ObjFunction};
-use crate::value::Value;
+use wren_compiler::Compiler;
+use wren_compiler::Value;
 
 use wren_syntax::modules;
 
@@ -329,7 +329,7 @@ unsafe fn build_c_function_static(
     c_module: *mut ffi::ObjModule,
     function: &ObjFunction,
     serialized: &SerializedFunction,
-    string_pool: &crate::pools::StringPool,
+    string_pool: &wren_compiler::StringPool,
 ) -> *mut ffi::ObjFn {
     unsafe {
         let c_fn = new_c_function(vm, c_module, function, serialized);
@@ -367,7 +367,7 @@ unsafe fn fill_c_function(
     c_fn: *mut ffi::ObjFn,
     function: &ObjFunction,
     serialized: &SerializedFunction,
-    string_pool: &crate::pools::StringPool,
+    string_pool: &wren_compiler::StringPool,
 ) {
     // Set debug name.
     let name = &function.name;
@@ -448,7 +448,7 @@ unsafe fn add_constant_to_c_fn_static(
     vm: *mut ffi::WrenVM,
     c_fn: *mut ffi::ObjFn,
     value: &Value,
-    string_pool: &crate::pools::StringPool,
+    string_pool: &wren_compiler::StringPool,
 ) {
     match value {
         Value::Number(n) => {

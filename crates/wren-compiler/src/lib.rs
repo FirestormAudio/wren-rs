@@ -1,7 +1,13 @@
-//! Wren compiler
+//! Compiles Wren source code to bytecode.
 //!
-//! This module implements a two-pass compiler that first parses Wren source code
-//! into an AST (via `wren-syntax`) and then walks the AST to emit bytecode.
+//! The source is parsed to an AST by `wren-syntax`, which is then walked to emit
+//! [`Instruction`]s. What the compiler shares with the VM that will run them goes
+//! through [`CompilationContext`].
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
 
 mod code;
 mod codegen_ast;
@@ -9,24 +15,35 @@ mod codegen_class;
 mod codegen_expr;
 mod context;
 mod emit;
+mod error;
+mod function;
 mod instruction;
-pub(crate) mod types;
+mod pools;
+mod types;
+mod value;
 
+pub use context::CompilationContext;
+pub use error::CompileError;
+pub use function::{ObjFunction, UpvalueCapture};
 pub use instruction::Instruction;
+pub use pools::{FunctionPool, StringPool};
+pub use types::{DebugClass, DebugLocal};
+pub use value::{FunctionId, StringId, Value};
 
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cell::RefCell;
-use std::rc::Rc;
 
 use wren_syntax::ast::{Diagnostic, Severity};
 use wren_syntax::parser::{parse, parse_expression};
 use wren_syntax::span::Span;
-
-use crate::error::CompileError;
-use crate::objects::ObjFunction;
-pub use context::CompilationContext;
 
 use code::Code;
 use types::*;
@@ -205,7 +222,6 @@ impl<'src> Compiler<'src> {
     /// upvalue info, and error state.
     pub(crate) fn pop_scope(&mut self) -> CompilerState<'src> {
         // Parameters and the locals of the function body are still open.
-        #[cfg(feature = "debug")]
         self.code.close_locals();
 
         let child_state = CompilerState {
@@ -353,7 +369,6 @@ impl<'src> Compiler<'src> {
             return Err(compile_error(self.vm, self.source, diagnostics));
         }
 
-        #[cfg(feature = "debug")]
         self.code.close_locals();
         Ok(CompiledUnit {
             function: self

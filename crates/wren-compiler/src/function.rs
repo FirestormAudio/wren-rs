@@ -1,10 +1,12 @@
 //! Function object — compiled bytecode and metadata.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 use wren_syntax::span::Span;
 
-use crate::compiler::Instruction;
 use crate::value::Value;
+use crate::Instruction;
 
 /// Describes how a closure captures an upvalue
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,7 @@ pub struct ObjFunction {
     pub source_spans: Vec<Span>,
 
     /// Per-local debug info (empty unless compiled under an attached debugger).
-    pub debug_locals: Vec<crate::compiler::types::DebugLocal>,
+    pub debug_locals: Vec<crate::types::DebugLocal>,
 
     /// The most stack slots in use at any time, including the receiver.
     pub max_slots: i32,

@@ -1,12 +1,14 @@
 //! The code of one function while it is being compiled.
 
-use std::collections::HashMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use hashbrown::HashMap;
 
 use wren_syntax::span::Span;
 
 use super::types::DebugLocal;
 use super::Instruction;
-use crate::objects::{ObjFunction, UpvalueCapture};
+use crate::function::{ObjFunction, UpvalueCapture};
 use crate::value::Value;
 
 /// The furthest a jump can go: its operand is 16 bits wide.
@@ -56,7 +58,6 @@ pub(crate) struct Code {
     /// Debug info of the locals whose scope has ended.
     pub(crate) debug_locals: Vec<DebugLocal>,
     /// Locals still in scope: (name, slot, index of the first instruction).
-    #[cfg(feature = "debug")]
     pub(crate) open_locals: Vec<(String, u8, u32)>,
     /// Encoded size in bytes of `instructions`.
     size: usize,
@@ -73,7 +74,6 @@ impl Default for Code {
             constants: Vec::new(),
             constant_indices: HashMap::new(),
             debug_locals: Vec::new(),
-            #[cfg(feature = "debug")]
             open_locals: Vec::new(),
             size: 0,
             slots: 1,
@@ -178,10 +178,9 @@ impl Code {
     }
 
     /// End the scope of the locals that are still open.
-    #[cfg(feature = "debug")]
     pub(crate) fn close_locals(&mut self) {
         let end = self.len() as u32;
-        for (name, slot, start) in std::mem::take(&mut self.open_locals) {
+        for (name, slot, start) in core::mem::take(&mut self.open_locals) {
             self.debug_locals.push(DebugLocal {
                 name,
                 slot,

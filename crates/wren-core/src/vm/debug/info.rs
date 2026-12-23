@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::compiler::types::{DebugClass, DebugLocal};
+use wren_compiler::{DebugClass, DebugLocal};
 
 thread_local! {
     pub(super) static DEBUG_INFO: RefCell<HashMap<usize, Vec<DebugLocal>>> =

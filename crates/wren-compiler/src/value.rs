@@ -181,7 +181,7 @@ impl fmt::Display for Value {
             Value::Undefined => write!(f, "undefined"),
             Value::Number(n) => {
                 // Format integers without decimal point
-                if libm::modf(*n).0 == 0.0 && n.abs() < 1e15 {
+                if n.abs() < 1e15 && (*n as i64) as f64 == *n {
                     write!(f, "{}", *n as i64)
                 } else {
                     write!(f, "{n}")

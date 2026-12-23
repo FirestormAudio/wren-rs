@@ -3,12 +3,17 @@
 //! Uses a lightweight `TestContext` that implements `CompilationContext`
 //! without requiring any VM.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use super::*;
-use crate::compiler::CompilationContext;
 use crate::pools::{FunctionPool, StringPool};
 use crate::value::Value;
+use crate::CompilationContext;
 
 /// Lightweight compilation context for compiler unit tests.
 ///
@@ -18,6 +23,7 @@ struct TestContext {
     functions: RefCell<FunctionPool>,
     symbols: RefCell<Vec<String>>,
     variables: RefCell<Vec<String>>,
+    debug: bool,
 }
 
 impl TestContext {
@@ -27,6 +33,7 @@ impl TestContext {
             functions: RefCell::new(FunctionPool::new()),
             symbols: RefCell::new(Vec::new()),
             variables: RefCell::new(Vec::new()),
+            debug: false,
         }
     }
 }
@@ -38,14 +45,6 @@ impl CompilationContext for TestContext {
 
     fn new_string_from_bytes(&self, bytes: Vec<u8>) -> Value {
         self.strings.borrow_mut().intern_bytes_value(bytes)
-    }
-
-    fn string_pool(&self) -> &StringPool {
-        unsafe { &*std::ptr::addr_of!(*self.strings.borrow()) }
-    }
-
-    fn function_pool(&self) -> &FunctionPool {
-        unsafe { &*std::ptr::addr_of!(*self.functions.borrow()) }
     }
 
     fn store_function(&self, function: ObjFunction) -> Value {
@@ -90,6 +89,10 @@ impl CompilationContext for TestContext {
 
     fn module_name(&self) -> String {
         String::from("main")
+    }
+
+    fn records_debug_info(&self) -> bool {
+        self.debug
     }
 }
 
@@ -192,22 +195,16 @@ fn test_compiler_scope() {
     assert!(!bytecode.is_empty());
 }
 
-#[cfg(feature = "debug")]
 #[test]
-fn emits_class_field_names_when_attached() {
-    use crate::vm::debug::{install, uninstall, DebugSession};
-    use std::collections::HashSet;
-
-    let (_session, hook) = DebugSession::new(HashSet::new());
-    install(hook);
-
-    let ctx = TestContext::new();
+fn emits_class_field_names() {
+    let ctx = TestContext {
+        debug: true,
+        ..TestContext::new()
+    };
     // Pre-register "Object" as a core variable so the class superclass lookup succeeds.
     ctx.define_module_variable("Object");
     let src = "class Point {\n  construct new(x, y) {\n    _x = x\n    _y = y\n  }\n}\n";
     let classes = Compiler::compile(&ctx, src).unwrap().debug_classes;
-
-    uninstall();
 
     let point = classes
         .iter()
@@ -225,20 +222,14 @@ fn emits_class_field_names_when_attached() {
     );
 }
 
-#[cfg(feature = "debug")]
 #[test]
-fn emits_debug_locals_for_block_locals_when_attached() {
-    use crate::vm::debug::{install, uninstall, DebugSession};
-    use std::collections::HashSet;
-
-    let (_session, hook) = DebugSession::new(HashSet::new());
-    install(hook);
-
-    let ctx = TestContext::new();
+fn emits_debug_locals_for_block_locals() {
+    let ctx = TestContext {
+        debug: true,
+        ..TestContext::new()
+    };
     let src = "{\n  var a = 1\n  var b = 2\n}\n";
     let debug_locals = Compiler::compile(&ctx, src).unwrap().function.debug_locals;
-
-    uninstall();
 
     let names: Vec<&str> = debug_locals.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&"a"), "expected local `a`, got {names:?}");

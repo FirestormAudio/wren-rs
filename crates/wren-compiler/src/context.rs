@@ -4,8 +4,9 @@
 //! can be tested with mock implementations and could potentially support
 //! ahead-of-time compilation in the future.
 
-use crate::pools::{FunctionPool, StringPool};
 use crate::value::Value;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The interface the compiler requires from the host environment.
 ///
@@ -20,14 +21,8 @@ pub trait CompilationContext {
     /// Create a new interned `Value::String` from raw bytes.
     fn new_string_from_bytes(&self, bytes: Vec<u8>) -> Value;
 
-    /// Access the string pool (for reading string content by [`StringId`](crate::StringId)).
-    fn string_pool(&self) -> &StringPool;
-
-    /// Access the function pool (for reading function data by [`FunctionId`](crate::FunctionId)).
-    fn function_pool(&self) -> &FunctionPool;
-
     /// Store a compiled function and return a `Value::Function`.
-    fn store_function(&self, function: crate::objects::ObjFunction) -> Value;
+    fn store_function(&self, function: crate::function::ObjFunction) -> Value;
 
     // ── Symbol / method table ──────────────────────────────────────────
 
@@ -50,4 +45,9 @@ pub trait CompilationContext {
 
     /// Return the name of the current module being compiled.
     fn module_name(&self) -> String;
+
+    /// Whether to describe local variables and fields for a debugger.
+    fn records_debug_info(&self) -> bool {
+        false
+    }
 }

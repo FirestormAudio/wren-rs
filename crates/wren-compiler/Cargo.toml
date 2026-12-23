@@ -1,0 +1,19 @@
+[package]
+name = "wren-compiler"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Compiler from Wren source code to bytecode"
+readme = "README.md"
+
+[dependencies]
+hashbrown = "0.16"
+log = { version = "0.4", default-features = false }
+strum = { version = "0.27", default-features = false, features = ["derive"] }
+wren-syntax = { workspace = true }
+
+[lints]
+workspace = true

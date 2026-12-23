@@ -9,10 +9,14 @@
 //! `make_constant`, `emit_jump`/`patch_jump`, `begin_scope`/`end_scope`,
 //! `push_scope`/`pop_scope`, `resolve_nonmodule`, `call_method`, etc.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
-use crate::compiler::Instruction;
+use crate::Instruction;
 
 use super::types::*;
 use super::Compiler;

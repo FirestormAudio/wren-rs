@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use wren_syntax::ast::Diagnostic;
+pub use wren_compiler::CompileError;
 
 /// Anything that can go wrong when using Wren from Rust.
 #[derive(Debug, Clone)]
@@ -15,24 +15,6 @@ pub enum WrenError {
     Foreign(String),
     /// The module name contains a NUL byte, which the C VM cannot represent.
     InvalidModuleName(String),
-}
-
-/// Why a module does not compile.
-#[derive(Debug, Clone)]
-pub struct CompileError {
-    /// The module's name.
-    pub module: String,
-    /// The module's source code, which the diagnostics refer to.
-    pub source: String,
-    /// What is wrong, and where.
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-impl CompileError {
-    /// The 1-based line on which `diagnostic` starts.
-    pub fn line(&self, diagnostic: &Diagnostic) -> usize {
-        diagnostic.span.start_line_col(&self.source).0
-    }
 }
 
 /// An error that no fiber caught.
@@ -70,23 +52,6 @@ impl fmt::Display for WrenError {
     }
 }
 
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
-            if index > 0 {
-                writeln!(f)?;
-            }
-            let line = self.line(diagnostic);
-            write!(
-                f,
-                "[{} line {line}] Error: {}",
-                self.module, diagnostic.message
-            )?;
-        }
-        Ok(())
-    }
-}
-
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for error in &self.compile_errors {
@@ -112,7 +77,6 @@ impl fmt::Display for StackFrame {
 }
 
 impl std::error::Error for WrenError {}
-impl std::error::Error for CompileError {}
 impl std::error::Error for RuntimeError {}
 
 /// Result type for Wren operations

@@ -12,9 +12,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::compiler::CompilationContext;
-use crate::pools::{FunctionPool, StringPool};
-use crate::value::Value;
+use wren_compiler::CompilationContext;
+use wren_compiler::Value;
+use wren_compiler::{FunctionPool, StringPool};
 
 use super::ffi;
 
@@ -81,17 +81,6 @@ impl CompilationContext for CBackendContext {
 
     fn new_string_from_bytes(&self, bytes: Vec<u8>) -> Value {
         self.strings.borrow_mut().intern_bytes_value(bytes)
-    }
-
-    fn string_pool(&self) -> &StringPool {
-        // SAFETY: No mutable borrow is alive when this is called — the trait is
-        // only used to read constants after compilation has finished producing
-        // them.  The reference is valid for the lifetime of the context.
-        unsafe { &*self.strings.as_ptr() }
-    }
-
-    fn function_pool(&self) -> &FunctionPool {
-        unsafe { &*self.functions.as_ptr() }
     }
 
     fn store_function(&self, function: crate::objects::ObjFunction) -> Value {
@@ -179,5 +168,10 @@ impl CompilationContext for CBackendContext {
         unsafe { std::ffi::CStr::from_ptr(ffi::shimModuleName(self.module)) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[cfg(feature = "debug")]
+    fn records_debug_info(&self) -> bool {
+        super::debug::is_attached()
     }
 }

@@ -4,15 +4,19 @@
 //! method definitions, foreign method stubs, constructor wrappers,
 //! signature extraction, and runtime attribute emission.
 
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cell::RefCell;
-use std::rc::Rc;
 
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
-use crate::compiler::Instruction;
-use crate::objects::UpvalueCapture;
+use crate::function::UpvalueCapture;
 use crate::value::Value;
+use crate::Instruction;
 
 use super::types::MethodSignature;
 use super::types::*;
@@ -108,16 +112,13 @@ impl Compiler<'_> {
             *field_count = fields as u8;
         }
 
-        #[cfg(feature = "debug")]
-        {
-            if crate::vm::debug::is_attached() {
-                if let Some(class_info) = self.enclosing_class.as_ref() {
-                    let fields = class_info.borrow().fields.clone();
-                    self.debug_classes.push(DebugClass {
-                        name: class.name.clone(),
-                        fields,
-                    });
-                }
+        if self.vm.records_debug_info() {
+            if let Some(class_info) = self.enclosing_class.as_ref() {
+                let fields = class_info.borrow().fields.clone();
+                self.debug_classes.push(DebugClass {
+                    name: class.name.clone(),
+                    fields,
+                });
             }
         }
 

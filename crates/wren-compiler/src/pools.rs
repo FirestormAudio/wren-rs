@@ -5,9 +5,10 @@
 //! lightweight `Copy` ids ([`StringId`] / [`FunctionId`]) that live inside
 //! [`crate::value::Value`].
 
+use alloc::vec::Vec;
 use hashbrown::HashMap;
 
-use crate::objects::ObjFunction;
+use crate::function::ObjFunction;
 use crate::value::{FunctionId, StringId, Value};
 
 /// Interned string storage.

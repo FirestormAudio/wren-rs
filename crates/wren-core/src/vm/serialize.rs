@@ -8,10 +8,10 @@
 //! - Jump offset recalculation (instruction index → byte offset)
 //! - `Closure` upvalue inlining
 
-use crate::compiler::Instruction;
 use crate::objects::{ObjFunction, UpvalueCapture};
-use crate::pools::FunctionPool;
-use crate::value::Value;
+use wren_compiler::FunctionPool;
+use wren_compiler::Instruction;
+use wren_compiler::Value;
 
 use super::opcodes::*;
 
@@ -69,7 +69,7 @@ pub struct SerializedFunction {
     pub source_lines: Vec<i32>,
     /// Per-local debug info, remapped to byte offsets. Empty unless compiled
     /// under an attached debugger.
-    pub debug_locals: Vec<crate::compiler::types::DebugLocal>,
+    pub debug_locals: Vec<wren_compiler::DebugLocal>,
 }
 
 /// Serialize a Rust `ObjFunction`'s instructions into C-compatible bytecode.
@@ -360,7 +360,7 @@ pub fn serialize(
     let debug_locals = function
         .debug_locals
         .iter()
-        .map(|dl| crate::compiler::types::DebugLocal {
+        .map(|dl| wren_compiler::DebugLocal {
             name: dl.name.clone(),
             slot: dl.slot,
             start: offset_map.get(dl.start as usize).copied().unwrap_or(0) as u32,
@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn debug_locals_remap_to_byte_offsets() {
-        use crate::compiler::types::DebugLocal;
+        use wren_compiler::DebugLocal;
         let function_pool = FunctionPool::new();
         let function = ObjFunction {
             arity: 0,

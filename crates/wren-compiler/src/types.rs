@@ -2,8 +2,13 @@
 //!
 //! Supporting data structures for the Wren compiler.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cell::RefCell;
-use std::rc::Rc;
 
 use super::code::{Code, Jump, Label};
 use crate::value::Value;
@@ -305,7 +310,7 @@ impl ClassInfo {
     /// The key is the full signature including prefixes like "foreign static ".
     pub(crate) fn store_method_attributes(
         &mut self,
-        vm: &dyn crate::compiler::CompilationContext,
+        vm: &dyn crate::CompilationContext,
         method_signature: &str,
         is_foreign: bool,
         is_static: bool,

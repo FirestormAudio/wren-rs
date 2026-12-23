@@ -76,7 +76,7 @@ pub mod prelude {
         TypedSlot, WrenForeign, WrenSlotApi, WrenType,
     };
     pub use crate::objects::ForeignMethodFn;
-    pub use crate::value::Value;
+    pub use crate::Value;
     pub use crate::{WrenError, WrenResult, WrenVm};
     pub use wren_macros::{wren, wren_methods, WrenForeign};
 }

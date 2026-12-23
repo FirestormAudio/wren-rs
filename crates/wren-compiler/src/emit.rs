@@ -3,12 +3,16 @@
 //! This module contains the Compiler methods responsible for emitting bytecode
 //! instructions, managing scopes, and resolving variables.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 use wren_syntax::ast::Diagnostic;
 use wren_syntax::span::Span;
 
-use crate::compiler::Instruction;
-use crate::objects::UpvalueCapture;
+use crate::function::UpvalueCapture;
 use crate::value::Value;
+use crate::Instruction;
 
 use super::code::{Code, Jump};
 use super::types::*;
@@ -110,7 +114,6 @@ impl Compiler<'_> {
 
     /// End current scope
     pub(crate) fn end_scope(&mut self) {
-        #[cfg(feature = "debug")]
         let scope_end_ip = self.code.len() as u32;
 
         self.scope_depth -= 1;
@@ -118,7 +121,6 @@ impl Compiler<'_> {
         // Pop all locals in this scope
         while !self.locals.is_empty() && self.locals.last().unwrap().depth > self.scope_depth {
             let local = self.locals.pop().unwrap();
-            #[cfg(feature = "debug")]
             {
                 // After pop, self.locals.len() == the slot index of the popped local.
                 let slot = self.locals.len() as u8;
@@ -208,21 +210,17 @@ impl Compiler<'_> {
             return;
         }
 
-        #[cfg(feature = "debug")]
         let slot = self.locals.len() as u8; // new local's stack slot (= its index)
         self.locals.push(Local {
             name,
             depth: self.scope_depth,
             is_upvalue: false,
         });
-        #[cfg(feature = "debug")]
-        {
-            if crate::vm::debug::is_attached() {
-                let name = self.locals.last().unwrap().name.clone();
-                self.code
-                    .open_locals
-                    .push((name, slot, self.code.len() as u32));
-            }
+        if self.vm.records_debug_info() {
+            let name = self.locals.last().unwrap().name.clone();
+            self.code
+                .open_locals
+                .push((name, slot, self.code.len() as u32));
         }
     }
 

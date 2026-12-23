@@ -30,7 +30,9 @@ Compiler and tools:
 
 - `Compiler::compile` returns a `CompiledUnit`. `Instruction` has no fused, numeric, `Dup` and `End` variants, and one variant each for `Call` and `Super`
 - `SuperExpr` is a struct, and `parse_expression` returns all diagnostics
-- `CompilationContext` has no methods for foreign methods
+- The compiler is the crate `wren-compiler`, which works without `std`. `wren_core::compiler` still refers to it. `wren_core::value` and `wren_core::pools` are gone: use `wren_core::Value` and `wren_core::StringPool`
+- `wren-core` has no `libm-arch` and `force-soft-floats` features
+- `CompilationContext` has no methods for foreign methods, and none to read the pools
 - `SymbolIndex` has `symbol_at`, `definitions_of` and `occurrences` instead of `find_definition`, `find_definitions` and `find_references`. `SymbolTable` is gone
 
 ### Added

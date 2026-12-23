@@ -65,7 +65,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 | Crate | Description |
 |---|---|
 | `wren-syntax` | Lexer, parser and AST, and how imports are resolved (`no_std`) |
-| `wren-core` | Compiler, and safe access to the VM: foreign classes, slots, the debugger |
+| `wren-compiler` | Compiles to bytecode (`no_std`) |
+| `wren-core` | Safe access to the VM: foreign classes, slots, the debugger |
 | `wren-vm-sys` | The C VM from `ext/wren`, with a shim and raw bindings |
 | `wren-macros` | Proc macros (`#[wren_methods]`, `#[derive(WrenForeign)]`) |
 | `wren` | High-level Rust embedding API (re-exports core + macros) |

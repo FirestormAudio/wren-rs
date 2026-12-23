@@ -89,7 +89,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # A target without std, so that using it by accident is an error.
       - run: >
-          cargo check -p wren-syntax -p wren-analyzer --no-default-features
+          cargo check -p wren-syntax -p wren-analyzer -p wren-compiler --no-default-features
           --target thumbv7em-none-eabihf
 
   wren-tests:
