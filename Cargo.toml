@@ -8,6 +8,7 @@ members = [
     "crates/wren-lsp",
     "crates/wren",
     "crates/wren-dap",
+    "crates/wren-reference",
 ]
 resolver = "2"
 
@@ -42,6 +43,7 @@ debug = 1
 inherits = "release"
 
 [workspace.dependencies]
+cc = "1"
 wren-syntax  = { path = "crates/wren-syntax",  version = "0.4.0" }
 wren-core    = { path = "crates/wren-core",    version = "0.4.0" }
 wren-macros  = { path = "crates/wren-macros",  version = "0.4.0" }

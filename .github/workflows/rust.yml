@@ -87,6 +87,37 @@ jobs:
       - name: Run .wren test suite
         run: cargo test -p wren-core --test wren_test_suite
 
+  c-asserts:
+    name: C assertions
+    runs-on: ubuntu-latest
+    env:
+      # Enables the assertions in the C VM, which check how it is used.
+      CFLAGS: -DDEBUG
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p wren-core --features debug --tests
+
+  address-sanitizer:
+    name: AddressSanitizer
+    runs-on: ubuntu-latest
+    env:
+      CFLAGS: -fsanitize=address -fno-omit-frame-pointer
+      RUSTFLAGS: -Zsanitizer=address
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      # The explicit target keeps build scripts and macros uninstrumented.
+      - run: >
+          cargo test -p wren-core --features debug --tests
+          --target x86_64-unknown-linux-gnu
+
   msrv:
     name: MSRV (Rust 1.88)
     runs-on: ubuntu-latest

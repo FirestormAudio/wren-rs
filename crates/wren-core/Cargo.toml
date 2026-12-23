@@ -21,7 +21,7 @@ strum = { version = "0.27", default-features = false, features = ["derive"] }
 wren-syntax = { workspace = true }
 
 [build-dependencies]
-cc = "1"
+cc = { workspace = true }
 
 [dev-dependencies]
 env_logger = "0.11"
