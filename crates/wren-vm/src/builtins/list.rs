@@ -27,6 +27,11 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.primitive(class, "swap(_,_)", swap);
 }
 
+/// Count the work of going through so many items.
+fn spend_items(vm: &Vm, count: usize) {
+    vm.spend_work(count * size_of::<Value>());
+}
+
 fn filled(vm: &mut Vm, _: Value, size: Value, value: Value) -> Result<Value, Raised> {
     let size = vm.expect_integer(size, "Size")?;
     if size < 0.0 {
@@ -35,7 +40,7 @@ fn filled(vm: &mut Vm, _: Value, size: Value, value: Value) -> Result<Value, Rai
     let size = size as usize;
     let mut items = vm.heap.with_capacity(size)?;
     items.resize(size, value);
-    vm.spend_work(size);
+    spend_items(vm, size);
     Ok(vm.heap.try_new_list(List { items })?.into())
 }
 
@@ -61,7 +66,7 @@ fn subscript_slowly(vm: &mut Vm, list: Id<List>, index: Value) -> Result<Value, 
         return vm.raise("Subscript must be a number or a range.");
     };
     let slice = Slice::new(vm, range, vm.heap.list(list).items.len())?;
-    vm.spend_work(slice.count);
+    spend_items(vm, slice.count);
     let mut items = vm.heap.with_capacity(slice.count)?;
     let source = &vm.heap.list(list).items;
     items.extend(slice.indices().map(|index| source[index]));
@@ -134,7 +139,7 @@ fn insert(vm: &mut Vm, this: Value, index: Value, value: Value) -> Result<Value,
     if len == vm.heap.list(list).items.capacity() {
         vm.heap.grow(list)?;
     }
-    vm.spend_work(len - index);
+    spend_items(vm, len - index);
     vm.heap.list_mut(list).items.insert(index, value);
     Ok(value)
 }
@@ -194,7 +199,7 @@ fn take(vm: &mut Vm, list: Id<List>, index: usize) -> Value {
         vm.heap.shrink(&mut items, capacity);
         vm.heap.list_mut(list).items = items;
     }
-    vm.spend_work(moved);
+    spend_items(vm, moved);
     removed
 }
 
@@ -206,7 +211,7 @@ fn index_of(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, R
 fn find(vm: &Vm, list: Id<List>, value: Value) -> Option<usize> {
     let items = &vm.heap.list(list).items;
     let found = items.iter().position(|&item| vm.same(item, value));
-    vm.spend_work(found.unwrap_or(items.len()));
+    spend_items(vm, found.unwrap_or(items.len()));
     found
 }
 

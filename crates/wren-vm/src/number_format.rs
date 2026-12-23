@@ -157,6 +157,10 @@ fn parse_exponent(text: &[u8], letter: u8) -> (i64, &[u8]) {
     (if negative { -exponent } else { exponent }, rest)
 }
 
+/// How many digits are enough to round any number correctly, as no `f64` and no
+/// number halfway between two of them has more than 767.
+const MAX_DIGITS: usize = 770;
+
 /// The number `0.digits * 10^exponent`. The digits neither start nor end with
 /// zeros, so that the order of the fields is the order of the numbers.
 #[derive(PartialEq, PartialOrd)]
@@ -169,14 +173,16 @@ impl Decimal {
     fn parse(text: &[u8]) -> Option<(Self, &[u8])> {
         let mut digits = String::new();
         let mut exponent = 0;
-        let (mut any, mut point) = (false, false);
+        let (mut any, mut point, mut is_longer) = (false, false, false);
         let mut rest = text;
         while let [byte, after @ ..] = rest {
             match byte {
                 b'0'..=b'9' => {
                     any = true;
                     let leading_zero = *byte == b'0' && digits.is_empty();
-                    if !leading_zero {
+                    if digits.len() == MAX_DIGITS {
+                        is_longer |= *byte != b'0';
+                    } else if !leading_zero {
                         digits.push(char::from(*byte));
                     }
                     exponent += match (point, leading_zero) {
@@ -192,6 +198,10 @@ impl Decimal {
         }
         if !any {
             return None;
+        }
+        if is_longer {
+            // Stands for all digits after it.
+            digits.push('1');
         }
         digits.truncate(digits.trim_end_matches('0').len());
         let (written, rest) = parse_exponent(rest, b'e');
@@ -403,6 +413,25 @@ mod tests {
         let zeros = "0".repeat(700_000);
         check(&std::format!("1{zeros}e-700000"), Ok(Some(1.0)));
         check(&std::format!("0.{zeros}25e700001"), Ok(Some(2.5)));
+    }
+
+    #[test]
+    fn all_digits_of_long_numbers_count() {
+        // Halfway between 1 and the next number, which rounds down.
+        let halfway = "1.00000000000000011102230246251565404236316680908203125";
+        for zeros in [0, 700, 800, 100_000] {
+            let zeros = "0".repeat(zeros);
+            let above = 1.0 + f64::EPSILON;
+            check(&std::format!("{halfway}{zeros}"), Ok(Some(1.0)));
+            check(&std::format!("{halfway}{zeros}1"), Ok(Some(above)));
+            check(&std::format!("-{halfway}{zeros}10"), Ok(Some(-above)));
+            check(&std::format!("1{zeros}e-{}", zeros.len()), Ok(Some(1.0)));
+            let nines = zeros.replace('0', "9");
+            check(&std::format!("0.{nines}9999999999999999999"), Ok(Some(1.0)));
+            let exact = std::format!("{:.766e}", 5e-324).replace('e', &std::format!("{zeros}e"));
+            check(&exact, Ok(Some(5e-324)));
+            check(&exact.replace('e', "1e"), Err(OutOfRange));
+        }
     }
 
     #[test]

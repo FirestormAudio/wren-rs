@@ -60,7 +60,7 @@ impl Vm {
             op::IMPORT => {
                 let slot = base + word.d();
                 self.make_room_for_call(slot)?;
-                let import = self.import(closure, slot as usize)?;
+                let import = self.import(closure, base, slot as usize)?;
                 return Ok(import.map(|(closure, start)| (closure, start, slot)));
             }
             _ => unreachable!("the interpreter runs the others"),
@@ -307,6 +307,8 @@ impl Vm {
             );
             return self.raise(&message);
         };
+        // Takes a little longer than a call.
+        self.spend_work(256);
         let function = self.heap.closure(closure).function;
         let superclass = self.heap.class(class).superclass.unwrap_or(class);
         let function = self.bind(function, superclass)?;
@@ -342,6 +344,9 @@ impl Vm {
         let collected = self.collect_garbage(Some((closure, base)), true);
         if collected.is_err() || !self.heap.is_over(shortage) {
             self.error = self.messages.of(shortage);
+            // Then what the failed fiber used is free, before others use the slots
+            // between.
+            self.heap.collect_soon();
             return None;
         }
         // The last word of an instruction has the same opcode as the first.
@@ -410,6 +415,8 @@ impl Vm {
             }
         });
         self.program.globals = globals;
+        // Marking an object takes longer than copying it.
+        self.spend_work(self.heap.size().saturating_mul(4));
 
         let size = size_after_shrinking(self.stack.len(), used);
         if size < self.stack.len() {
@@ -418,7 +425,8 @@ impl Vm {
         }
         let count = self.frames.len();
         if size_after_shrinking(self.frames.capacity(), count) < self.frames.capacity() {
-            self.heap.shrink(&mut self.frames, count * 2);
+            // Never none, as importing a module calls its code after this.
+            self.heap.shrink(&mut self.frames, (count * 2).max(8));
         }
         if self.heap.is_too_large() {
             self.error = self.messages.out_of_memory;

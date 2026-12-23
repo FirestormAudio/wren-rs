@@ -57,6 +57,7 @@ fn install_static(vm: &mut Vm) {
         let Some(bytes) = vm.bytes(text) else {
             return vm.raise("Argument must be a string.");
         };
+        vm.spend_work(bytes.len() * 8);
         match parse_number(bytes) {
             Ok(Some(number)) => Ok(Value::number(number)),
             Ok(None) => Ok(Value::NULL),

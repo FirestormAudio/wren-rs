@@ -146,6 +146,16 @@ impl Program {
         self.code.len() + count.max(self.code.len() / 2)
     }
 
+    /// How many bytes it needs to add this much code, while it grows.
+    fn size_of_growth(&mut self, count: usize) -> usize {
+        let room = self.code.capacity() - self.code.len();
+        if room >= count || self.find_free(count).is_some() {
+            return 0;
+        }
+        let word = size_of::<Word>() + size_of::<u32>();
+        self.grown(count).saturating_mul(word)
+    }
+
     /// The index of a foreign method. They are never freed, but there is only one of
     /// each, no matter how often a script defines its class.
     pub(crate) fn add_foreign(&mut self, heap: &mut Heap, method: ForeignBody) -> u32 {
@@ -196,6 +206,13 @@ impl Program {
         let variables = &self.modules[module].variables;
         Some(variables.slots[variables.find(name)?])
     }
+}
+
+/// How many words of code can run without counting for the budget.
+const MAX_UNCOUNTED: usize = 100;
+
+fn count_lines(source: &str) -> usize {
+    1 + source.bytes().filter(|&byte| byte == b'\n').count()
 }
 
 /// Indices take 32 bits.
@@ -518,10 +535,15 @@ impl Vm {
     }
 
     /// Check that there is enough memory to load source code. If there is not, nothing
-    /// was changed.
-    pub(crate) fn check_source(&mut self, source: &str) -> Result<(), Raised> {
+    /// was changed. `copy` is how much memory the source itself uses, if that is for a
+    /// copy that the script asked for.
+    pub(crate) fn check_source(&mut self, source: &str, copy: usize) -> Result<(), Raised> {
+        // Names are stored up to seven times while they are new, and the lexer already
+        // copies them.
+        let mut size = source.len().saturating_mul(7);
+        self.heap.check(size.saturating_add(copy))?;
         // The top-level code is a function as well.
-        let (mut tokens, mut errors, mut functions) = (0, 0, 1);
+        let (mut tokens, mut errors, mut functions) = (0_usize, 0_usize, 1);
         let mut lexer = Lexer::new(source);
         let mut last = TokenType::Line;
         loop {
@@ -536,18 +558,23 @@ impl Vm {
             functions += 2 * usize::from(token == TokenType::LeftBrace);
             last = token;
         }
-        let mut size = 4 * source.len() + tokens * TOKEN_SIZE + errors * ERROR_SIZE;
+        if u32::try_from(source.len()).is_err() {
+            size = usize::MAX;
+        }
+        for (count, size_of_one) in [
+            (tokens, TOKEN_SIZE),
+            (errors, ERROR_SIZE),
+            (count_lines(source), size_of::<u32>()),
+        ] {
+            size = size.saturating_add(count.saturating_mul(size_of_one));
+        }
         self.program.free_code(&mut self.heap, &mut self.functions);
         let spare = self.functions.capacity() - self.functions.len() + self.program.num_free;
         if spare < functions {
             reserve_functions(&mut self.heap, &mut self.functions, functions)?;
         }
-        let room = self.program.code.capacity() - self.program.code.len();
-        if room < tokens && self.program.find_free(tokens).is_none() {
-            let word = size_of::<Word>() + size_of::<u32>();
-            size += self.program.grown(tokens) * word;
-        }
-        self.heap.check_available(size)
+        size = size.saturating_add(self.program.size_of_growth(tokens));
+        self.heap.check_available(size.saturating_add(copy))
     }
 
     fn compile(
@@ -601,9 +628,10 @@ impl Vm {
             fields.insert(class.name, class.fields.into());
         }
 
+        let mut line_starts = Vec::with_capacity(count_lines(source));
+        line_starts.push(0);
         let newlines = source.bytes().enumerate().filter(|it| it.1 == b'\n');
-        let mut line_starts = vec![0];
-        line_starts.extend(newlines.map(|(offset, _)| offset + 1));
+        line_starts.extend(newlines.map(|(offset, _)| index(offset) + 1));
         let mut loader = Loader {
             program,
             functions,
@@ -708,6 +736,7 @@ impl Vm {
             Some(bound) if bound == superclass => return Ok(function),
             Some(_) => {}
         }
+        self.spend_work(self.functions[id].copies.len() * 8);
         for &copy in &self.functions[id].copies {
             if self.functions[copy.0 as usize].superclass == Some(superclass) {
                 return Ok(copy);
@@ -716,6 +745,12 @@ impl Vm {
 
         let original = &self.functions[id];
         let range = original.start as usize..original.end as usize;
+        // For copying, and then changing it.
+        self.spend_work(range.len() * 32);
+        // This copy, and then the code of the program with another one.
+        let size = range.len() * (size_of::<Word>() + size_of::<u32>());
+        let growth = self.program.size_of_growth(range.len());
+        self.heap.check_available(size + growth)?;
         let mut code = self.heap.with_capacity(range.len())?;
         code.extend_from_slice(&self.program.code[range.clone()]);
         let mut lines = self.heap.with_capacity(range.len())?;
@@ -787,7 +822,7 @@ struct Loader<'a> {
     string_values: HashMap<u32, Value>,
     pool: &'a FunctionPool,
     /// Offset of the start of each line.
-    line_starts: Vec<usize>,
+    line_starts: Vec<u32>,
     is_debugged: bool,
 }
 
@@ -827,7 +862,8 @@ impl Loader<'_> {
         if offset == usize::MAX {
             return 0;
         }
-        self.line_starts.partition_point(|&start| start <= offset) as u32
+        let is_before = |&start: &u32| start as usize <= offset;
+        self.line_starts.partition_point(is_before) as u32
     }
 }
 
@@ -874,6 +910,8 @@ struct Translator<'a, 'b> {
     arrivals: Vec<Option<usize>>,
     /// The jumps, and which instructions they go to.
     jumps: Vec<(usize, usize)>,
+    /// Where the code last had an instruction that counts for the budget.
+    counted: usize,
     constants: Vec<Value>,
     /// Finds equal constants.
     constant_indices: HashMap<u64, u32>,
@@ -907,6 +945,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             is_target: vec![false; count + 1],
             arrivals: vec![None; count + 1],
             jumps: Vec::new(),
+            counted: 0,
             constants: Vec::new(),
             constant_indices: HashMap::new(),
             constant_words: Vec::new(),
@@ -957,6 +996,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             let mut count = 1;
             if reachable {
                 self.line = self.loader.line(function.source_spans[at].start);
+                self.count_long_code(instructions[at]);
                 count = self.instruction(at);
                 if self.loader.is_debugged {
                     // The debugger finds each variable in its own slot, without tables
@@ -1003,6 +1043,18 @@ impl<'a, 'b> Translator<'a, 'b> {
             #[cfg(feature = "debugger")]
             names,
         })
+    }
+
+    /// Code without loops and calls is not free either if there is much of it. So this
+    /// adds a loop with nothing in it now and then. Debuggers would stop at those.
+    fn count_long_code(&mut self, next: Instruction) {
+        let is_long = self.code.len() - self.counted >= MAX_UNCOUNTED;
+        // Nothing may come between a comparison and the jump that uses it.
+        let is_possible = !self.loader.is_debugged && !matches!(next, Instruction::JumpIf(_));
+        if cfg!(feature = "budget") && is_long && is_possible {
+            self.emit(op::LOOP, 0, 0, 0, 0);
+            self.counted = self.code.len();
+        }
     }
 
     /// `positions` is where each instruction is in the code.

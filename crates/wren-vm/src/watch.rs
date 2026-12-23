@@ -21,6 +21,9 @@ pub(crate) struct Watch {
     /// How many calls and iterations are left.
     #[cfg(feature = "budget")]
     budget: Cell<Option<u64>>,
+    /// The work since the last call that was counted for it.
+    #[cfg(feature = "budget")]
+    work: Cell<usize>,
     #[cfg(feature = "debugger")]
     pub(crate) debugging: crate::debugger::Debugging,
     /// Whether the loop that runs is the second instance.
@@ -90,15 +93,20 @@ impl Vm {
         Ok(())
     }
 
-    /// Count the work of a built-in method that goes through this many bytes, list
-    /// elements or map entries. Takes about as long as so many calls.
+    /// Count work that takes about as long as copying this many bytes. For what takes
+    /// longer, the number is larger.
     #[inline(always)]
-    pub(crate) fn spend_work(&self, _amount: usize) {
+    pub(crate) fn spend_work(&self, _bytes: usize) {
         #[cfg(feature = "budget")]
-        if _amount >= WORK_PER_CALL {
-            let budget = &self.host.watch.budget;
-            let calls = (_amount / WORK_PER_CALL) as u64;
-            budget.set(budget.get().map(|left| left.saturating_sub(calls)));
+        // Less takes no longer than the instruction itself.
+        if _bytes >= 32 {
+            let Watch { budget, work, .. } = &self.host.watch;
+            let sum = work.get().saturating_add(_bytes);
+            work.set(sum % WORK_PER_CALL);
+            if sum >= WORK_PER_CALL {
+                let calls = (sum / WORK_PER_CALL) as u64;
+                budget.set(budget.get().map(|left| left.saturating_sub(calls)));
+            }
         }
     }
 
@@ -132,7 +140,7 @@ impl Vm {
 }
 
 #[cfg(feature = "budget")]
-const WORK_PER_CALL: usize = 1000;
+const WORK_PER_CALL: usize = 256;
 
 #[cfg(feature = "budget")]
 impl Vm {
@@ -141,9 +149,14 @@ impl Vm {
     /// that catches it fails again, until there is a new budget. `None` is no limit.
     ///
     /// Calls are those of functions, of methods that are not built in or that switch
-    /// to another fiber, and those from Rust, such as [`Vm::interpret`]. A built-in
-    /// method counts as well if it goes through much data: as one call for each 1000
-    /// bytes of a string, elements of a list, or entries of a map.
+    /// to another fiber, and those from Rust, such as [`Vm::interpret`].
+    ///
+    /// What can take longer than a few calls counts as several, or as one now and then:
+    /// built-in methods that go through much data, defining classes and methods,
+    /// compiling code, collecting garbage, and long code without loops and calls. The
+    /// unit is what takes about as long as copying 256 bytes, which are 32 elements of
+    /// a list or 16 entries of a map. Those numbers may change, and garbage collection
+    /// depends on the settings for the heap, so leave some room.
     ///
     /// ```
     /// use wren_vm::{Config, Vm};

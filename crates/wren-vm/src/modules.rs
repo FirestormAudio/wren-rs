@@ -9,6 +9,8 @@ use alloc::borrow::Cow;
 use alloc::format;
 #[cfg(feature = "meta")]
 use alloc::string::String;
+#[cfg(feature = "meta")]
+use core::str::Utf8Chunk;
 
 use crate::heap::Closure;
 use crate::loader::LoadError;
@@ -44,9 +46,11 @@ impl Vm {
     pub(crate) fn import(
         &mut self,
         importer: Id<Closure>,
+        base: u32,
         slot: usize,
     ) -> Result<Option<(Id<Closure>, u32)>, Raised> {
         let name = self.text(self.stack[slot]);
+        let running = Some((importer, base));
         let importer = self.module_of(importer);
         let importer = self.program.modules[importer].name.clone();
         let importer = importer.unwrap_or_default();
@@ -77,7 +81,8 @@ impl Vm {
                 None => return self.raise(&format!("Could not load module '{name}'.")),
             },
         };
-        self.check_source(&source)?;
+        // The instruction can't run again, as that would load the source again.
+        self.make_room_for(&source, running)?;
         let module = self.module(Some(&name));
         self.program.modules[module].find_foreign = find_foreign;
         let function = match self.load(module, &source, false) {
@@ -115,13 +120,27 @@ impl Vm {
         self.functions[self.heap.closure(closure).function.0 as usize].module
     }
 
-    #[cfg(feature = "meta")]
     /// The text of a string up to the first NUL, which is where it ends for
     /// upstream's foreign methods.
-    fn c_string(&self, value: Value) -> Option<String> {
-        let bytes = self.bytes(value)?;
+    #[cfg(feature = "meta")]
+    fn c_string(&mut self, value: Value) -> Result<Option<String>, Raised> {
+        let Some(bytes) = self.bytes(value) else {
+            return Ok(None);
+        };
         let end = bytes.iter().position(|&byte| byte == 0);
-        let bytes = &bytes[..end.unwrap_or(bytes.len())];
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        let end = end.unwrap_or(bytes.len());
+        // What replaces bytes that aren't valid can be longer than they are.
+        let invalid = |chunk: &Utf8Chunk| !chunk.invalid().is_empty();
+        let count = bytes[..end].utf8_chunks().filter(invalid).count();
+        let len = end + count * char::REPLACEMENT_CHARACTER.len_utf8();
+        self.heap.check_available(len)?;
+        let mut text = String::with_capacity(len);
+        for chunk in self.bytes(value).unwrap_or_default()[..end].utf8_chunks() {
+            text.push_str(chunk.valid());
+            if invalid(&chunk) {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        Ok(Some(text))
     }
 }

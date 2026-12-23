@@ -11,7 +11,9 @@ use wren_compiler::CompileError;
 
 use crate::builtins;
 use crate::fibers::Fiber;
-use crate::heap::{Class, Closure, Foreign, Heap, Instance, Limits, Method, Shortage, Upvalue};
+use crate::heap::{
+    Class, Closure, Foreign, Heap, Instance, Limits, Method, Shortage, Str, Upvalue,
+};
 use crate::host::{Bindings, Host};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
@@ -63,8 +65,12 @@ pub struct Config {
     /// afterwards. A new VM needs about 120 KB on 32-bit systems and 170 KB on 64-bit
     /// ones, and more than twice as much while it is created, which has no limit.
     ///
-    /// This counts objects, stacks, code, and the names of variables and methods. The
-    /// latter two are never freed. The following can exceed the limit:
+    /// This counts objects, stacks, code, and the names of variables and methods. Names
+    /// are never freed, and there can be 65536 different ones of methods. So a script
+    /// that compiles code with the module `meta` can use those up for all later ones:
+    /// after scripts that you don't trust, create a new VM.
+    ///
+    /// The following can exceed the limit:
     ///
     /// - some small objects, such as error messages, and what is allocated once per
     ///   fiber or chunk of objects: up to about 40 KB,
@@ -81,7 +87,11 @@ pub struct Config {
     ///   configuration, which include the source code that they return.
     ///
     /// Memory can also be unavailable because it is split into parts that are too
-    /// small. A script fails if a collection frees less than 1/64 of the limit.
+    /// small, as objects are never moved. So a script that needs almost all of it can
+    /// fail with a limit that is larger than one that it works with. To make this rare,
+    /// garbage is collected at the latest when half of what was free after the last
+    /// time is in use, whatever the other settings say. A script also fails if less than
+    /// 1/64 of the limit is free after a collection.
     ///
     /// If the allocator has no memory for something large, that is the same error.
     pub max_heap_size: usize,
@@ -372,9 +382,13 @@ impl Vm {
         superclass: Id<Class>,
         num_fields: u8,
     ) -> Result<Id<Class>, Raised> {
-        let mut metaclass_name = self.bytes(name).unwrap_or_default().to_vec();
-        metaclass_name.extend_from_slice(b" metaclass");
-        let metaclass_name = self.heap.try_string(&metaclass_name)?;
+        // Each of the tables of methods and the slots could fit where not all do.
+        let methods = [superclass, self.core.class].map(|id| self.heap.class(id).methods.len());
+        let size = (methods[0] + methods[1]) * size_of::<Method>();
+        let name_len = self.bytes(name).map_or(0, <[u8]>::len);
+        let size = size + name_len + self.heap.chunks_for_class();
+        self.heap.check_available(size)?;
+        let metaclass_name = self.string_with(b"", name, b" metaclass")?;
         // Metaclasses inherit from Class, not from each other.
         let metaclass = self.inherit(metaclass_name, self.core.class, self.core.class, 0)?;
         self.inherit(name, superclass, metaclass, num_fields)
@@ -390,6 +404,7 @@ impl Vm {
     ) -> Result<Id<Class>, Raised> {
         let count = self.heap.class(superclass).methods.len();
         let mut methods = self.heap.with_capacity(count)?;
+        self.spend_work(count * size_of::<Method>());
         let parent = self.heap.class(superclass);
         methods.extend_from_slice(&parent.methods);
         let num_fields = parent.num_fields + num_fields;
@@ -412,9 +427,19 @@ impl Vm {
         let index = usize::from(symbol);
         if self.heap.class(class).methods.len() <= index {
             let mut methods = take(&mut self.heap.class_mut(class).methods);
-            let result = self.heap.reserve(&mut methods, index + 1);
+            let mut result = Ok(());
+            if methods.capacity() <= index {
+                // Not more than all methods need that have a name now.
+                let spare = (index + index / 8).min(self.symbols.len());
+                result = self.heap.reserve(&mut methods, spare.max(index + 1));
+                if result.is_err() {
+                    self.heap.take_shortage();
+                    result = self.heap.reserve(&mut methods, index + 1);
+                }
+            }
             if result.is_ok() {
-                methods.resize(methods.capacity(), Method::None);
+                self.spend_work((index + 1 - methods.len()) * size_of::<Method>());
+                methods.resize(index + 1, Method::None);
             }
             self.heap.class_mut(class).methods = methods;
             result?;
@@ -559,6 +584,23 @@ impl Vm {
     /// A string value.
     pub(crate) fn string(&mut self, text: &str) -> Value {
         self.heap.string(text.as_bytes())
+    }
+
+    /// A string with something before and after it.
+    pub(crate) fn string_with(
+        &mut self,
+        prefix: &[u8],
+        string: Value,
+        suffix: &[u8],
+    ) -> Result<Value, Raised> {
+        let len = self.bytes(string).map_or(0, <[u8]>::len);
+        let len = prefix.len() + len + suffix.len();
+        self.spend_work(len);
+        let mut sum = self.heap.with_capacity(len)?;
+        for part in [prefix, self.bytes(string).unwrap_or_default(), suffix] {
+            sum.extend_from_slice(part);
+        }
+        Ok(self.heap.try_new_str(Str::new(sum.into()))?.into())
     }
 
     /// The text of a string, for showing it to the user.
@@ -734,5 +776,68 @@ mod tests {
         assert_eq!(index(f64::INFINITY), Err("Index out of bounds.".into()));
         assert_eq!(index(0.5), Err("Index must be an integer.".into()));
         assert_eq!(index(f64::NAN), Err("Index must be an integer.".into()));
+    }
+
+    #[test]
+    fn a_table_of_methods_seldom_moves() {
+        let mut vm = Vm::bare(Config::default());
+        let name = vm.string("A");
+        let class = vm.new_class(name, vm.core.object, 0).unwrap();
+        let mut sizes = std::collections::BTreeSet::new();
+        let names: Vec<_> = (0..20_000)
+            .map(|number| std::format!("method{number}"))
+            .collect();
+        // Those of a class are known when it is compiled.
+        for name in &names {
+            vm.symbols.intern(name);
+        }
+        for signature in &names {
+            vm.install(
+                class,
+                signature,
+                Method::Primitive(|_, this, _, _| Ok(this)),
+            );
+            sizes.insert(vm.heap.class(class).methods.capacity());
+        }
+        assert!(sizes.len() < 60, "{}", sizes.len());
+    }
+
+    #[test]
+    fn a_table_of_methods_grows_by_little_if_there_is_no_more_memory() {
+        let mut vm = Vm::bare(Config::default());
+        let name = vm.string("A");
+        let class = vm.new_class(name, vm.core.object, 0).unwrap();
+        for number in 0..3000 {
+            vm.symbols.intern(&std::format!("method{number}"));
+        }
+        let method = Method::Primitive(|_, this, _, _| Ok(this));
+        vm.set_method(class, 1999, method).unwrap();
+        vm.heap
+            .set_max(vm.heap.memory() + 2100 * size_of::<Method>());
+        assert!(vm.set_method(class, 2000, method).is_ok());
+        assert!(!vm.heap.has_shortage());
+        assert!(vm.set_method(class, 2500, method).is_err());
+    }
+
+    /// The instruction that imports a module can't run again once it has returned what
+    /// to call.
+    #[test]
+    fn a_collection_leaves_room_for_one_more_call() {
+        let mut vm = Vm::bare(Config::default());
+        for count in [0, 1, 100] {
+            vm.frames = Vec::with_capacity(100_000);
+            let closure = vm.heap.new_closure(Closure::default());
+            let frame = Frame {
+                closure,
+                ip: 0,
+                base: 0,
+            };
+            vm.frames.resize(count, frame);
+            vm.heap.resized(0, 100_000 * size_of::<Frame>());
+            vm.collect_garbage(None, true).unwrap();
+            assert!(vm.frames.capacity() < 100_000);
+            assert!(vm.frames.capacity() > count, "{count}");
+            vm.frames.clear();
+        }
     }
 }

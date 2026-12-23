@@ -20,6 +20,8 @@ thread_local! {
     static PEAK: Cell<usize> = const { Cell::new(0) };
     /// Large allocations fail if they lead to more than this.
     static AVAILABLE: Cell<usize> = const { Cell::new(isize::MAX as usize) };
+    /// Larger allocations fail, like when memory is split into small parts.
+    static LARGEST: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// Smaller allocations always succeed.
@@ -29,7 +31,9 @@ const LARGE: usize = 2000;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let live = LIVE.get().wrapping_add(layout.size());
-        if layout.size() >= LARGE && live as isize > AVAILABLE.get() as isize {
+        let is_available =
+            live as isize <= AVAILABLE.get() as isize && layout.size() <= LARGEST.get();
+        if layout.size() >= LARGE && !is_available {
             return std::ptr::null_mut();
         }
         LIVE.set(live);
@@ -727,4 +731,285 @@ fn defining_foreign_classes_again_needs_no_memory() {
     let before = run(&mut vm, 100);
     let after = run(&mut vm, 20_000);
     assert!(after < before + 100_000, "{} more", after - before);
+}
+
+#[test]
+fn methods_are_limited_for_large_values() {
+    let setup = "
+        import \"meta\" for Meta
+        import \"random\" for Random
+        var long = Fn.new {|text, doublings|
+            for (i in 1..doublings) text = text + text
+            return text
+        }
+        var text = long.call(\"a\", 18)
+        var needle = text[0...100000]
+        var bad = long.call(\"\\xff\", 18)
+        var digits = long.call(\"1\", 18)
+        var lines = long.call(\"\n\", 17)
+        var list = List.filled(30000, 1)
+        var map = {}
+        for (i in 1..12000) map[i] = i
+    ";
+    let limits = if cfg!(debug_assertions) {
+        &[2_000_000][..]
+    } else {
+        &[1_100_000, 1_500_000, 2_000_000, 2_700_000, 3_600_000]
+    };
+    let mut problems = Vec::new();
+    for script in [
+        "text.contains(\"b\" + needle)",
+        "text.indexOf(needle + \"b\" + needle)",
+        "text.indexOf(\"b\" + needle, 5)",
+        "text.startsWith(text)",
+        "text.replace(\"b\", text)",
+        "text.split(needle)",
+        "text.trim(\"a\")",
+        "text[-1..0]",
+        "bad[0..-1]",
+        "bad[-1..0]",
+        "(text + text) == (text + text)",
+        "map[text] = text",
+        "map.remove(text)",
+        "map.toString",
+        "Num.fromString(digits)",
+        "Num.fromString(\"0.\" + digits)",
+        "Num.fromString(\"0x\" + digits)",
+        "Num.fromString(bad)",
+        "System.write(bad)",
+        "Meta.getModuleVariables(text)",
+        "Fiber.new { Meta.getModuleVariables(bad) }.try()",
+        "Meta.eval(bad)",
+        "Meta.compile(lines)",
+        "Meta.compileExpression(lines)",
+        "Meta.compile(lines + \")\")",
+        "Meta.compile(\"/*\" + text)",
+        "Meta.compile(\"// \" + text)",
+        "Meta.compile(\"\\\"%(text)\\\"\")",
+        "Meta.compile(\"\\\"\" + text)",
+        "Meta.compile(text)",
+        "Meta.compile(digits)",
+        "Meta.compile(\"0x\" + digits)",
+        "Meta.eval(\"foo.\" + text)",
+        "Meta.eval(\"1.%(text)\")",
+        "Meta.eval(\"import \\\"%(text)\\\"\")",
+        "Meta.eval(\"class A%(text) is Num {}\")",
+        "Meta.eval(\"class B%(text) {}\")",
+        "Meta.eval(\"class C%(text) { construct new() {} }\nC%(text).new().toString\")",
+        "Meta.eval(\"class C%(text) {}\nC%(text).foo\")",
+        "Fiber.new { Fiber.abort(bad) }.try()",
+        "list.join(text[0..5])",
+        "list.toString",
+        "list.sort()",
+        "list + list",
+        "list * 3",
+        "list[-1..0]",
+        "Random.new(1).sample(list, 20000)",
+        "Random.new(1).shuffle(list)",
+        "list.map {|i| i }.where {|i| true }.toList",
+        "text.bytes.toList.count",
+        "text.codePoints.toList.count",
+    ] {
+        let source = format!("{setup}\n{script}");
+        for &limit in limits {
+            let before = LIVE.get();
+            let mut vm = Vm::new(config(limit));
+            PEAK.set(before);
+            // Errors are fine.
+            let _ = vm.interpret("main", &source);
+            let peak = PEAK.get() - before;
+            if peak > limit + limit / 28 + EXCESS {
+                problems.push(format!("{script} needs {peak} with limit {limit}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_huge_request_fails_without_using_the_memory_there_is() {
+    let script = "
+        System.print(Fiber.new { List.filled(4000000000, 0) }.try())
+        System.print(\"ab\" * 2)";
+    AVAILABLE.set(LIVE.get() + (100 << 20));
+    let (outcomes, peak) = run(config(usize::MAX), [script, STILL_WORKS]);
+    AVAILABLE.set(isize::MAX as usize);
+    assert_eq!(outcomes, ["Out of memory. abab", "1000"]);
+    assert!(peak < 10 << 20, "{peak}");
+}
+
+#[test]
+fn memory_in_small_parts_is_an_error() {
+    LARGEST.set(200_000);
+    let grow = "{\n var l = []\n while (true) l.add(1)\n}";
+    let (outcomes, _) = run(config(usize::MAX), [grow, STILL_WORKS]);
+    LARGEST.set(usize::MAX);
+    assert_eq!(outcomes, [NO_MEMORY, "1000"]);
+}
+
+#[test]
+fn a_script_can_use_what_the_last_one_used() {
+    let script = "{\n var l = []\n while (true) l.add(Fiber.new { 1 })\n}";
+    for limit in (500_000..1_500_000).step_by(20_000) {
+        fails(limit, script, &[NO_MEMORY]);
+    }
+}
+
+#[test]
+fn a_module_is_loaded_once() {
+    let module = "{\nclass A {\n foo(x) { [x, x + 1] }\n}\n}\n".repeat(100);
+    let garbage = "for (i in 1..20000) [i, \"%(i)\"]\nimport \"module\"";
+    let mut imported = 0;
+    for limit in (700_000..1_500_000).step_by(20_000) {
+        let calls = Rc::new(Cell::new((0, 0)));
+        let (load, resolve, module) = (calls.clone(), calls.clone(), module.clone());
+        let mut vm = Vm::new(Config {
+            resolve_module: Some(Box::new(move |_, name| {
+                resolve.set((resolve.get().0 + 1, resolve.get().1));
+                Some(name.into())
+            })),
+            load_module: Some(Box::new(move |_| {
+                load.set((load.get().0, load.get().1 + 1));
+                Some(module.clone())
+            })),
+            ..config(limit)
+        });
+        let result = vm.interpret("main", garbage);
+        imported += usize::from(result.is_ok());
+        assert_eq!(calls.get(), (1, 1), "{limit}: {result:?}");
+    }
+    assert!(imported > 10, "{imported}");
+}
+
+#[test]
+fn garbage_does_not_keep_a_module_from_loading() {
+    let mut module = String::new();
+    for number in 0..60 {
+        let name = number % 50;
+        writeln!(
+            module,
+            "class A{number} {{
+              construct new(x) {{ _x = x }}
+              x {{ _x }}
+              foo{name}(y) {{ [_x, y, \"text\"] }}
+            }}"
+        )
+        .unwrap();
+    }
+    // Some objects stay between the garbage.
+    let source = "
+        var kept = []
+        for (i in 1..20000) {
+          var x = [i, \"%(i)\", 1..2]
+          if (i % 500 == 0) kept.add(x)
+        }
+        import \"module\"";
+    for limit in (2_200_000..5_000_000).step_by(100_000) {
+        let module = module.clone();
+        let config = Config {
+            max_heap_size: limit,
+            load_module: Some(Box::new(move |_| Some(module.clone()))),
+            ..Config::default()
+        };
+        let (outcomes, _) = run(config, [source]);
+        assert_eq!(outcomes, [""], "with limit {limit}");
+    }
+}
+
+/// Whether a script of upstream's test suite works or runs out of memory, it stays
+/// within the limit.
+#[test]
+fn scripts_of_the_test_suite_are_limited() {
+    let test = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ext/wren/test");
+    let mut directories = vec![std::path::PathBuf::from(test)];
+    let mut problems = Vec::new();
+    let mut count = 0;
+    while let Some(directory) = directories.pop() {
+        // It may be missing in a package.
+        for entry in std::fs::read_dir(directory).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !path.ends_with("benchmark") {
+                    directories.push(path);
+                }
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for limit in [500_000, 800_000] {
+                let before = LIVE.get();
+                let mut vm = Vm::new(config(limit));
+                PEAK.set(LIVE.get());
+                // Errors are fine.
+                let _ = vm.interpret("main", &source);
+                let peak = PEAK.get() - before;
+                if peak > limit + limit / 28 + EXCESS {
+                    problems.push(format!("{} with {limit}: {peak}", path.display()));
+                }
+            }
+            count += 1;
+        }
+    }
+    println!("{count} scripts");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// An instruction runs again after a collection. That must not go on forever if there
+/// is room for each thing that it needs, but not for all of them.
+#[test]
+fn instructions_that_need_much_at_once_end() {
+    // In small parts, as compiling needs much more memory.
+    let mut methods = vec![String::new(); 100];
+    let mut variables = methods.clone();
+    for number in 0..10_000 {
+        writeln!(methods[number / 100], "method{number}() {{}}").unwrap();
+        writeln!(variables[number / 100], "var v{number}").unwrap();
+    }
+    for methods in &mut methods {
+        *methods = format!("{{\nclass A {{\n{methods}}}\n}}");
+    }
+    methods.push("class A {\n method9999() {}\n}".into());
+    variables.push("import \"meta\" for Meta".into());
+    let step = if cfg!(debug_assertions) { 7 } else { 1 };
+    let large = (3_000_000..3_600_000).step_by(20_000 * step);
+    let mut cases = vec![(methods, "class B is A {}\nl.add(B)", large.clone())];
+    if cfg!(feature = "meta") {
+        let script = "l.add(Meta.getModuleVariables(\"main\"))";
+        cases.push((variables, script, large));
+    }
+    for script in [
+        "class A {}\nl.add(A)",
+        "class A {\nfoo { super.toString }\n}\nclass B is A {\nbar { super.foo }\n}\nl.add(B)",
+        "l.add(Fiber.new { 1 })",
+        "l.add(Fn.new { l })",
+        "l.add([l.count, \"%(l.count)\", 1..2, {1: 2}])",
+        "l.add((1..300).toList)",
+        "l.add((\"ab\" * 3000)[-1..0])",
+        "l.add(Object.type.toString)",
+    ] {
+        cases.push((
+            Vec::new(),
+            script,
+            (600_000..900_000).step_by(10_000 * step),
+        ));
+    }
+    for (setup, script, limits) in cases {
+        for limit in limits {
+            let shown = format!("{script} with limit {limit}");
+            let script = format!("{{\n var l = []\n while (true) {{\n{script}\n}}\n}}");
+            let setup = setup.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut vm = Vm::new(config(limit));
+                for part in setup {
+                    vm.interpret("main", &part).unwrap();
+                }
+                drop(sender.send(vm.interpret("main", &script).unwrap_err().to_string()));
+            });
+            let result = receiver.recv_timeout(std::time::Duration::from_secs(20));
+            let error = result.unwrap_or_else(|_| panic!("{shown} doesn't end"));
+            assert!(error.starts_with("Out of memory."), "{shown}: {error}");
+        }
+    }
 }

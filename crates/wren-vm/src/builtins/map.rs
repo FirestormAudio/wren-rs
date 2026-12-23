@@ -48,6 +48,11 @@ fn max_count(capacity: usize) -> usize {
     capacity / 4 * 3
 }
 
+/// Count the work of going through so many entries.
+fn spend_entries(vm: &Vm, count: usize) {
+    vm.spend_work(count * size_of::<Entry>());
+}
+
 /// The index of the entry with a key, or else of the one to put it in.
 #[inline(always)]
 fn probe(
@@ -62,19 +67,19 @@ fn probe(
     for probed in 0..entries.len() {
         let entry = entries[index];
         if is_key(entry.key) {
-            vm.spend_work(probed);
+            spend_entries(vm, probed);
             return Ok(index);
         }
         if entry.key == Value::UNDEFINED {
             if entry == EMPTY {
-                vm.spend_work(probed);
+                spend_entries(vm, probed);
                 return Err(removed.unwrap_or(index));
             }
             removed = removed.or(Some(index));
         }
         index = (index + 1) & mask;
     }
-    vm.spend_work(entries.len());
+    spend_entries(vm, entries.len());
     Err(removed.unwrap_or_default())
 }
 
@@ -130,7 +135,10 @@ fn find_string(vm: &Vm, map: Id<Map>, key: Id<Str>) -> Result<usize, usize> {
         other.as_object::<Str>().is_some_and(|other| {
             other == key || {
                 let other = vm.heap.str(other);
-                other.hash() == hash && other.bytes == string.bytes
+                other.hash() == hash && {
+                    vm.spend_work(string.bytes.len());
+                    other.bytes == string.bytes
+                }
             }
         })
     };
@@ -211,7 +219,7 @@ pub(crate) fn insert(vm: &mut Vm, id: Id<Map>, key: Value, value: Value) -> Resu
 fn resize(vm: &mut Vm, map: Id<Map>, capacity: usize) -> Result<(), Raised> {
     let mut entries: Vec<Entry> = vm.heap.with_capacity(capacity)?;
     entries.resize(capacity, EMPTY);
-    vm.spend_work(capacity);
+    spend_entries(vm, capacity);
     for &entry in &vm.heap.map(map).entries {
         let key = entry.key;
         if key == Value::UNDEFINED {
@@ -288,7 +296,7 @@ fn iterate(vm: &mut Vm, this: Value, iterator: Value, _: Value) -> Result<Value,
         .skip(start)
         .filter(|(_, entry)| entry.key != Value::UNDEFINED);
     let next = used.next();
-    vm.spend_work(next.map_or(0, |(index, _)| index - start));
+    spend_entries(vm, next.map_or(0, |(index, _)| index - start));
     Ok(next.map_or(Value::FALSE, |(index, _)| Value::number(index as f64)))
 }
 

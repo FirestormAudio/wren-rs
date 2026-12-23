@@ -60,6 +60,7 @@ fn is(vm: &mut Vm, this: Value, class: Value, _: Value) -> Result<Value, Raised>
     };
     let mut class = Some(vm.class_of(this));
     while let Some(id) = class {
+        vm.spend_work(32);
         if id == wanted {
             return Ok(Value::TRUE);
         }
@@ -70,9 +71,7 @@ fn is(vm: &mut Vm, this: Value, class: Value, _: Value) -> Result<Value, Raised>
 
 fn to_string(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Raised> {
     let name = vm.heap.class(vm.class_of(this)).name;
-    let name = vm.bytes(name).unwrap_or_default();
-    let text = [b"instance of ", name].concat();
-    vm.heap.try_string(&text)
+    vm.string_with(b"instance of ", name, b"")
 }
 
 /// The class that a method of `Class` was called on. A class can inherit from a
