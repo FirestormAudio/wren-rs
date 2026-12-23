@@ -11,10 +11,8 @@ pub(crate) mod slice;
 pub(crate) mod string;
 pub(crate) mod system;
 
-use alloc::vec::Vec;
-
 use crate::value::{Id, Object, Value};
-use crate::vm::{Raised, Vm};
+use crate::vm::Vm;
 
 /// Add the methods to the classes in [`Vm::core`], except `Object` and `Class`.
 pub(crate) fn install(vm: &mut Vm) {
@@ -37,24 +35,6 @@ pub(crate) fn receiver<T: Object>(this: Value) -> Id<T> {
         .expect("the receiver is an instance of the method's class")
 }
 
-/// An empty vector with room for `count` items. An error if that is more memory
-/// than a script may use.
-#[inline]
-pub(crate) fn with_capacity<T>(vm: &mut Vm, count: usize) -> Result<Vec<T>, Raised> {
-    let mut items = Vec::new();
-    if count.saturating_mul(size_of::<T>()) > vm.config.max_heap_size
-        || items.try_reserve_exact(count).is_err()
-    {
-        return out_of_memory(vm);
-    }
-    Ok(items)
-}
-
-#[cold]
-pub(crate) fn out_of_memory<T>(vm: &mut Vm) -> Result<T, Raised> {
-    vm.raise("Out of memory.")
-}
-
 /// Call a primitive method of any object by its signature.
 #[cfg(test)]
 pub(crate) fn call(
@@ -64,6 +44,7 @@ pub(crate) fn call(
     args: &[Value],
 ) -> Result<Value, alloc::string::String> {
     use crate::heap::Method;
+    use crate::vm::Raised;
 
     let symbol = usize::from(vm.symbols.intern(signature));
     let class = vm.class_of(receiver);
@@ -71,5 +52,8 @@ pub(crate) fn call(
         panic!("no primitive {signature}");
     };
     let arg = |index| args.get(index).copied().unwrap_or(Value::NULL);
-    method(vm, receiver, arg(0), arg(1)).map_err(|Raised| vm.error_text())
+    method(vm, receiver, arg(0), arg(1)).map_err(|Raised| match vm.heap.take_shortage() {
+        Some(_) => "Out of memory.".into(),
+        None => vm.error_text(),
+    })
 }

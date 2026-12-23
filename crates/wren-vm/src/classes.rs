@@ -7,7 +7,9 @@ use core::mem::take;
 
 use crate::bytecode::{op, Word};
 use crate::error::StackFrame;
+use crate::fibers::size_after_shrinking;
 use crate::heap::{Class, Closure, Method, Upvalue};
+use crate::interpreter::Frame;
 use crate::loader::{Capture, WINDOW};
 use crate::modules::ALLOCATE;
 use crate::value::{Id, Value};
@@ -56,12 +58,28 @@ impl Vm {
             }
             op::IMPORT => {
                 let slot = base + word.d();
+                self.make_room_for_call(slot)?;
                 let import = self.import(closure, slot as usize)?;
                 return Ok(import.map(|(closure, start)| (closure, start, slot)));
             }
             _ => unreachable!("the interpreter runs the others"),
         }
         Ok(None)
+    }
+
+    /// Make sure that a function can be called whose receiver is in this slot.
+    fn make_room_for_call(&mut self, slot: u32) -> Result<(), Raised> {
+        if self.frames.len() == self.frames.capacity() {
+            self.grow_frames()?;
+        }
+        let size = slot as usize + WINDOW;
+        if self.stack.len() < size {
+            let mut stack = take(&mut self.stack);
+            let result = self.grow_stack(&mut stack, size);
+            self.stack = stack;
+            result?;
+        }
+        Ok(())
     }
 
     /// The closure that `Fn.call` calls, and where its code starts.
@@ -87,19 +105,19 @@ impl Vm {
         function: FunctionId,
         outer: Id<Closure>,
         base: u32,
-    ) -> Id<Closure> {
+    ) -> Result<Id<Closure>, Raised> {
         let count = self.functions[function.0 as usize].captures.len();
-        let mut upvalues = Vec::with_capacity(count);
+        let mut upvalues = self.heap.with_capacity(count)?;
         for number in 0..count {
             let capture = self.functions[function.0 as usize].captures[number];
             upvalues.push(match capture {
-                Capture::Local(slot) => self.capture(base + slot),
+                Capture::Local(slot) => self.capture(base + slot)?,
                 Capture::Upvalue(upvalue) => {
                     self.heap.closure(outer).upvalues[usize::from(upvalue)]
                 }
             });
         }
-        self.heap.new_closure(Closure {
+        self.heap.try_new_closure(Closure {
             function,
             upvalues: upvalues.into(),
         })
@@ -107,22 +125,26 @@ impl Vm {
 
     /// The upvalue for a stack slot. Closures that capture the same variable share
     /// it.
-    fn capture(&mut self, slot: u32) -> Id<Upvalue> {
+    fn capture(&mut self, slot: u32) -> Result<Id<Upvalue>, Raised> {
         let mut position = self.open_upvalues.len();
         while position > 0 {
             let upvalue = self.open_upvalues[position - 1];
             match self.open_slot(upvalue) {
-                Some(open) if open == slot => return upvalue,
+                Some(open) if open == slot => return Ok(upvalue),
                 Some(open) if open > slot => position -= 1,
                 _ => break,
             }
         }
-        let upvalue = self.heap.new_upvalue(Upvalue::Open {
+        if self.open_upvalues.len() == self.open_upvalues.capacity() {
+            let capacity = (self.open_upvalues.len() * 2).max(4);
+            self.heap.reserve(&mut self.open_upvalues, capacity)?;
+        }
+        let upvalue = self.heap.try_new_upvalue(Upvalue::Open {
             fiber: self.fiber,
             slot,
-        });
+        })?;
         self.open_upvalues.insert(position, upvalue);
-        upvalue
+        Ok(upvalue)
     }
 
     fn open_slot(&self, upvalue: Id<Upvalue>) -> Option<u32> {
@@ -156,7 +178,7 @@ impl Vm {
         is_foreign: bool,
     ) -> Result<Id<Class>, Raised> {
         let superclass = self.check_superclass(name, superclass, num_fields, is_foreign)?;
-        let class = self.new_class(name, superclass, num_fields);
+        let class = self.new_class(name, superclass, num_fields)?;
         if is_foreign {
             let allocate = self.find_foreign(outer, name, true, ALLOCATE);
             self.heap.class_mut(class).allocate = Some(allocate.unwrap_or(no_objects));
@@ -263,14 +285,13 @@ impl Vm {
         let Some(closure) = method.as_object::<Closure>() else {
             let signature = self.text(method);
             if let Some(method) = self.find_foreign(outer, name, is_static, &signature) {
-                let function = self.foreign_function(method, arity(&signature));
+                let function = self.foreign_function(method, arity(&signature))?;
                 let start = self.functions[function.0 as usize].start;
-                let closure = self.heap.new_closure(Closure {
+                let closure = self.heap.try_new_closure(Closure {
                     function,
                     ..Closure::default()
-                });
-                self.set_method(class, symbol, Method::Block(closure, start));
-                return Ok(());
+                })?;
+                return self.set_method(class, symbol, Method::Block(closure, start));
             }
             let module = &self.program.modules[self.module_of(outer)].name;
             let message = format!(
@@ -282,7 +303,7 @@ impl Vm {
         };
         let function = self.heap.closure(closure).function;
         let superclass = self.heap.class(class).superclass.unwrap_or(class);
-        let function = self.bind(function, superclass);
+        let function = self.bind(function, superclass)?;
         self.heap.closure_mut(closure).function = function;
         let function = &self.functions[function.0 as usize];
         let code = &self.program.code[function.start as usize..];
@@ -300,58 +321,98 @@ impl Vm {
             }
             _ => Method::Block(closure, function.start),
         };
-        self.set_method(class, symbol, method);
-        Ok(())
+        self.set_method(class, symbol, method)
     }
 
-    /// Collect garbage while the function `closure` runs, whose slots start at
-    /// `base`. An error if there still are too many objects afterwards.
+    /// Make sure that an instruction that failed because of too little memory does not
+    /// fail again for that reason. Returns where to continue to repeat it. If that is
+    /// not possible, or it failed for another reason, there is an error.
+    #[cold]
+    pub(crate) fn make_room(&mut self, failed: Frame) -> Option<Frame> {
+        let shortage = self.heap.take_shortage()?;
+        let Frame { closure, ip, base } = failed;
+        let collected = self.collect_garbage(Some((closure, base)), true);
+        if collected.is_err() || !self.heap.is_over(shortage) {
+            self.error = self.messages.of(shortage);
+            return None;
+        }
+        // The last word of an instruction has the same opcode as the first.
+        let size = self.program.code[ip as usize - 1].size();
+        Some(Frame {
+            ip: ip - size as u32,
+            ..failed
+        })
+    }
+
+    /// Collect garbage. `running` is the function that runs, if there is one, and where
+    /// its slots start. If `is_urgent`, more memory is freed than usually. An error if
+    /// too much is in use afterwards.
     #[cold]
     #[inline(never)]
     pub(crate) fn collect_garbage(
         &mut self,
-        closure: Id<Closure>,
-        base: u32,
+        running: Option<(Id<Closure>, u32)>,
+        is_urgent: bool,
     ) -> Result<(), Raised> {
-        let function = &self.functions[self.heap.closure(closure).function.0 as usize];
-        let size = (base as usize + WINDOW.max(function.num_slots as usize)).min(self.stack.len());
+        let used = running.map_or(0, |(closure, base)| {
+            let function = &self.functions[self.heap.closure(closure).function.0 as usize];
+            let size = base as usize + WINDOW.max(function.num_slots as usize);
+            size.min(self.stack.len())
+        });
         // Slots that are not in use anymore may still hold values. Marking those as
         // well, and clearing the slots after them, makes sure that no slot ever
         // refers to an object that was collected.
-        let (used, unused) = self.stack.split_at_mut(size);
+        let (in_use, unused) = self.stack.split_at_mut(used);
         unused.fill(Value::NULL);
-        self.spare_stack.clear();
+        self.heap.free(&mut self.spare_stack);
 
         let Self {
             heap,
             program,
+            functions,
             core,
             error,
+            messages,
             frames,
             open_upvalues,
             fiber,
             ..
         } = self;
-        heap.collect(|heap| {
-            Self::mark_core(heap, core, *error);
-            heap.mark(closure.into());
+        let globals = take(&mut program.globals);
+        heap.collect_with_code(program, functions, is_urgent, |heap| {
+            Self::mark_core(heap, core);
+            for value in [*error, messages.out_of_memory, messages.stack_overflow] {
+                heap.mark(value);
+            }
             heap.mark((*fiber).into());
-            for frame in frames {
-                heap.mark(frame.closure.into());
+            let running = running.map(|(closure, _)| closure);
+            for closure in running
+                .into_iter()
+                .chain(frames.iter().map(|it| it.closure))
+            {
+                heap.mark(closure.into());
             }
             for &upvalue in &*open_upvalues {
                 heap.mark_upvalue(upvalue);
             }
-            for &value in used
-                .iter()
-                .chain(&program.globals)
-                .chain(&program.constants)
-            {
+            for &value in in_use.iter().chain(&globals) {
                 heap.mark(value);
             }
         });
-        if self.heap.size() > self.config.max_heap_size {
-            return self.raise("Out of memory.");
+        self.program.globals = globals;
+
+        let size = size_after_shrinking(self.stack.len(), used);
+        if size < self.stack.len() {
+            self.stack.truncate(size);
+            self.heap.shrink(&mut self.stack, size);
+        }
+        let count = self.frames.len();
+        if size_after_shrinking(self.frames.capacity(), count) < self.frames.capacity() {
+            self.heap.shrink(&mut self.frames, count * 2);
+        }
+        if self.heap.is_too_large() {
+            self.error = self.messages.out_of_memory;
+            return Err(Raised);
         }
         Ok(())
     }
@@ -359,7 +420,7 @@ impl Vm {
     /// The calls that led to an error, innermost first. As in upstream, methods of
     /// built-in classes are left out.
     pub(crate) fn stack_trace(&self) -> Vec<StackFrame> {
-        let frames = self.frames.iter().rev();
+        let frames = self.failed.iter().chain(self.frames.iter().rev());
         frames
             .filter_map(|frame| {
                 let function = self.heap.closure(frame.closure).function;

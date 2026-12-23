@@ -11,19 +11,21 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ops::Range;
 
 use hashbrown::HashMap;
 use wren_compiler::{
     self as compiler, CompilationContext, CompileError, Compiler, FunctionPool, Instruction,
     ObjFunction, StringPool, UpvalueCapture,
 };
+use wren_syntax::lexer::{Lexer, TokenType};
 
 use crate::bytecode::{immediate, op, Word, NO_CONSTANT};
 use crate::heap::{Class, Heap};
 use crate::modules::FindForeign;
 use crate::symbols::{Symbols, OPERATORS};
 use crate::value::{Id, Value};
-use crate::vm::{ForeignMethod, FunctionId, Vm};
+use crate::vm::{ForeignMethod, FunctionId, Raised, Vm};
 
 /// How many slots an instruction can address.
 pub(crate) const WINDOW: usize = 256;
@@ -36,30 +38,109 @@ const SCRATCH: usize = WINDOW - 4;
 /// The most slots that a call needs, including the receiver.
 const MAX_CALL_SLOTS: usize = 17;
 
-/// The code of all functions, and what it refers to. None of it is ever freed.
+/// The memory that compiling needs for each token, and for each error of the lexer.
+/// This is enough for all correct code we tried. Code with a syntax error in every
+/// line can need half as much more.
+const TOKEN_SIZE: usize = 168 + 24 * size_of::<usize>();
+const ERROR_SIZE: usize = 128 + 80 * size_of::<usize>();
+
+/// The code of all functions, and the modules.
 #[derive(Default)]
 pub(crate) struct Program {
+    /// Each function has a range of it, which has its instructions and then its
+    /// constants. Code never moves.
     pub(crate) code: Vec<Word>,
     /// The source line of each word of the code.
     pub(crate) lines: Vec<u32>,
-    pub(crate) constants: Vec<Value>,
+    /// The parts of the code that no function uses, sorted.
+    free: Vec<Range<u32>>,
+    /// Functions were freed, but their code is not in `free` yet.
+    pub(crate) has_garbage: bool,
+    /// No function before this one is free.
+    first_free: usize,
+    /// How many functions are free, but not at the end.
+    num_free: usize,
     /// The variables of all modules.
     pub(crate) globals: Vec<Value>,
     pub(crate) modules: Vec<Module>,
     /// The foreign methods that classes have.
     pub(crate) foreign_methods: Vec<ForeignMethod>,
-    constant_indices: HashMap<u64, u32>,
 }
 
 impl Program {
-    /// The index of a constant. Equal ones are shared.
-    fn constant(&mut self, value: Value) -> u32 {
-        let next = index(self.constants.len());
-        let constant = *self.constant_indices.entry(value.to_bits()).or_insert(next);
-        if constant == next {
-            self.constants.push(value);
+    /// Find the code that no function uses anymore.
+    fn free_code(&mut self, heap: &mut Heap, functions: &mut Vec<Function>) {
+        if !self.has_garbage {
+            return;
         }
-        constant
+        while functions.last().is_some_and(Function::is_free) {
+            functions.pop();
+        }
+        if functions.capacity() / 4 > functions.len() {
+            heap.shrink_spare(functions);
+        }
+        self.free.clear();
+        self.first_free = 0;
+        self.num_free = functions.iter().filter(|it| it.is_free()).count();
+        let mut used = Vec::new();
+        if used.try_reserve_exact(functions.len()).is_err() {
+            return;
+        }
+        let functions = functions.iter().filter(|function| !function.is_free());
+        used.extend(functions.map(|function| function.start..function.end));
+        used.sort_unstable_by_key(|range| range.start);
+        let mut end = 0;
+        for range in used {
+            if end < range.start && self.free.try_reserve(1).is_ok() {
+                self.free.push(end..range.start);
+            }
+            end = range.end;
+        }
+        self.code.truncate(end as usize);
+        self.lines.truncate(end as usize);
+        if self.code.capacity() / 4 > self.code.len() {
+            heap.shrink_spare(&mut self.code);
+            heap.shrink_spare(&mut self.lines);
+        }
+        self.has_garbage = false;
+    }
+
+    /// Where `count` words of code can go. They may have to be appended.
+    fn find_free(&mut self, count: usize) -> Option<usize> {
+        self.free.iter().position(|range| range.len() >= count)
+    }
+
+    /// Add code. Returns where it starts.
+    fn add_code(&mut self, heap: &mut Heap, code: &[Word], lines: &[u32]) -> Result<u32, Raised> {
+        if let Some(found) = self.find_free(code.len()) {
+            let range = &mut self.free[found];
+            let start = range.start;
+            range.start += index(code.len());
+            if range.start == range.end {
+                self.free.remove(found);
+            }
+            let range = start as usize..start as usize + code.len();
+            self.code[range.clone()].copy_from_slice(code);
+            self.lines[range].copy_from_slice(lines);
+            return Ok(start);
+        }
+        let len = self.code.len();
+        if self.code.capacity() - len < code.len() {
+            let capacity = self.grown(code.len());
+            heap.reserve_spare(&mut self.code, capacity)?;
+        }
+        if self.lines.capacity() - len < code.len() {
+            let capacity = self.grown(code.len());
+            heap.reserve_spare(&mut self.lines, capacity)?;
+        }
+        self.code.extend_from_slice(code);
+        self.lines.extend_from_slice(lines);
+        Ok(index(len))
+    }
+
+    /// The capacity after appending code.
+    fn grown(&self, count: usize) -> usize {
+        self.code.len() + count.max(self.code.len() / 2)
     }
 
     /// Define a variable, or set it if it exists.
@@ -71,6 +152,11 @@ impl Program {
             variables.add(name, index(self.globals.len()));
             self.globals.push(value);
         }
+    }
+
+    /// The memory that the variables of a module use, and the values of all variables.
+    fn variables_size(&self, module: usize) -> usize {
+        self.modules[module].variables.size + self.globals.capacity() * size_of::<Value>()
     }
 
     /// The index of the module with this name.
@@ -101,7 +187,7 @@ pub(crate) struct Module {
 }
 
 impl Module {
-    pub(crate) fn variable_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn variable_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.variables.names.iter().map(String::as_str)
     }
 }
@@ -113,6 +199,8 @@ struct Variables {
     names: Vec<String>,
     /// Where in [`Program::globals`] each variable is.
     slots: Vec<u32>,
+    /// About how much memory the other fields use, in bytes.
+    size: usize,
 }
 
 impl Variables {
@@ -124,13 +212,19 @@ impl Variables {
         self.indices.insert(name.into(), self.slots.len());
         self.names.push(name.into());
         self.slots.push(slot);
+        self.size += 2 * (size_of::<String>() + name.len()) + 4 * size_of::<usize>();
     }
 }
 
-/// A function that closures can be made of.
+/// A function that closures can be made of. It is freed when there are no closures,
+/// and no function that creates some.
+#[derive(Default)]
 pub(crate) struct Function {
     /// Where its code is in [`Program::code`].
     pub(crate) start: u32,
+    /// Where its constants are, which are after its code. The first one is the
+    /// superclass, if `uses_super`.
+    constants: u32,
     end: u32,
     pub(crate) arity: u8,
     /// How many stack slots a call uses.
@@ -139,12 +233,128 @@ pub(crate) struct Function {
     /// Index in [`Program::modules`].
     pub(crate) module: usize,
     pub(crate) name: String,
-    /// The superclass of the class this is a method of, once that is known.
+    /// Which of its instructions create closures, relative to `start`.
+    closures: Box<[u32]>,
+    uses_super: bool,
+    /// The superclass of the class this is a method of, once that is known. This does
+    /// not keep it alive. When it is freed, no object is left that the code could be
+    /// used with, so it can be prepared for another superclass.
     superclass: Option<Id<Class>>,
     /// The number of inherited fields, which the code takes into account.
     first_field: u8,
-    /// Copies of this function for methods of classes with other superclasses.
+    /// Copies of this function for methods of classes with other superclasses. This
+    /// does not keep them alive.
     copies: Vec<FunctionId>,
+}
+
+impl Function {
+    pub(crate) fn is_free(&self) -> bool {
+        self.start == self.end
+    }
+
+    /// The memory it uses.
+    pub(crate) fn size(&self) -> usize {
+        let words = (self.end - self.start) as usize;
+        size_of::<Self>() + words * (size_of::<Word>() + size_of::<u32>()) + self.extra()
+    }
+
+    /// The memory it uses besides its slot and its code.
+    pub(crate) fn extra(&self) -> usize {
+        size_of_val(&*self.captures)
+            + size_of_val(&*self.closures)
+            + self.name.capacity()
+            + self.copies.capacity() * size_of::<FunctionId>()
+    }
+
+    /// The functions it creates closures of.
+    pub(crate) fn children<'a>(
+        &'a self,
+        program: &'a Program,
+    ) -> impl Iterator<Item = FunctionId> + 'a {
+        let code = &program.code[self.start as usize..self.end as usize];
+        let closures = self.closures.iter();
+        closures.map(move |&closure| FunctionId(code[closure as usize].d()))
+    }
+
+    /// Its constants, except for the superclass.
+    pub(crate) fn constants<'a>(
+        &'a self,
+        program: &'a Program,
+    ) -> impl Iterator<Item = Value> + 'a {
+        let start = self.constants as usize + usize::from(self.uses_super);
+        let words = program.code[start..self.end as usize].iter();
+        words.map(|word| Value::from_bits(word.0))
+    }
+
+    /// Forget the superclass and the copies that are about to be freed.
+    pub(crate) fn forget_unused(
+        &mut self,
+        program: &mut Program,
+        is_function_used: impl Fn(FunctionId) -> bool,
+        is_class_used: impl Fn(Id<Class>) -> bool,
+    ) {
+        self.copies.retain(|&copy| is_function_used(copy));
+        if self.superclass.is_some_and(|class| !is_class_used(class)) {
+            self.superclass = None;
+            if self.uses_super {
+                program.code[self.constants as usize] = Word(Value::NULL.to_bits());
+            }
+        }
+    }
+}
+
+/// Add a function with its code, whose positions are relative to its start.
+fn add_function(
+    heap: &mut Heap,
+    program: &mut Program,
+    functions: &mut Vec<Function>,
+    (code, lines): (&[Word], &[u32]),
+    function: Function,
+) -> Result<FunctionId, Raised> {
+    program.free_code(heap, functions);
+    while functions
+        .get(program.first_free)
+        .is_some_and(|it| !it.is_free())
+    {
+        program.first_free += 1;
+    }
+    let number = program.first_free;
+    if number == functions.capacity() {
+        reserve_functions(heap, functions, 1)?;
+    }
+    let start = program.add_code(heap, code, lines)?;
+    let function = Function {
+        start,
+        constants: start + function.constants,
+        end: start + index(code.len()),
+        ..function
+    };
+    heap.function_added(&function);
+    if number == functions.len() {
+        functions.push(function);
+    } else {
+        program.num_free -= 1;
+        functions[number] = function;
+    }
+    Ok(FunctionId(index(number)))
+}
+
+/// Make room for more functions.
+fn reserve_functions(
+    heap: &mut Heap,
+    functions: &mut Vec<Function>,
+    count: usize,
+) -> Result<(), Raised> {
+    let capacity = functions.len() + count.max(functions.len() / 2);
+    heap.reserve_functions(capacity)?;
+    heap.reserve_spare(functions, capacity)
+}
+
+/// Why source code can't be loaded.
+#[derive(Debug)]
+pub(crate) enum LoadError {
+    Compile(CompileError),
+    OutOfMemory,
 }
 
 /// How a closure gets an upvalue when it is created.
@@ -219,7 +429,53 @@ impl Vm {
         module: usize,
         source: &str,
         is_expression: bool,
-    ) -> Result<FunctionId, CompileError> {
+    ) -> Result<FunctionId, LoadError> {
+        let before = self.program.variables_size(module) + self.symbols.size();
+        let result = self.compile(module, source, is_expression);
+        let after = self.program.variables_size(module) + self.symbols.size();
+        self.heap.resized(before, after);
+        result
+    }
+
+    /// Check that there is enough memory to load source code. If there is not, nothing
+    /// was changed.
+    pub(crate) fn check_source(&mut self, source: &str) -> Result<(), Raised> {
+        // The top-level code is a function as well.
+        let (mut tokens, mut errors, mut functions) = (0, 0, 1);
+        let mut lexer = Lexer::new(source);
+        let mut last = TokenType::Line;
+        loop {
+            let token = lexer.scan_token().token_type;
+            match token {
+                TokenType::Eof => break,
+                TokenType::Error => errors += 1,
+                TokenType::Line if last == TokenType::Line => (),
+                _ => tokens += 1,
+            }
+            // A constructor has two functions.
+            functions += 2 * usize::from(token == TokenType::LeftBrace);
+            last = token;
+        }
+        let mut size = 4 * source.len() + tokens * TOKEN_SIZE + errors * ERROR_SIZE;
+        self.program.free_code(&mut self.heap, &mut self.functions);
+        let spare = self.functions.capacity() - self.functions.len() + self.program.num_free;
+        if spare < functions {
+            reserve_functions(&mut self.heap, &mut self.functions, functions)?;
+        }
+        let room = self.program.code.capacity() - self.program.code.len();
+        if room < tokens && self.program.find_free(tokens).is_none() {
+            let word = size_of::<Word>() + size_of::<u32>();
+            size += self.program.grown(tokens) * word;
+        }
+        self.heap.check_available(size)
+    }
+
+    fn compile(
+        &mut self,
+        module: usize,
+        source: &str,
+        is_expression: bool,
+    ) -> Result<FunctionId, LoadError> {
         let Self {
             program,
             symbols,
@@ -239,10 +495,11 @@ impl Vm {
             functions: RefCell::default(),
         };
         let unit = if is_expression {
-            Compiler::compile_expression(&context, source)?
+            Compiler::compile_expression(&context, source)
         } else {
-            Compiler::compile(&context, source)?
+            Compiler::compile(&context, source)
         };
+        let unit = unit.map_err(LoadError::Compile)?;
         let strings = context.strings.into_inner();
         let pool = context.functions.into_inner();
 
@@ -259,7 +516,13 @@ impl Vm {
             pool: &pool,
             line_starts,
         };
-        Ok(loader.function(&unit.function, Box::default()))
+        loader
+            .function(&unit.function, Box::default())
+            .map_err(|Raised| {
+                // Loading can't be repeated.
+                self.heap.take_shortage();
+                LoadError::OutOfMemory
+            })
     }
 
     /// The module with this name. A new one starts with all built-in variables.
@@ -277,6 +540,8 @@ impl Vm {
                 globals.push(globals[slot as usize]);
             }
         }
+        let size = variables.size + size_of::<Module>() + name.map_or(0, str::len);
+        self.heap.resized(0, size);
         modules.push(Module {
             name: name.map(String::from),
             variables,
@@ -287,28 +552,39 @@ impl Vm {
 
     /// Add a function that calls a foreign method. It belongs to the core module, so
     /// that it is not in stack traces.
-    pub(crate) fn foreign_function(&mut self, method: ForeignMethod, arity: u8) -> FunctionId {
-        let number = index(self.program.foreign_methods.len());
-        self.program.foreign_methods.push(method);
-        let start = index(self.program.code.len());
-        self.program.code.extend([
-            Word::new(op::FOREIGN, 0, arity, 0, number),
+    pub(crate) fn foreign_function(
+        &mut self,
+        method: ForeignMethod,
+        arity: u8,
+    ) -> Result<FunctionId, Raised> {
+        let code = [
+            Word::new(
+                op::FOREIGN,
+                0,
+                arity,
+                0,
+                index(self.program.foreign_methods.len()),
+            ),
             Word::new(op::RETURN, 0, 0, 0, 0),
-        ]);
-        self.program.lines.extend([0, 0]);
-        self.functions.push(Function {
-            start,
-            end: index(self.program.code.len()),
+        ];
+        let function = Function {
+            constants: index(code.len()),
             arity,
             num_slots: u32::from(arity) + 1,
-            captures: Box::default(),
-            module: 0,
-            name: String::new(),
-            superclass: None,
-            first_field: 0,
-            copies: Vec::new(),
-        });
-        FunctionId(index(self.functions.len() - 1))
+            ..Function::default()
+        };
+        let function = self.add_function((&code, &[0; 2]), function)?;
+        self.program.foreign_methods.push(method);
+        Ok(function)
+    }
+
+    fn add_function(
+        &mut self,
+        code: (&[Word], &[u32]),
+        function: Function,
+    ) -> Result<FunctionId, Raised> {
+        let (heap, program) = (&mut self.heap, &mut self.program);
+        add_function(heap, program, &mut self.functions, code, function)
     }
 
     /// Prepare a function for being a method of a class with this superclass:
@@ -317,75 +593,84 @@ impl Vm {
     ///
     /// The class definition may run more than once, with different superclasses.
     /// Every superclass but the first gets a copy of the function.
-    pub(crate) fn bind(&mut self, function: FunctionId, superclass: Id<Class>) -> FunctionId {
+    pub(crate) fn bind(
+        &mut self,
+        function: FunctionId,
+        superclass: Id<Class>,
+    ) -> Result<FunctionId, Raised> {
         let id = function.0 as usize;
         match self.functions[id].superclass {
             None => {
-                self.patch(function, superclass);
-                return function;
+                self.patch(function, superclass)?;
+                return Ok(function);
             }
-            Some(bound) if bound == superclass => return function,
+            Some(bound) if bound == superclass => return Ok(function),
             Some(_) => {}
         }
         for &copy in &self.functions[id].copies {
             if self.functions[copy.0 as usize].superclass == Some(superclass) {
-                return copy;
+                return Ok(copy);
             }
         }
 
         let original = &self.functions[id];
-        let code = original.start as usize..original.end as usize;
-        let start = index(self.program.code.len());
-        self.program.code.extend_from_within(code.clone());
-        self.program.lines.extend_from_within(code);
+        let range = original.start as usize..original.end as usize;
+        let mut code = self.heap.with_capacity(range.len())?;
+        code.extend_from_slice(&self.program.code[range.clone()]);
+        let mut lines = self.heap.with_capacity(range.len())?;
+        lines.extend_from_slice(&self.program.lines[range]);
         let copy = Function {
-            start,
-            end: index(self.program.code.len()),
+            constants: original.constants - original.start,
             arity: original.arity,
             num_slots: original.num_slots,
             captures: original.captures.clone(),
             module: original.module,
             name: original.name.clone(),
-            superclass: None,
+            closures: original.closures.clone(),
+            uses_super: original.uses_super,
             first_field: original.first_field,
-            copies: Vec::new(),
+            ..Function::default()
         };
-        self.functions.push(copy);
-        let copy = FunctionId(index(self.functions.len() - 1));
-        self.functions[id].copies.push(copy);
-        self.patch(copy, superclass);
-        copy
+        let copy = self.add_function((&code, &lines), copy)?;
+        self.patch(copy, superclass)?;
+        let original = &mut self.functions[id];
+        let before = original.extra();
+        original.copies.push(copy);
+        let after = original.extra();
+        self.heap.resized(before, after);
+        Ok(copy)
     }
 
-    fn patch(&mut self, function: FunctionId, superclass: Id<Class>) {
+    fn patch(&mut self, function: FunctionId, superclass: Id<Class>) -> Result<(), Raised> {
         let first_field = self.heap.class(superclass).num_fields;
-        // As constants are never freed, no other class can get the same ID.
-        let constant = self.program.constant(superclass.into());
-        let function = &mut self.functions[function.0 as usize];
+        let id = function.0 as usize;
+        // First what can fail, so that it can be repeated.
+        for number in 0..self.functions[id].closures.len() {
+            let function = &self.functions[id];
+            let ip = (function.start + function.closures[number]) as usize;
+            let word = self.program.code[ip];
+            // Methods of a class inside of this function have another superclass.
+            if word.op() == op::CLOSURE {
+                let closure = self.bind(FunctionId(word.d()), superclass)?;
+                self.program.code[ip] = word.with_d(closure.0);
+            }
+        }
+        let function = &mut self.functions[id];
         function.superclass = Some(superclass);
         let before = core::mem::replace(&mut function.first_field, first_field);
-        let (mut ip, end) = (function.start as usize, function.end as usize);
-        while ip < end {
-            let word = self.program.code[ip];
-            match word.op() {
-                op::FIELD | op::SET_FIELD => {
-                    self.program.code[ip] = word.with_c(word.c() - before + first_field);
-                }
-                op::SUPER | op::CALL_FAR => {
-                    let next = self.program.code[ip + 1];
-                    if next.d() != NO_CONSTANT {
-                        self.program.code[ip + 1] = next.with_d(constant);
-                    }
-                }
-                // Methods of a class inside of this function have another superclass.
-                op::CLOSURE => {
-                    let closure = self.bind(FunctionId(word.d()), superclass);
-                    self.program.code[ip] = word.with_d(closure.0);
-                }
-                _ => {}
+        if function.uses_super {
+            self.program.code[function.constants as usize] =
+                Word(Value::from(superclass).to_bits());
+        }
+        let code = &mut self.program.code[function.start as usize..function.constants as usize];
+        let mut ip = 0;
+        while let Some(word) = code.get_mut(ip) {
+            if matches!(word.op(), op::FIELD | op::SET_FIELD) {
+                *word = word.with_c(word.c() - before + first_field);
             }
             ip += word.size();
         }
+        Ok(())
     }
 }
 
@@ -403,24 +688,25 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    fn function(&mut self, function: &ObjFunction, captures: Box<[Capture]>) -> FunctionId {
-        let (code, lines, num_slots) = Translator::new(self, function).run();
-        let start = index(self.program.code.len());
-        self.program.code.extend(code);
-        self.program.lines.extend(lines);
-        self.functions.push(Function {
-            start,
-            end: index(self.program.code.len()),
+    fn function(
+        &mut self,
+        function: &ObjFunction,
+        captures: Box<[Capture]>,
+    ) -> Result<FunctionId, Raised> {
+        let translated = Translator::new(self, function).run()?;
+        let function = Function {
+            constants: translated.constants,
             arity: function.arity as u8,
-            num_slots,
+            num_slots: translated.num_slots,
             captures,
             module: self.module,
             name: function.name.clone(),
-            superclass: None,
-            first_field: 0,
-            copies: Vec::new(),
-        });
-        FunctionId(index(self.functions.len() - 1))
+            closures: translated.closures,
+            uses_super: translated.uses_super,
+            ..Function::default()
+        };
+        let code = (&translated.code[..], &translated.lines[..]);
+        add_function(self.heap, self.program, self.functions, code, function)
     }
 
     fn string(&mut self, id: compiler::StringId) -> Value {
@@ -449,6 +735,16 @@ enum Slot {
     Constant(Value),
 }
 
+/// The code of a function, in which all positions are relative to its start.
+struct Translated {
+    code: Vec<Word>,
+    lines: Vec<u32>,
+    constants: u32,
+    closures: Box<[u32]>,
+    uses_super: bool,
+    num_slots: u32,
+}
+
 /// Translates one function.
 struct Translator<'a, 'b> {
     loader: &'a mut Loader<'b>,
@@ -470,6 +766,15 @@ struct Translator<'a, 'b> {
     arrivals: Vec<Option<usize>>,
     /// The jumps, and which instructions they go to.
     jumps: Vec<(usize, usize)>,
+    constants: Vec<Value>,
+    /// Finds equal constants.
+    constant_indices: HashMap<u64, u32>,
+    /// The words that refer to a constant, by its index for now.
+    constant_words: Vec<usize>,
+    closures: Vec<u32>,
+    uses_super: bool,
+    /// Whether there is not enough memory for a function in this one.
+    has_failed: bool,
 }
 
 impl<'a, 'b> Translator<'a, 'b> {
@@ -494,12 +799,23 @@ impl<'a, 'b> Translator<'a, 'b> {
             is_target: vec![false; count + 1],
             arrivals: vec![None; count + 1],
             jumps: Vec::new(),
+            constants: Vec::new(),
+            constant_indices: HashMap::new(),
+            constant_words: Vec::new(),
+            closures: Vec::new(),
+            uses_super: false,
+            has_failed: false,
         }
     }
 
-    fn run(mut self) -> (Vec<Word>, Vec<u32>, u32) {
+    fn run(mut self) -> Result<Translated, Raised> {
         let function = self.function;
         let instructions = &function.instructions[..];
+        let is_super = |it: &Instruction| matches!(it, Instruction::Super(..));
+        if instructions.iter().any(is_super) {
+            self.uses_super = true;
+            self.constants.push(Value::NULL);
+        }
         for (at, &instruction) in instructions.iter().enumerate() {
             if let Some(target) = jump_target(at, instruction) {
                 self.is_target[target] = true;
@@ -548,7 +864,36 @@ impl<'a, 'b> Translator<'a, 'b> {
             let distance = positions[target] as i32 - (jump as i32 + 1);
             self.code[jump] = self.code[jump].with_d(distance as u32);
         }
-        (self.code, self.lines, self.num_slots as u32)
+        if self.has_failed {
+            return Err(Raised);
+        }
+        let constants = index(self.code.len());
+        for at in self.constant_words {
+            let word = self.code[at];
+            self.code[at] = word.with_d(constants + word.d() - index(at + 1));
+        }
+        let words = self.constants.iter().map(|value| Word(value.to_bits()));
+        self.code.extend(words);
+        self.lines.resize(self.code.len(), 0);
+        Ok(Translated {
+            code: self.code,
+            lines: self.lines,
+            constants,
+            closures: self.closures.into(),
+            uses_super: self.uses_super,
+            num_slots: self.num_slots as u32,
+        })
+    }
+
+    /// Emit an instruction, or its second word, whose last operand is a constant.
+    fn emit_with_constant(&mut self, op: u8, a: u8, [b, c]: [u8; 2], value: Value) {
+        let next = index(self.constants.len());
+        let constant = *self.constant_indices.entry(value.to_bits()).or_insert(next);
+        if constant == next {
+            self.constants.push(value);
+        }
+        self.constant_words.push(self.code.len());
+        self.emit(op, a, b, c, constant);
     }
 
     fn closure_function(&self, instruction: Instruction) -> Option<&'b ObjFunction> {
@@ -595,9 +940,8 @@ impl<'a, 'b> Translator<'a, 'b> {
             Slot::Here => self.load(slot, scratch),
             Slot::Copy(original) => self.load(original, scratch),
             Slot::Constant(value) if slot >= self.window => {
-                let constant = self.loader.program.constant(value);
                 let scratch = (SCRATCH + scratch) as u8;
-                self.emit(op::CONSTANT, scratch, 0, 0, constant);
+                self.emit_with_constant(op::CONSTANT, scratch, [0; 2], value);
                 scratch
             }
             Slot::Constant(_) => {
@@ -644,8 +988,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             Slot::Here => from,
             Slot::Copy(original) => original,
             Slot::Constant(value) => {
-                let constant = self.loader.program.constant(value);
-                self.emit(op::CONSTANT, self.write(to), 0, 0, constant);
+                self.emit_with_constant(op::CONSTANT, self.write(to), [0; 2], value);
                 self.written(to);
                 return;
             }
@@ -818,8 +1161,10 @@ impl<'a, 'b> Translator<'a, 'b> {
             }
             Instruction::ImportVariable(constant) => {
                 let name = self.constant(constant);
-                let name = self.loader.program.constant(name);
-                self.push(op::IMPORT_VARIABLE, 0, 0, name);
+                let slot = self.stack.len();
+                self.emit_with_constant(op::IMPORT_VARIABLE, self.write(slot), [0; 2], name);
+                self.stack.push(Slot::Here);
+                self.written(slot);
             }
         }
         1
@@ -862,7 +1207,9 @@ impl<'a, 'b> Translator<'a, 'b> {
         });
         let captures = captures.collect();
         let function = self.loader.function(function, captures);
-        self.push(op, 0, 0, function.0);
+        self.has_failed |= function.is_err();
+        self.closures.push(index(self.code.len()));
+        self.push(op, 0, 0, function.unwrap_or_default().0);
     }
 
     /// Make sure that the top two values are next to each other. Returns the first
@@ -1082,8 +1429,12 @@ impl<'a, 'b> Translator<'a, 'b> {
             }
         }
         let symbol = u32::from(symbol);
-        // The superclass is filled in later.
-        let superclass = if is_super { 0 } else { NO_CONSTANT };
+        let mut superclass = NO_CONSTANT;
+        if is_super {
+            // The first constant, which the second word refers to.
+            superclass = 0;
+            self.constant_words.push(self.code.len() + 1);
+        }
         if self.top() >= self.window {
             self.emit(op::CALL_FAR, 0, args, 0, position);
             let [low, high, ..] = symbol.to_le_bytes();

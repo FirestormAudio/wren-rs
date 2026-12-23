@@ -646,7 +646,7 @@ fn garbage_is_collected() {
     assert_eq!(run(source), "4");
     // It only fits because the garbage is freed.
     let (mut vm, output) = vm(Config {
-        max_heap_size: 150_000,
+        max_heap_size: 300_000,
         ..Config::default()
     });
     vm.interpret("main", source).unwrap();

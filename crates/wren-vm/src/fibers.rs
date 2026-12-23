@@ -10,10 +10,10 @@ use core::mem::{replace, swap, take};
 
 use crate::builtins::receiver;
 use crate::heap::{Closure, Upvalue};
-use crate::interpreter::{grow, Frame};
+use crate::interpreter::Frame;
 use crate::loader::WINDOW;
 use crate::value::{Id, Value};
-use crate::vm::{OpenUpvalues, Vm};
+use crate::vm::{OpenUpvalues, Raised, Vm};
 
 #[derive(Default)]
 pub(crate) struct Fiber {
@@ -93,15 +93,24 @@ fn copy_slots(from: &[Value], to: &mut [Value], count: usize) {
     }
 }
 
-/// Exchange the contents of vectors, unless both are empty. Returns by how many
-/// bytes `stored` grew.
+/// Exchange the contents of vectors, unless both are empty.
 #[inline(always)]
-fn exchange<T>(stored: &mut Vec<T>, active: &mut Vec<T>) -> isize {
-    if stored.is_empty() && active.is_empty() {
-        return 0;
+fn exchange<T>(stored: &mut Vec<T>, active: &mut Vec<T>) {
+    if !(stored.is_empty() && active.is_empty()) {
+        swap(stored, active);
     }
-    swap(stored, active);
-    (stored.capacity() as isize - active.capacity() as isize) * size_of::<T>() as isize
+}
+
+/// A stack or list of frames with more items than this is freed when nothing uses it.
+const MAX_IDLE: usize = 1024;
+
+/// How large a stack should be that has `len` slots, of which `used` are in use.
+pub(crate) fn size_after_shrinking(len: usize, used: usize) -> usize {
+    if len > MAX_IDLE && used < len / 4 {
+        used + used.max(WINDOW)
+    } else {
+        len
+    }
 }
 
 impl Fiber {
@@ -125,6 +134,14 @@ impl Fiber {
         self.stack.split_at_mut(top)
     }
 
+    /// How large its stack should be while it is suspended.
+    pub(crate) fn size_after_shrinking(&self) -> usize {
+        match self.state {
+            State::Suspended(_) => size_after_shrinking(self.stack.len(), self.top),
+            _ => 0,
+        }
+    }
+
     /// The memory it uses besides its slot in the heap.
     pub(crate) fn extra(&self) -> usize {
         self.stack.capacity() * size_of::<Value>()
@@ -140,7 +157,7 @@ impl Vm {
     ///
     /// Returns where to continue, which is `here` after an error, or `None` if
     /// there is no fiber to continue with.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn switch(
         &mut self,
         stack: &mut Vec<Value>,
@@ -255,34 +272,78 @@ impl Vm {
         let fiber = self.heap.fiber_mut(self.fiber);
         fiber.state = State::Suspended(here);
         fiber.top = top;
-        let mut grown = exchange(&mut fiber.frames, &mut self.frames);
-        grown += exchange(&mut fiber.open_upvalues, &mut self.open_upvalues);
+        exchange(&mut fiber.frames, &mut self.frames);
+        exchange(&mut fiber.open_upvalues, &mut self.open_upvalues);
         if top <= MAX_COPIED {
+            let before = fiber.stack.capacity();
             if fiber.stack.len() < top {
-                let before = fiber.stack.capacity();
                 fiber.stack.resize(top.next_multiple_of(BLOCK), Value::NULL);
-                grown += ((fiber.stack.capacity() - before) * size_of::<Value>()) as isize;
             }
             copy_slots(stack, &mut fiber.stack, top);
+            let after = fiber.stack.capacity();
+            if after != before {
+                let size = size_of::<Value>();
+                self.heap.resized(before * size, after * size);
+            }
         } else {
-            grown += exchange(&mut fiber.stack, stack);
+            swap(&mut fiber.stack, stack);
             swap(stack, &mut self.spare_stack);
         }
-        self.count_growth(grown);
     }
 
-    /// Report that a fiber now uses this many bytes more.
-    #[inline(always)]
-    fn count_growth(&mut self, bytes: isize) {
-        if bytes != 0 {
-            let (before, after) = (bytes.min(0), bytes.max(0));
-            self.heap
-                .resized(before.unsigned_abs(), after.unsigned_abs());
+    /// Make room for `size` slots.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_stack(&mut self, stack: &mut Vec<Value>, size: usize) -> Result<(), Raised> {
+        let capacity = size.max(stack.len() * 2);
+        let result = self.heap.reserve(stack, capacity);
+        if result.is_err() {
+            self.heap.is_for_stack();
+        } else {
+            stack.resize(stack.capacity(), Value::NULL);
         }
+        result
+    }
+
+    /// Make room for the stack of a fiber that is about to run. This is always little,
+    /// so it can exceed the limit. Without memory for it, raises an error.
+    #[cold]
+    #[inline(never)]
+    fn grow_new_stack(&mut self, stack: &mut Vec<Value>, size: usize) -> bool {
+        let before = stack.capacity();
+        if stack.try_reserve_exact(size - stack.len()).is_err() {
+            self.error = self.messages.out_of_memory;
+            return false;
+        }
+        stack.resize(size, Value::NULL);
+        self.heap.resized(
+            before * size_of::<Value>(),
+            stack.capacity() * size_of::<Value>(),
+        );
+        true
+    }
+
+    /// Make room for more frames.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_frames(&mut self) -> Result<(), Raised> {
+        let max = self.config.max_call_depth;
+        let count = self.frames.len();
+        if count >= max {
+            self.error = self.messages.stack_overflow;
+            return Err(Raised);
+        }
+        let capacity = (count * 2).max(8).min(max);
+        let result = self.heap.reserve(&mut self.frames, capacity);
+        if result.is_err() {
+            self.heap.is_for_stack();
+        }
+        result
     }
 
     /// Load the state of a fiber that is new or suspended, after that of the last
-    /// one was stored or is not needed anymore.
+    /// one was stored or is not needed anymore. Raises an error if there is no memory
+    /// for its stack.
     #[inline(always)]
     pub(crate) fn resume(&mut self, stack: &mut Vec<Value>, id: Id<Fiber>, value: Value) -> Frame {
         self.fiber = id;
@@ -291,35 +352,36 @@ impl Vm {
             State::Suspended(frame) => (frame, fiber.top),
             State::New(closure) => {
                 let function = self.heap.closure(closure).function;
-                if stack.len() < WINDOW {
-                    grow(stack, WINDOW);
+                let ip = self.functions[function.0 as usize].start;
+                if stack.len() >= WINDOW || self.grow_new_stack(stack, WINDOW) {
+                    stack[0] = closure.into();
+                    // Without a parameter, nothing reads this.
+                    stack[1] = value;
                 }
-                stack[0] = closure.into();
-                // Without a parameter, nothing reads this.
-                stack[1] = value;
                 return Frame {
                     closure,
-                    ip: self.functions[function.0 as usize].start,
+                    ip,
                     base: 0,
                 };
             }
             State::Running | State::Finished => unreachable!("only suspended fibers are resumed"),
         };
-        let mut grown = exchange(&mut fiber.frames, &mut self.frames);
-        grown += exchange(&mut fiber.open_upvalues, &mut self.open_upvalues);
         if top > MAX_COPIED {
             swap(stack, &mut self.spare_stack);
-            grown += exchange(&mut fiber.stack, stack);
+            swap(&mut fiber.stack, stack);
+        } else {
+            let size = frame.base as usize + WINDOW;
+            if stack.len() < size && !self.grow_new_stack(stack, size) {
+                return frame;
+            }
         }
-        let size = frame.base as usize + WINDOW;
-        if stack.len() < size {
-            grow(stack, size);
-        }
+        let fiber = self.heap.fiber_mut(id);
+        exchange(&mut fiber.frames, &mut self.frames);
+        exchange(&mut fiber.open_upvalues, &mut self.open_upvalues);
         if top <= MAX_COPIED {
             copy_slots(&fiber.stack, stack, top);
         }
         stack[top - 1] = value;
-        self.count_growth(grown);
         frame
     }
 
@@ -333,6 +395,7 @@ impl Vm {
         value: Value,
     ) -> Option<Frame> {
         self.end(self.fiber);
+        self.free_large(stack);
         let caller = self.heap.fiber_mut(self.fiber).caller.take()?;
         if !self.can_return_to(caller) {
             return Some(here);
@@ -383,9 +446,22 @@ impl Vm {
 
     /// Forget what the running fiber was doing. Closures can outlive the variables
     /// they refer to.
-    pub(crate) fn leave(&mut self, stack: &[Value]) {
+    pub(crate) fn leave(&mut self, stack: &mut Vec<Value>) {
         self.close_upvalues(stack, 0);
         self.frames.clear();
+        self.free_large(stack);
+    }
+
+    /// Free what the calls of the fiber that ended needed, if that is much. Otherwise,
+    /// others use it again.
+    #[inline(always)]
+    fn free_large(&mut self, stack: &mut Vec<Value>) {
+        if stack.len() > MAX_IDLE {
+            self.heap.free(stack);
+        }
+        if self.frames.capacity() > MAX_IDLE {
+            self.heap.free(&mut self.frames);
+        }
     }
 
     /// A variable that is still on the stack of a fiber that doesn't run.

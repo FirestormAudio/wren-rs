@@ -43,7 +43,7 @@ pub(crate) fn install(vm: &mut Vm) {
         let range = this(vm, receiver)?;
         let dots = if range.inclusive { ".." } else { "..." };
         let (from, to) = (number_to_string(range.from), number_to_string(range.to));
-        Ok(vm.string(&format!("{from}{dots}{to}")))
+        vm.heap.try_string(format!("{from}{dots}{to}").as_bytes())
     });
 }
 

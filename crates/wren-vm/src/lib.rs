@@ -7,7 +7,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-#![allow(dead_code)] // TODO: remove when all parts are there.
 
 extern crate alloc;
 #[cfg(test)]
