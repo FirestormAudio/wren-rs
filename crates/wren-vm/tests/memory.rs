@@ -1,11 +1,16 @@
 //! Compares the memory that a VM really uses with its limit.
 
+#![cfg(feature = "macros")]
+
+extern crate wren_vm as wren;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::rc::Rc;
 
-use wren_vm::{Config, Error, Vm};
+use wren::prelude::*;
+use wren::{Call, Class};
 
 /// Counts the memory of each thread, and can refuse to give it more.
 struct Counting;
@@ -86,7 +91,7 @@ fn run<const N: usize>(config: Config, scripts: [&str; N]) -> ([String; N], usiz
         match result {
             Ok(()) => (),
             Err(Error::Runtime(error)) => text = format!("{text}!{}", error.message),
-            Err(Error::Compile(error)) => panic!("{error}"),
+            Err(error) => panic!("{error}"),
         }
         text
     });
@@ -504,5 +509,220 @@ fn a_superclass_is_freed() {
         &mut vm,
         "for (i in 1..3000) if (use.call(i) != i + 1) Fiber.abort(\"wrong\")",
     );
+    assert!(after < before + 100_000, "{} more", after - before);
+}
+
+/// Foreign methods in the module `host`.
+fn bindings() -> Bindings {
+    let mut bindings = Bindings::new();
+    bindings
+        .class("host", "Host")
+        .static_method("text(_)", |call| {
+            let text = "x".repeat(call.arg(1)?);
+            call.returns(text)
+        })
+        .static_method("list(_)", |call| {
+            let count = call.arg::<u32>(1)?;
+            call.returns((0..count).map(|_| "text").collect::<Vec<_>>())
+        });
+    bindings.add::<Block>().add::<Nested>()
+}
+
+/// An object that only Rust knows the size of.
+struct Block([u8; 1000]);
+
+impl WrenForeign for Block {
+    const MODULE: &'static str = "host";
+    const NAME: &'static str = "Block";
+    const CONSTRUCTOR: &'static str = "new()";
+
+    fn construct(_: &Call<'_>) -> Result<Self, Error> {
+        Ok(Self([1; 1000]))
+    }
+
+    fn bind(class: &mut Class<'_>) {
+        class.method("first", |call| {
+            let first = call.arg::<Ref<Self>>(0)?.0[0];
+            call.returns(first)
+        });
+    }
+}
+
+#[derive(WrenForeign)]
+#[wren_class(module = "host")]
+struct Nested;
+
+#[wren_methods]
+impl Nested {
+    #[wren(constructor)]
+    fn new() -> Self {
+        Self
+    }
+
+    /// Runs source code, and then a function.
+    #[wren]
+    fn run(&self, vm: &mut Vm, function: Function) -> Result<Handle, Error> {
+        vm.interpret("other", "for (i in 1..20) \"some text \" * 100")?;
+        let result = vm.call(&function, ("some text",))?;
+        result.to()
+    }
+}
+
+fn host_config(limit: usize) -> Config {
+    Config {
+        bindings: bindings(),
+        load_module: Some(Box::new(|name| (name == "host").then(|| HOST.into()))),
+        ..config(limit)
+    }
+}
+
+/// What the module `host` declares.
+const HOST: &str = "
+foreign class Block {
+  construct new() {}
+  foreign first
+}
+foreign class Nested {
+  construct new() {}
+  foreign run(function)
+}
+class Host {
+  foreign static text(length)
+  foreign static list(count)
+}";
+
+const IMPORT: &str = "import \"host\" for Host, Block, Nested\n";
+
+#[test]
+fn values_from_foreign_methods_are_limited() {
+    for create in ["Host.text(1000)", "Host.list(100)", "Block.new()"] {
+        let limit = 1_000_000;
+        // Rust code may exceed the limit by an eighth, and the loop ends then.
+        let allowed = limit + limit / 8 + EXCESS;
+        let script = format!("{IMPORT}{{\nvar l = []\nwhile (true) l.add({create})\n}}");
+        let (outcomes, peak) = run(host_config(limit), [&script, STILL_WORKS]);
+        assert_eq!(outcomes, [NO_MEMORY, "1000"], "{create}");
+        assert!(peak <= allowed, "{peak} bytes for {create}");
+
+        let script = format!("{IMPORT}for (i in 1..20000) {create}");
+        let (outcomes, peak) = run(host_config(limit), [&script]);
+        assert_eq!(outcomes, [""], "{create}");
+        assert!(peak <= allowed, "{peak} bytes for {create}");
+    }
+}
+
+#[test]
+fn values_from_rust_are_limited() {
+    let limit = 1_000_000;
+    let text = "some text ".repeat(100);
+    let numbers = vec![1; 1_000_000];
+    let before = LIVE.get();
+    PEAK.set(before);
+    let mut vm = Vm::new(host_config(limit));
+    let check_peak = || {
+        let peak = PEAK.get() - before;
+        assert!(peak <= limit + limit / 8 + EXCESS, "{peak}");
+    };
+    let is_out_of_memory = |error: Error| error.to_string() == "Out of memory.";
+
+    // What nothing refers to is freed.
+    vm.interpret("main", "var twice = Fn.new {|text| text + text }")
+        .unwrap();
+    let twice: Function = vm.variable("main", "twice").unwrap().to().unwrap();
+    for _ in 0..10_000 {
+        let created = vm.create([&text, &text]).unwrap();
+        vm.call(&twice, (&text,)).unwrap();
+        vm.invoke(&created, "join(_)", (",",)).unwrap();
+    }
+    check_peak();
+
+    let list = vm.create([0; 0]).unwrap();
+    let mut items = vm.list_mut(&list).unwrap();
+    let error = (0..).find_map(|_| items.push(&text).err());
+    assert!(is_out_of_memory(error.unwrap()));
+    // The list is alive, although it is the only thing that was in use.
+    assert!(list.get(&vm).unwrap().to::<List>().unwrap().len() > 500);
+    drop(list);
+
+    vm.interpret("main", "var map = {}").unwrap();
+    let map: Handle = vm.variable("main", "map").unwrap().to().unwrap();
+    let mut entries = vm.map_mut(&map).unwrap();
+    let error = (0..).find_map(|key| entries.insert(key, &text).err());
+    assert!(is_out_of_memory(error.unwrap()));
+    vm.invoke(&map, "clear()", ()).unwrap();
+
+    let error = vm.create(numbers).unwrap_err();
+    assert!(is_out_of_memory(error));
+    vm.interpret("main", STILL_WORKS).unwrap();
+    check_peak();
+}
+
+/// Collections in calls from foreign methods must not free what the waiting code
+/// uses.
+#[test]
+fn nested_calls_can_collect_garbage() {
+    let script = format!(
+        "{IMPORT}
+        var deep
+        deep = Fn.new {{|n, text|
+          if (n == 0) return [text + \"!\", (1..100).map {{|i| \"%(i)\" }}.toList.count]
+          return [\"%(n)\", Nested.new().run {{|text| deep.call(n - 1, text) }}]
+        }}
+        for (i in 1..3) {{
+          var before = \"before %(i)\"
+          var result = deep.call(5, \"\")
+          if (before != \"before %(i)\") Fiber.abort(\"wrong\")
+          if (i == 3) System.print(result)
+        }}"
+    );
+    for minimum in [0, 1 << 16] {
+        let mut config = host_config(900_000);
+        (config.initial_heap_size, config.min_heap_size) = (minimum, minimum);
+        config.heap_growth_percent = if minimum == 0 { 0 } else { 50 };
+        let (outcomes, peak) = run(config, [&script]);
+        assert_eq!(
+            outcomes,
+            ["[5, [4, [3, [2, [1, [some text!, 100]]]]]]"],
+            "{minimum}"
+        );
+        assert!(peak <= 900_000 + EXCESS, "{peak}");
+    }
+}
+
+#[test]
+fn nested_calls_without_memory_fail_cleanly() {
+    let script = format!(
+        "{IMPORT}
+        var kept = []
+        var error = Fiber.new {{
+          Nested.new().run {{|text|
+            while (true) kept.add(\"%(text) %(kept.count)\")
+          }}
+        }}.try()
+        kept.clear()
+        System.print(error)
+        System.print(Nested.new().run {{|text| text }})"
+    );
+    for limit in [700_000, 3_000_000] {
+        let (outcomes, peak) = run(host_config(limit), [&script, STILL_WORKS]);
+        assert_eq!(outcomes, ["Out of memory. some text", "1000"]);
+        assert!(peak <= limit + EXCESS, "{peak}");
+    }
+}
+
+#[test]
+fn defining_foreign_classes_again_needs_no_memory() {
+    let mut vm = Vm::new(host_config(usize::MAX));
+    let script = "{\nforeign class Block {\nconstruct new() {}\nforeign first\n}\n}";
+    let run = |vm: &mut Vm, count| {
+        for _ in 0..count {
+            vm.interpret("host", script).unwrap();
+        }
+        vm.interpret("main", "System.gc()\nfor (i in 1..2) i")
+            .unwrap();
+        LIVE.get()
+    };
+    let before = run(&mut vm, 100);
+    let after = run(&mut vm, 20_000);
     assert!(after < before + 100_000, "{} more", after - before);
 }
