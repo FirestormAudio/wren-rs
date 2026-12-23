@@ -8,6 +8,7 @@ use alloc::rc::Rc;
 use core::mem::{replace, take};
 
 use super::binding::VmCall;
+use super::handle::HandleTable;
 use super::output::arguments::Slots;
 use super::{Args, Function, Handle, Returned, Value, VmMethodFn};
 use crate::bytecode::{op, Word};
@@ -68,8 +69,15 @@ enum Suspended {
 }
 
 /// The name of a method and how many arguments it has, for [`Vm::invoke`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Method {
+    /// Tells which VM it is from.
+    table: Rc<HandleTable>,
+    call: Call,
+}
+
+#[derive(Clone, Copy)]
+struct Call {
     symbol: u16,
     arity: u8,
 }
@@ -79,19 +87,20 @@ pub struct Method {
 pub trait Signature: signature::Resolve {}
 
 mod signature {
-    use super::{Error, Method, Vm};
+    use super::{Call, Error, Vm};
 
     pub trait Resolve {
-        fn resolve(self, vm: &mut Vm) -> Result<Method, Error>;
+        #[expect(private_interfaces, reason = "only this crate can call it")]
+        fn resolve(self, vm: &mut Vm) -> Result<Call, Error>;
     }
 }
 
-impl Signature for Method {}
-impl signature::Resolve for Method {
-    fn resolve(self, vm: &mut Vm) -> Result<Method, Error> {
-        // It may be from another VM, which can have more methods.
-        if usize::from(self.symbol) < vm.symbols.len() {
-            Ok(self)
+impl Signature for &Method {}
+#[expect(private_interfaces, reason = "only this crate can call it")]
+impl signature::Resolve for &Method {
+    fn resolve(self, vm: &mut Vm) -> Result<Call, Error> {
+        if Rc::ptr_eq(&self.table, &vm.host.handles) {
+            Ok(self.call)
         } else {
             Err("The method belongs to another VM.".into())
         }
@@ -99,9 +108,16 @@ impl signature::Resolve for Method {
 }
 
 impl Signature for &str {}
+#[expect(private_interfaces, reason = "only this crate can call it")]
 impl signature::Resolve for &str {
-    fn resolve(self, vm: &mut Vm) -> Result<Method, Error> {
-        vm.method(self)
+    fn resolve(self, vm: &mut Vm) -> Result<Call, Error> {
+        match vm.symbols.try_intern(self) {
+            Some(symbol) => Ok(Call {
+                symbol,
+                arity: arity(self),
+            }),
+            None => Err("There are too many different methods.".into()),
+        }
     }
 }
 
@@ -163,7 +179,7 @@ impl Vm {
         self.check_usable();
         self.collect_if_needed(Raw::NULL)?;
         let receiver = receiver.raw(self)?;
-        let Method { symbol, arity } = method.resolve(self)?;
+        let Call { symbol, arity } = method.resolve(self)?;
         if usize::from(arity) != A::COUNT {
             let name = self.symbols.name(symbol);
             let message = format!("{name} has {arity} parameters, not {}.", A::COUNT);
@@ -181,13 +197,10 @@ impl Vm {
     /// Look up a method by its signature, for calling it repeatedly. It does not
     /// have to exist yet.
     pub fn method(&mut self, signature: &str) -> Result<Method, Error> {
-        match self.symbols.try_intern(signature) {
-            Some(symbol) => Ok(Method {
-                symbol,
-                arity: arity(signature),
-            }),
-            None => Err("There are too many different methods.".into()),
-        }
+        Ok(Method {
+            table: self.host.handles.clone(),
+            call: signature::Resolve::resolve(signature, self)?,
+        })
     }
 
     /// Create the function that calls the method for [`Vm::invoke`].

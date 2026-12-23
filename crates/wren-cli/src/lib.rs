@@ -55,13 +55,14 @@ pub struct Options {
     pub vm: VmKind,
     /// The file to run.
     pub script: Option<String>,
+    /// The port on which to wait for a debugger.
+    pub inspect: Option<u16>,
     /// Whether to only show the help.
     pub help: bool,
 }
 
 impl Options {
-    /// Parse the arguments, of which the first one is the program itself. See
-    /// [`parse_inspect`] for that option.
+    /// Parse the arguments, of which the first one is the program itself.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut options = Self::default();
         let mut args = args.iter().skip(1);
@@ -73,32 +74,22 @@ impl Options {
                 options.vm = name.parse()?;
             } else if arg == "--help" {
                 options.help = true;
-            } else if arg == "--inspect" || arg.starts_with("--inspect=") {
-                if cfg!(not(feature = "inspect")) {
-                    return Err("this program was built without --inspect".to_string());
-                }
+            } else if arg == "--inspect" {
+                options.inspect = Some(4711);
+            } else if let Some(port) = arg.strip_prefix("--inspect=") {
+                let port = port.parse().map_err(|_| format!("invalid port '{port}'"))?;
+                options.inspect = Some(port);
             } else if arg.starts_with("--") {
                 return Err(format!("unknown option '{arg}'"));
             } else if options.script.is_none() {
                 options.script = Some(arg.clone());
             }
         }
+        if options.inspect.is_some() && cfg!(not(feature = "inspect")) {
+            return Err("this program was built without --inspect".to_string());
+        }
         Ok(options)
     }
-}
-
-/// Parse an `--inspect` / `--inspect=PORT` flag from argv. Returns the port to
-/// listen on (default 4711) when present, else None.
-pub fn parse_inspect(args: &[String]) -> Option<u16> {
-    for a in args.iter().skip(1) {
-        if a == "--inspect" {
-            return Some(4711);
-        }
-        if let Some(rest) = a.strip_prefix("--inspect=") {
-            return rest.parse().ok().or(Some(4711));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -133,8 +124,24 @@ mod tests {
 
     #[test]
     fn wrong_options_are_errors() {
-        for args in [&["--vm"][..], &["--vm", "java"], &["--vm="], &["--fast"]] {
+        for args in [
+            &["--vm"][..],
+            &["--vm", "java"],
+            &["--vm="],
+            &["--fast"],
+            &["--inspect=70000"],
+            &["--inspect="],
+        ] {
             assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[cfg(feature = "inspect")]
+    #[test]
+    fn inspect_has_a_default_port() {
+        for (arg, port) in [("--inspect", 4711), ("--inspect=5005", 5005)] {
+            let args = ["wren", arg, "a.wren"].map(String::from);
+            assert_eq!(Options::parse(&args).unwrap().inspect, Some(port));
         }
     }
 }

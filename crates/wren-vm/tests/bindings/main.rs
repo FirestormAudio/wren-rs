@@ -122,9 +122,22 @@ fn rust_calls_functions_and_methods() -> Result<(), Error> {
 
     let plus = vm.method("+(_)")?;
     for _ in 0..3 {
-        let sum = vm.invoke(&list, plus, (vec![(1, true)],))?;
+        let sum = vm.invoke(&list, &plus, (vec![(1, true)],))?;
         assert_eq!(sum.to::<List<'_>>()?.len(), 3);
     }
+    Ok(())
+}
+
+#[test]
+fn methods_belong_to_one_vm() -> Result<(), Error> {
+    let [mut first, mut second] = [(); 2].map(|()| Script::new());
+    let method = first.vm.method("onlyInFirst")?;
+    let list = second.vm.create([1, 2])?;
+    // This gets the same number in the second VM.
+    second.vm.method("clear()")?;
+    let error = second.vm.invoke(&list, &method, ()).unwrap_err();
+    assert_eq!(error.to_string(), "The method belongs to another VM.");
+    assert_eq!(second.vm.invoke(&list, "count", ())?.to::<u8>()?, 2);
     Ok(())
 }
 
