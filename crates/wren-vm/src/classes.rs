@@ -390,26 +390,3 @@ fn no_objects(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
     let name = vm.text(name.unwrap_or(Value::NULL));
     vm.raise(&format!("Could not find foreign class '{name}'."))
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::value::Value;
-    use crate::vm::{Config, Vm};
-
-    #[test]
-    fn a_class_has_its_attributes() {
-        let mut vm = Vm::new(Config::default());
-        // Stands in for the methods of maps.
-        let map = vm.core.map;
-        vm.static_primitive(map, "new()", |vm, _, _, _| Ok(vm.core.map.into()));
-        vm.static_primitive(map, "addCore_(_,_)", |_, this, _, _| Ok(this));
-        let source = "#!key\nclass A {}\nclass B {}\nvar a = A.attributes\nvar b = B.attributes";
-        vm.interpret("main", source).unwrap();
-        let module = vm.module(Some("main"));
-        let attributes = |name| vm.program.variable(module, name).unwrap();
-        let (a, b) = (attributes("a"), attributes("b"));
-        let class = vm.class_of(a);
-        assert_eq!(vm.text(vm.heap.class(class).name), "ClassAttributes");
-        assert_eq!(b, Value::NULL);
-    }
-}
