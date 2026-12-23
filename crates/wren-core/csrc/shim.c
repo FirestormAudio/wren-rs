@@ -468,6 +468,11 @@ void* shimSlotTypedForeign(WrenVM* vm, int slot)
     return isTypedForeignClass(vm, foreign->obj.classObj) ? foreign->data : NULL;
 }
 
+bool shimSlotIsMapKey(WrenVM* vm, int slot)
+{
+    return wrenMapIsValidKey(vm->apiStack[slot]);
+}
+
 int shimCallArity(WrenVM* vm, WrenHandle* method)
 {
     if (vm->fiber == NULL || vm->apiStack == NULL) return SHIM_CALL_NO_SLOTS;

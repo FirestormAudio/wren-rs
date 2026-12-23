@@ -105,6 +105,20 @@ fn c_slot(slot: usize) -> c_int {
     c_int::try_from(slot).expect("slot index does not fit in a C int")
 }
 
+/// Fail unless `slot` exists and holds something that can be a key in a map.
+fn expect_map_key<V: WrenSlotApi + ?Sized>(vm: &V, slot: usize) -> WrenResult<()> {
+    let count = vm.get_slot_count();
+    if slot >= count {
+        return foreign_error(format!("slot {slot} is out of range ({count} slots)"));
+    }
+    // SAFETY: the slot exists.
+    if unsafe { ffi::shimSlotIsMapKey(vm.raw_vm(), c_slot(slot)) } {
+        Ok(())
+    } else {
+        foreign_error(format!("the value in slot {slot} cannot be a key in a map"))
+    }
+}
+
 /// The slot API: how foreign methods and the host exchange values with Wren.
 ///
 /// Slots are numbered from 0. In a foreign method slot 0 holds the receiver and
@@ -223,6 +237,133 @@ pub trait WrenSlotApi: RawVm {
         Ok(())
     }
 
+    /// Create an empty list in `slot`.
+    fn set_slot_new_list(&self, slot: usize) {
+        self.ensure_slots(slot + 1);
+        unsafe { ffi::wrenSetSlotNewList(self.raw_vm(), c_slot(slot)) };
+    }
+
+    /// Replace the element at `index` of the list in `list_slot` with the value
+    /// in `elem_slot`.
+    fn set_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) -> WrenResult<()> {
+        let count = self.get_list_count(list_slot)?;
+        if index >= count {
+            return foreign_error(format!("index {index} is out of range ({count} elements)"));
+        }
+        self.ensure_slots(elem_slot + 1);
+        unsafe {
+            ffi::wrenSetListElement(
+                self.raw_vm(),
+                c_slot(list_slot),
+                index as c_int,
+                c_slot(elem_slot),
+            );
+        }
+        Ok(())
+    }
+
+    /// Insert the value in `elem_slot` into the list in `list_slot`, before the
+    /// element at `index`. If `index` is the length of the list, this appends.
+    fn insert_in_list(&self, list_slot: usize, index: usize, elem_slot: usize) -> WrenResult<()> {
+        let count = self.get_list_count(list_slot)?;
+        if index > count {
+            return foreign_error(format!("index {index} is out of range ({count} elements)"));
+        }
+        self.ensure_slots(elem_slot + 1);
+        unsafe {
+            ffi::wrenInsertInList(
+                self.raw_vm(),
+                c_slot(list_slot),
+                index as c_int,
+                c_slot(elem_slot),
+            );
+        }
+        Ok(())
+    }
+
+    // ── Map operations ─────────────────────────────────────────────
+    //
+    // Keys can be null, booleans, numbers, strings, ranges and classes.
+
+    /// Create an empty map in `slot`.
+    fn set_slot_new_map(&self, slot: usize) {
+        self.ensure_slots(slot + 1);
+        unsafe { ffi::wrenSetSlotNewMap(self.raw_vm(), c_slot(slot)) };
+    }
+
+    /// Number of entries in the map stored in `slot`.
+    fn get_map_count(&self, slot: usize) -> WrenResult<usize> {
+        self.expect_slot_type(slot, WrenType::Map)?;
+        Ok(unsafe { ffi::wrenGetMapCount(self.raw_vm(), c_slot(slot)) as usize })
+    }
+
+    /// Whether the map in `map_slot` has the key in `key_slot`.
+    fn map_contains_key(&self, map_slot: usize, key_slot: usize) -> WrenResult<bool> {
+        self.expect_slot_type(map_slot, WrenType::Map)?;
+        expect_map_key(self, key_slot)?;
+        Ok(
+            unsafe {
+                ffi::wrenGetMapContainsKey(self.raw_vm(), c_slot(map_slot), c_slot(key_slot))
+            },
+        )
+    }
+
+    /// Copy the value for the key in `key_slot` of the map in `map_slot` into
+    /// `value_slot`, or null if the map does not have that key.
+    fn get_map_value(&self, map_slot: usize, key_slot: usize, value_slot: usize) -> WrenResult<()> {
+        self.expect_slot_type(map_slot, WrenType::Map)?;
+        expect_map_key(self, key_slot)?;
+        self.ensure_slots(value_slot + 1);
+        unsafe {
+            ffi::wrenGetMapValue(
+                self.raw_vm(),
+                c_slot(map_slot),
+                c_slot(key_slot),
+                c_slot(value_slot),
+            );
+        }
+        Ok(())
+    }
+
+    /// Set the value for the key in `key_slot` of the map in `map_slot` to the
+    /// value in `value_slot`.
+    fn set_map_value(&self, map_slot: usize, key_slot: usize, value_slot: usize) -> WrenResult<()> {
+        self.expect_slot_type(map_slot, WrenType::Map)?;
+        expect_map_key(self, key_slot)?;
+        self.ensure_slots(value_slot + 1);
+        unsafe {
+            ffi::wrenSetMapValue(
+                self.raw_vm(),
+                c_slot(map_slot),
+                c_slot(key_slot),
+                c_slot(value_slot),
+            );
+        }
+        Ok(())
+    }
+
+    /// Remove the key in `key_slot` from the map in `map_slot`. Its value, or
+    /// null if there was none, is stored in `removed_slot`.
+    fn remove_map_value(
+        &self,
+        map_slot: usize,
+        key_slot: usize,
+        removed_slot: usize,
+    ) -> WrenResult<()> {
+        self.expect_slot_type(map_slot, WrenType::Map)?;
+        expect_map_key(self, key_slot)?;
+        self.ensure_slots(removed_slot + 1);
+        unsafe {
+            ffi::wrenRemoveMapValue(
+                self.raw_vm(),
+                c_slot(map_slot),
+                c_slot(key_slot),
+                c_slot(removed_slot),
+            );
+        }
+        Ok(())
+    }
+
     // ── Typed setters ──────────────────────────────────────────────
     /// Store a boolean in `slot`.
     fn set_slot_bool(&self, slot: usize, value: bool) {
@@ -287,6 +428,22 @@ pub trait WrenSlotApi: RawVm {
     }
 
     // ── Variable / class loading ───────────────────────────────────
+    /// Whether the module has been loaded.
+    fn has_module(&self, module: &str) -> bool {
+        c_string(module)
+            .is_ok_and(|module| unsafe { ffi::wrenHasModule(self.raw_vm(), module.as_ptr()) })
+    }
+
+    /// Whether the module has been loaded and has a top-level variable `name`.
+    fn has_variable(&self, module: &str, name: &str) -> bool {
+        let (Ok(c_module), Ok(c_name)) = (c_string(module), c_string(name)) else {
+            return false;
+        };
+        // SAFETY: the C function requires the module to exist.
+        self.has_module(module)
+            && unsafe { ffi::wrenHasVariable(self.raw_vm(), c_module.as_ptr(), c_name.as_ptr()) }
+    }
+
     /// Load the value of a top-level variable into `slot`.
     fn get_variable(&self, module: &str, name: &str, slot: usize) -> WrenResult<()> {
         let c_module = c_string(module)?;
@@ -294,10 +451,10 @@ pub trait WrenSlotApi: RawVm {
         self.ensure_slots(slot + 1);
         // SAFETY: the C functions require the module, then the variable, to exist.
         unsafe {
-            if !ffi::wrenHasModule(self.raw_vm(), c_module.as_ptr()) {
+            if !self.has_module(module) {
                 return foreign_error(format!("there is no module '{module}'"));
             }
-            if !ffi::wrenHasVariable(self.raw_vm(), c_module.as_ptr(), c_name.as_ptr()) {
+            if !self.has_variable(module, name) {
                 return foreign_error(format!("there is no variable '{name}' in '{module}'"));
             }
             ffi::wrenGetVariable(

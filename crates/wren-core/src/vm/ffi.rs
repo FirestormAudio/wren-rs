@@ -194,7 +194,19 @@ extern "C" {
     // List / Map API
     pub fn wrenGetListCount(vm: *mut WrenVM, slot: c_int) -> c_int;
     pub fn wrenGetListElement(vm: *mut WrenVM, list_slot: c_int, index: c_int, element_slot: c_int);
+    pub fn wrenSetListElement(vm: *mut WrenVM, list_slot: c_int, index: c_int, element_slot: c_int);
     pub fn wrenInsertInList(vm: *mut WrenVM, list_slot: c_int, index: c_int, element_slot: c_int);
+
+    pub fn wrenGetMapCount(vm: *mut WrenVM, slot: c_int) -> c_int;
+    pub fn wrenGetMapContainsKey(vm: *mut WrenVM, map_slot: c_int, key_slot: c_int) -> bool;
+    pub fn wrenGetMapValue(vm: *mut WrenVM, map_slot: c_int, key_slot: c_int, value_slot: c_int);
+    pub fn wrenSetMapValue(vm: *mut WrenVM, map_slot: c_int, key_slot: c_int, value_slot: c_int);
+    pub fn wrenRemoveMapValue(
+        vm: *mut WrenVM,
+        map_slot: c_int,
+        key_slot: c_int,
+        removed_value_slot: c_int,
+    );
 
     // Variable API
     pub fn wrenGetVariable(
@@ -289,6 +301,7 @@ extern "C" {
     pub fn shimTypedFinalizer(data: *mut c_void);
     pub fn shimSlotIsTypedClass(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
+    pub fn shimSlotIsMapKey(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn shimCallArity(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
 
     pub fn shimSetCallForeignFn(

@@ -116,6 +116,9 @@ bool shimSlotIsTypedClass(WrenVM* vm, int slot);
 // The data of the typed foreign object in [slot], or NULL if it isn't one.
 void* shimSlotTypedForeign(WrenVM* vm, int slot);
 
+// Whether the value in [slot] can be used as a key in a map.
+bool shimSlotIsMapKey(WrenVM* vm, int slot);
+
 // ── Calls from the host ────────────────────────────────────────────────
 
 #define SHIM_CALL_NO_SLOTS -1
