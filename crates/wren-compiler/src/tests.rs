@@ -9,6 +9,7 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use hashbrown::HashMap;
 
 use super::*;
 use crate::pools::{FunctionPool, StringPool};
@@ -21,8 +22,8 @@ use crate::CompilationContext;
 struct TestContext {
     strings: RefCell<StringPool>,
     functions: RefCell<FunctionPool>,
-    symbols: RefCell<Vec<String>>,
-    variables: RefCell<Vec<String>>,
+    symbols: RefCell<HashMap<String, u32>>,
+    variables: RefCell<HashMap<String, usize>>,
     debug: bool,
 }
 
@@ -31,8 +32,8 @@ impl TestContext {
         Self {
             strings: RefCell::new(StringPool::new()),
             functions: RefCell::new(FunctionPool::new()),
-            symbols: RefCell::new(Vec::new()),
-            variables: RefCell::new(Vec::new()),
+            symbols: RefCell::default(),
+            variables: RefCell::default(),
             debug: false,
         }
     }
@@ -54,16 +55,12 @@ impl CompilationContext for TestContext {
 
     fn intern_method(&self, name: &str) -> u32 {
         let mut symbols = self.symbols.borrow_mut();
-        if let Some(pos) = symbols.iter().position(|s| s == name) {
-            return pos as u32;
-        }
-        let idx = symbols.len();
-        symbols.push(name.to_string());
-        idx as u32
+        let next = symbols.len() as u32;
+        *symbols.entry_ref(name).or_insert(next)
     }
 
     fn find_module_variable(&self, name: &str) -> Option<usize> {
-        self.variables.borrow().iter().position(|v| v == name)
+        self.variables.borrow().get(name).copied()
     }
 
     fn module_variable_count(&self) -> usize {
@@ -71,21 +68,12 @@ impl CompilationContext for TestContext {
     }
 
     fn define_module_variable(&self, name: &str) -> usize {
-        let mut vars = self.variables.borrow_mut();
-        if let Some(pos) = vars.iter().position(|v| v == name) {
-            return pos;
-        }
-        let idx = vars.len();
-        vars.push(name.to_string());
-        idx
+        let mut variables = self.variables.borrow_mut();
+        let next = variables.len();
+        *variables.entry_ref(name).or_insert(next)
     }
 
-    fn init_module_variables(&self, count: usize) {
-        let mut vars = self.variables.borrow_mut();
-        if vars.len() < count {
-            vars.resize(count, String::new());
-        }
-    }
+    fn init_module_variables(&self, _count: usize) {}
 
     fn module_name(&self) -> String {
         String::from("main")
@@ -263,16 +251,7 @@ fn max_slots_covers_the_deepest_point() {
 
 #[test]
 fn jumps_are_limited_by_encoded_size() {
-    let errors = |source: &str| -> Vec<(usize, String)> {
-        match Compiler::compile(&TestContext::new(), source) {
-            Ok(_) => Vec::new(),
-            Err(error) => error
-                .diagnostics
-                .into_iter()
-                .map(|d| (d.span.start_line_col(source).0, d.message))
-                .collect(),
-        }
-    };
+    let errors = |source: &str| errors_in(&TestContext::new(), source);
     let too_far = |line| vec![(line, "Too much code to jump over.".to_string())];
 
     // `null` as a statement takes two bytes, and the jump over `else` three.
@@ -285,4 +264,94 @@ fn jumps_are_limited_by_encoded_size() {
     let with_break = |n| format!("while (true) {{\nbreak\n{}}}", body(n));
     assert_eq!(errors(&with_break(32_762)), vec![]);
     assert_eq!(errors(&with_break(32_763)), too_far(32_766));
+}
+
+/// The errors and their lines.
+fn errors_in(ctx: &TestContext, source: &str) -> Vec<(usize, String)> {
+    match Compiler::compile(ctx, source) {
+        Ok(_) => Vec::new(),
+        Err(error) => error
+            .diagnostics
+            .iter()
+            .map(|d| (error.line(d), d.message.clone()))
+            .collect(),
+    }
+}
+
+fn repeat(count: usize, part: impl Fn(usize) -> String) -> String {
+    (0..count).map(part).collect()
+}
+
+fn variables(prefix: &str, count: usize) -> String {
+    repeat(count, |i| format!("var {prefix}{i}\n"))
+}
+
+#[test]
+fn modules_have_at_most_65536_variables() {
+    let too_many = |line| vec![(line, "Too many module variables defined.".to_string())];
+    // Like upstream, a full module can't even define a variable it has used.
+    let cases = [
+        ("var B", 65_535),
+        ("import \"m\" for B", 65_535),
+        ("B\nvar B", 65_534),
+        ("B = 1\nvar B", 65_534),
+    ];
+    for (last, most) in cases {
+        let source = |count| format!("{}{last}", variables("A", count));
+        assert_eq!(errors_in(&TestContext::new(), &source(most)), vec![]);
+        let errors = errors_in(&TestContext::new(), &source(most + 1));
+        assert_eq!(errors, too_many(65_537), "{last}");
+    }
+    let uses = "A\n".repeat(3) + &variables("B", 65_535) + "C";
+    assert_eq!(errors_in(&TestContext::new(), &uses), too_many(65_539));
+
+    // Those of earlier compilations count.
+    let ctx = TestContext::new();
+    assert_eq!(errors_in(&ctx, &variables("A", 40_000)), vec![]);
+    assert_eq!(errors_in(&ctx, &variables("B", 25_536)), vec![]);
+    assert_eq!(errors_in(&ctx, "A0 = B25535"), vec![]);
+    assert_eq!(errors_in(&ctx, "\nvar C"), too_many(2));
+    assert_eq!(errors_in(&ctx, "class C {}")[0], too_many(1)[0]);
+}
+
+#[test]
+fn there_are_at_most_65536_method_names() {
+    let definitions = [
+        "foo() {}",
+        "static foo() {}",
+        "foreign foo()",
+        "construct new() {}",
+        "foo { bar }",
+    ];
+    for definition in definitions {
+        let ctx = TestContext::new();
+        ctx.define_module_variable("Object");
+        for i in 0..65_536 {
+            ctx.intern_method(&format!("m{i}"));
+        }
+        let errors = errors_in(&ctx, &format!("class A {{\n{definition}\n}}"));
+        let expected = (2, "Method limit of 65535 reached.".to_string());
+        assert_eq!(errors[0], expected, "{definition}");
+    }
+}
+
+#[test]
+fn functions_close_over_at_most_256_variables() {
+    let locals = |prefix| variables(prefix, 200);
+    let uses = |prefix, count| repeat(count, |i| format!("{prefix}{i}\n"));
+    // The innermost function uses few variables itself, but the one around it has
+    // to capture all of them.
+    let source = |count| {
+        format!(
+            "{{\n{}Fn.new {{\n{}Fn.new {{\n{}Fn.new {{\n{}}}\n}}\n}}\n}}\nvar Fn",
+            locals("a"),
+            locals("b"),
+            uses("a", 200),
+            uses("b", count)
+        )
+    };
+    assert_eq!(errors_in(&TestContext::new(), &source(56)), vec![]);
+    let errors = errors_in(&TestContext::new(), &source(57));
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].1, "Too many closure variables in function");
 }

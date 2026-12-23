@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
-use crate::function::UpvalueCapture;
 use crate::value::Value;
 use crate::Instruction;
 
@@ -212,7 +211,7 @@ impl Compiler<'_> {
                     }
                     Variable::Upvalue(index) => {
                         self.compile_expr_ast(value);
-                        self.emit_at(Instruction::StoreUpvalue(index as u8), span);
+                        self.emit_at(Instruction::StoreUpvalue(index), span);
                     }
                     Variable::Module => {
                         // True implicit this setter: this.name = value
@@ -246,7 +245,7 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::LoadLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::LoadUpvalue(index as u8), span);
+                self.emit_at(Instruction::LoadUpvalue(index), span);
             }
             Variable::Module => {
                 // Should not be called for Module — handle separately
@@ -268,7 +267,7 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::LoadLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::LoadUpvalue(index as u8), span);
+                self.emit_at(Instruction::LoadUpvalue(index), span);
             }
             Variable::Module => {
                 // If we're inside a method and the name starts with lowercase,
@@ -282,13 +281,8 @@ impl Compiler<'_> {
                     self.emit_call_ast(0, name, true, span);
                 } else {
                     // Module variable
-                    let line = self.line_for_span(span);
-                    let mut module_index = self.find_module_variable(name);
-                    if module_index == -1 {
-                        // Implicit forward reference
-                        module_index = self.declare_module_variable(name, line, span);
-                    }
-                    self.emit_at(Instruction::LoadModuleVar(module_index as u16), span);
+                    let index = self.module_variable(name, span);
+                    self.emit_at(Instruction::LoadModuleVar(index), span);
                 }
             }
         }
@@ -308,15 +302,11 @@ impl Compiler<'_> {
                         self.emit_at(Instruction::StoreLocal(slot.as_u8()), span);
                     }
                     Variable::Upvalue(index) => {
-                        self.emit_at(Instruction::StoreUpvalue(index as u8), span);
+                        self.emit_at(Instruction::StoreUpvalue(index), span);
                     }
                     Variable::Module => {
-                        let line = self.line_for_span(span);
-                        let mut module_index = self.find_module_variable(name);
-                        if module_index == -1 {
-                            module_index = self.declare_module_variable(name, line, span);
-                        }
-                        self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+                        let index = self.module_variable(name, span);
+                        self.emit_at(Instruction::StoreModuleVar(index), span);
                     }
                 }
             }
@@ -327,12 +317,8 @@ impl Compiler<'_> {
                 self.compile_static_field_store_ast(name, span);
             }
             AssignTarget::ModuleVariable(name) => {
-                let line = self.line_for_span(span);
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    module_index = self.declare_module_variable(name, line, span);
-                }
-                self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+                let index = self.module_variable(name, span);
+                self.emit_at(Instruction::StoreModuleVar(index), span);
             }
         }
     }
@@ -417,15 +403,11 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::LoadLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::LoadUpvalue(index as u8), span);
+                self.emit_at(Instruction::LoadUpvalue(index), span);
             }
             Variable::Module => {
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    let line = self.line_for_span(span);
-                    module_index = self.declare_module_variable(name, line, span);
-                }
-                self.emit_at(Instruction::LoadModuleVar(module_index as u16), span);
+                let index = self.module_variable(name, span);
+                self.emit_at(Instruction::LoadModuleVar(index), span);
             }
         }
     }
@@ -447,15 +429,11 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::StoreLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::StoreUpvalue(index as u8), span);
+                self.emit_at(Instruction::StoreUpvalue(index), span);
             }
             Variable::Module => {
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    let line = self.line_for_span(span);
-                    module_index = self.declare_module_variable(name, line, span);
-                }
-                self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+                let index = self.module_variable(name, span);
+                self.emit_at(Instruction::StoreModuleVar(index), span);
             }
         }
     }
@@ -676,7 +654,6 @@ impl Compiler<'_> {
     // ─── Block / Closure ──────────────────────────────────────────────
 
     fn compile_block_ast(&mut self, block: &BlockExpr, span: Span) {
-        let parent_in_function = self.in_function;
         self.push_scope();
         self.begin_scope();
 
@@ -707,38 +684,18 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        let captures: Vec<_> = (0..child_state.num_upvalues)
-            .map(|i| {
-                let is_local = child_state.upvalues[i].is_local;
-                let index = child_state.upvalues[i].index;
-                let stack_index = if is_local {
-                    LocalIndex(index).to_stack_slot(parent_in_function).0
-                } else {
-                    index
-                };
-                if is_local {
-                    UpvalueCapture::Local(stack_index as u8)
-                } else {
-                    UpvalueCapture::Upvalue(stack_index as u8)
-                }
-            })
-            .collect();
-
         // Merge child diagnostics back into parent
         self.diagnostics.extend(child_state.diagnostics);
 
         if child_state.had_error {
             self.had_error = true;
-            if self.first_error_line == 0 {
-                self.first_error_line = child_state.first_error_line;
-            }
         }
 
         self.emit_closure(
             child_state.code,
             String::from("<block>"),
             block.params.len(),
-            captures,
+            child_state.upvalues,
             span,
         );
     }

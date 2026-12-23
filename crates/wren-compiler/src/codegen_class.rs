@@ -14,7 +14,6 @@ use core::cell::RefCell;
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
-use crate::function::UpvalueCapture;
 use crate::value::Value;
 use crate::Instruction;
 
@@ -27,7 +26,6 @@ impl Compiler<'_> {
 
     pub(crate) fn compile_class_ast(&mut self, class: &ClassDecl, attributes: &[Attribute]) {
         let span = class.name_span;
-        let line = self.line_for_span(span);
 
         if class.name.len() > 64 {
             self.error_at_span(span, "Variable name cannot be longer than 64 characters.");
@@ -62,17 +60,12 @@ impl Compiler<'_> {
             self.add_local(class.name.clone());
             ClassVariable::Local(slot)
         } else {
-            let module_index = self.define_module_variable(&class.name, line);
-            if module_index == -1 {
-                self.error_at_span(
-                    span,
-                    &format!("Module variable '{}' is already defined", class.name),
-                );
-            } else {
-                self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+            let index = self.define_module_variable(&class.name, span);
+            if let Some(index) = index {
+                self.emit_at(Instruction::StoreModuleVar(index), span);
                 self.emit_at(Instruction::Pop, span);
             }
-            ClassVariable::Module(module_index as usize)
+            ClassVariable::Module(index.unwrap_or(0))
         };
 
         // Create ClassInfo
@@ -143,7 +136,7 @@ impl Compiler<'_> {
                         self.emit_at(Instruction::LoadLocal(slot as u8), span);
                     }
                     ClassVariable::Module(index) => {
-                        self.emit_at(Instruction::LoadModuleVar(index as u16), span);
+                        self.emit_at(Instruction::LoadModuleVar(index), span);
                     }
                 }
             }
@@ -199,15 +192,9 @@ impl Compiler<'_> {
         // Check for duplicate methods
         if let Some(ref class_info) = self.enclosing_class {
             let mut info = class_info.borrow_mut();
-            if info
-                .methods
-                .iter()
-                .any(|(sig, sf)| sig == &signature_string && *sf == is_static)
-            {
+            if !info.methods.insert((signature_string.clone(), is_static)) {
                 drop(info);
                 self.error_at_span(span, &format!("Duplicate method '{signature_string}'"));
-            } else {
-                info.methods.push((signature_string.clone(), is_static));
             }
         }
 
@@ -240,7 +227,8 @@ impl Compiler<'_> {
         }
 
         // Register method symbol
-        let symbol = self.vm.intern_method(&signature_string);
+        self.current_span = span;
+        let symbol = self.method_symbol(&signature_string);
 
         // Handle foreign methods
         if is_foreign {
@@ -258,7 +246,6 @@ impl Compiler<'_> {
         }
 
         // Compile method body
-        let parent_in_function = self.in_function;
         self.push_scope();
 
         // Slot 0 = 'this'
@@ -307,47 +294,29 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        let captures: Vec<_> = (0..child_state.num_upvalues)
-            .map(|i| {
-                let is_local = child_state.upvalues[i].is_local;
-                let index = child_state.upvalues[i].index;
-                let stack_index = if is_local {
-                    LocalIndex(index).to_stack_slot(parent_in_function).0
-                } else {
-                    index
-                };
-                if is_local {
-                    UpvalueCapture::Local(stack_index as u8)
-                } else {
-                    UpvalueCapture::Upvalue(stack_index as u8)
-                }
-            })
-            .collect();
-
         // Merge child diagnostics back into parent
         self.diagnostics.extend(child_state.diagnostics);
 
         if child_state.had_error {
             self.had_error = true;
-            if self.first_error_line == 0 {
-                self.first_error_line = child_state.first_error_line;
-            }
         }
 
-        self.emit_closure(child_state.code, signature_string, arity, captures, span);
+        self.emit_closure(
+            child_state.code,
+            signature_string,
+            arity,
+            child_state.upvalues,
+            span,
+        );
 
         // Load class and emit MethodInstance/MethodStatic
-        if symbol <= 0xffff {
-            self.load_class_for_method(span);
-            let method_instruction = if is_static {
-                Instruction::MethodStatic(symbol as u16)
-            } else {
-                Instruction::MethodInstance(symbol as u16)
-            };
-            self.emit_at(method_instruction, span);
+        self.load_class_for_method(span);
+        let method_instruction = if is_static {
+            Instruction::MethodStatic(symbol)
         } else {
-            self.error_at_span(span, "Too many methods");
-        }
+            Instruction::MethodInstance(symbol)
+        };
+        self.emit_at(method_instruction, span);
 
         // Constructor wrapper
         if is_constructor {
@@ -374,7 +343,7 @@ impl Compiler<'_> {
                     self.emit_at(Instruction::LoadLocal(slot as u8), span);
                 }
                 ClassVariable::Module(index) => {
-                    self.emit_at(Instruction::LoadModuleVar(index as u16), span);
+                    self.emit_at(Instruction::LoadModuleVar(index), span);
                 }
             }
         } else {
@@ -387,7 +356,7 @@ impl Compiler<'_> {
         &mut self,
         signature_string: &str,
         is_static: bool,
-        symbol: u32,
+        symbol: u16,
         span: Span,
     ) {
         // Create string constant for the signature
@@ -398,9 +367,9 @@ impl Compiler<'_> {
         // Load class, bind method
         self.load_class_for_method(span);
         if is_static {
-            self.emit_at(Instruction::MethodStatic(symbol as u16), span);
+            self.emit_at(Instruction::MethodStatic(symbol), span);
         } else {
-            self.emit_at(Instruction::MethodInstance(symbol as u16), span);
+            self.emit_at(Instruction::MethodInstance(symbol), span);
         }
     }
 
@@ -409,7 +378,7 @@ impl Compiler<'_> {
         &mut self,
         method_name: &str,
         arity: usize,
-        init_symbol: u32,
+        init_symbol: u16,
         span: Span,
     ) {
         let constructor_signature = MethodSignature::new(
@@ -418,7 +387,7 @@ impl Compiler<'_> {
             arity,
         );
         let constructor_sig_string = constructor_signature.to_signature_string();
-        let constructor_symbol = self.vm.intern_method(&constructor_sig_string);
+        let constructor_symbol = self.method_symbol(&constructor_sig_string);
 
         // The wrapper is compiled in the scope of the class, but has its own code.
         let class_code = core::mem::take(&mut self.code);
@@ -437,7 +406,7 @@ impl Compiler<'_> {
         if arity > MAX_ARGUMENTS as usize {
             self.error_at_span(span, "Too many constructor parameters");
         }
-        self.emit_at(Instruction::Call(arity as u8, init_symbol as u16), span);
+        self.emit_at(Instruction::Call(arity as u8, init_symbol), span);
         self.emit_at(Instruction::Return, span);
 
         let constructor_code = core::mem::replace(&mut self.code, class_code);
@@ -449,12 +418,8 @@ impl Compiler<'_> {
             span,
         );
 
-        if constructor_symbol <= 0xffff {
-            self.load_class_for_method(span);
-            self.emit_at(Instruction::MethodStatic(constructor_symbol as u16), span);
-        } else {
-            self.error_at_span(span, "Too many methods");
-        }
+        self.load_class_for_method(span);
+        self.emit_at(Instruction::MethodStatic(constructor_symbol), span);
     }
 
     // ─── Signature extraction ─────────────────────────────────────────
@@ -588,8 +553,8 @@ impl Compiler<'_> {
         }
 
         // Call ClassAttributes.new(class_attrs, method_attrs)
-        let new_sym = self.vm.intern_method("new(_,_)");
-        self.emit_instruction(Instruction::Call(2, new_sym as u16));
+        let new_sym = self.method_symbol("new(_,_)");
+        self.emit_instruction(Instruction::Call(2, new_sym));
     }
 
     /// Emit code to construct a method attributes map at runtime
@@ -600,8 +565,8 @@ impl Compiler<'_> {
     ) {
         // Create the result map
         self.load_core_variable("Map");
-        let new_sym = self.vm.intern_method("new()");
-        self.emit_instruction(Instruction::Call(0, new_sym as u16));
+        let new_sym = self.method_symbol("new()");
+        self.emit_instruction(Instruction::Call(0, new_sym));
 
         // Populate with method signatures -> attribute maps
         for (signature_key, attrs) in method_attr_list {
@@ -613,8 +578,8 @@ impl Compiler<'_> {
             self.emit_attribute_map(attrs);
 
             // Call result_map.addCore_(signature, attrs_map) — returns the map
-            let add2_sym = self.vm.intern_method("addCore_(_,_)");
-            self.emit_instruction(Instruction::Call(2, add2_sym as u16));
+            let add2_sym = self.method_symbol("addCore_(_,_)");
+            self.emit_instruction(Instruction::Call(2, add2_sym));
         }
     }
 
@@ -622,8 +587,8 @@ impl Compiler<'_> {
     pub(crate) fn emit_attribute_map(&mut self, attributes: &AttributeMap) {
         // Create the result map
         self.load_core_variable("Map");
-        let new_sym = self.vm.intern_method("new()");
-        self.emit_instruction(Instruction::Call(0, new_sym as u16));
+        let new_sym = self.method_symbol("new()");
+        self.emit_instruction(Instruction::Call(0, new_sym));
 
         // Populate the map with attribute data
         for group in &attributes.groups {
@@ -633,7 +598,7 @@ impl Compiler<'_> {
 
             // Create a new map for this group
             self.load_core_variable("Map");
-            self.emit_instruction(Instruction::Call(0, new_sym as u16));
+            self.emit_instruction(Instruction::Call(0, new_sym));
 
             // Populate the group map with entries
             for entry in &group.entries {
@@ -643,24 +608,24 @@ impl Compiler<'_> {
 
                 // Create a list for the values
                 self.load_core_variable("List");
-                self.emit_instruction(Instruction::Call(0, new_sym as u16));
+                self.emit_instruction(Instruction::Call(0, new_sym));
 
                 // Add each value to the list using addCore_ (returns receiver)
-                let add_sym = self.vm.intern_method("addCore_(_)");
+                let add_sym = self.method_symbol("addCore_(_)");
                 for &value in &entry.values {
                     let val_const = self.make_constant(value);
                     self.emit_instruction(Instruction::Constant(val_const));
-                    self.emit_instruction(Instruction::Call(1, add_sym as u16));
+                    self.emit_instruction(Instruction::Call(1, add_sym));
                 }
 
                 // Call group_map.addCore_(attr_key, attr_list) — returns the map
-                let add2_sym = self.vm.intern_method("addCore_(_,_)");
-                self.emit_instruction(Instruction::Call(2, add2_sym as u16));
+                let add2_sym = self.method_symbol("addCore_(_,_)");
+                self.emit_instruction(Instruction::Call(2, add2_sym));
             }
 
             // Call result_map.addCore_(group_key, group_map) — returns the map
-            let add2_sym = self.vm.intern_method("addCore_(_,_)");
-            self.emit_instruction(Instruction::Call(2, add2_sym as u16));
+            let add2_sym = self.method_symbol("addCore_(_,_)");
+            self.emit_instruction(Instruction::Call(2, add2_sym));
         }
 
         // The result map is now on the stack

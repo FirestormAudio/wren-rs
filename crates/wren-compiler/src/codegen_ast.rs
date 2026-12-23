@@ -48,15 +48,7 @@ impl Compiler<'_> {
             let undefined_vars: Vec<_> = self
                 .module_variables
                 .iter()
-                .filter(|var| {
-                    var.value.is_none() && self.vm.find_module_variable(&var.name).is_none()
-                })
-                .map(|var| {
-                    (
-                        var.name.clone(),
-                        var.first_use_span.unwrap_or(Span::point(0)),
-                    )
-                })
+                .filter_map(|var| Some((var.name.clone(), var.first_use?)))
                 .collect();
             for (name, use_span) in undefined_vars {
                 self.error_at_span(
@@ -88,7 +80,6 @@ impl Compiler<'_> {
 
     fn compile_var_decl_ast(&mut self, var: &VarDecl) {
         let span = var.name_span;
-        let line = self.line_for_span(span);
 
         if var.name.len() > 64 {
             self.error_at_span(span, "Variable name cannot be longer than 64 characters.");
@@ -104,16 +95,8 @@ impl Compiler<'_> {
         // Define variable
         if self.scope_depth < 0 {
             // Module-level
-            let module_index = self.define_module_variable(&var.name, line);
-            if module_index == -1 {
-                self.error_at_span(span, "Module variable is already defined.");
-            } else if module_index == -3 {
-                self.error_at_span(
-                    span,
-                    &format!("Variable '{}' referenced before this definition", var.name),
-                );
-            } else {
-                self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+            if let Some(index) = self.define_module_variable(&var.name, span) {
+                self.emit_at(Instruction::StoreModuleVar(index), span);
                 self.emit_at(Instruction::Pop, span);
             }
         } else {
@@ -136,7 +119,6 @@ impl Compiler<'_> {
         // Import variables
         for var in &import.variables {
             let var_span = var.name_span;
-            let var_line = self.line_for_span(var_span);
 
             let source_value = self.vm.new_string(&var.name);
             let source_const = self.make_constant(source_value);
@@ -145,12 +127,9 @@ impl Compiler<'_> {
             let dest_name = var.alias.as_deref().unwrap_or(&var.name);
 
             if self.scope_depth < 0 {
-                let var_index = self.define_module_variable(dest_name, var_line);
-                if var_index >= 0 {
-                    self.emit_at(Instruction::StoreModuleVar(var_index as u16), var_span);
+                if let Some(index) = self.define_module_variable(dest_name, var_span) {
+                    self.emit_at(Instruction::StoreModuleVar(index), var_span);
                     self.emit_at(Instruction::Pop, var_span);
-                } else if var_index == -1 {
-                    self.error_at_span(var_span, "Module variable is already defined.");
                 }
             } else {
                 self.add_local(dest_name.to_string());
