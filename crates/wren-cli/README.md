@@ -38,4 +38,4 @@ cargo build -p wren-cli --release
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for details.
