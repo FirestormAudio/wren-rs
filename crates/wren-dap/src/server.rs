@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use wren_core::vm::{BreakpointSpec, Breakpoints, ExceptionFilters, FnBreakInput, Pause};
 
-use crate::protocol::{event, req_command, response_with_seq, Seq};
+use crate::protocol::{error_response, event, req_command, response_with_seq, Seq};
 use crate::session::{spawn_driver, DriverCommand, DriverContext};
+use crate::VmKind;
 
 /// How the DAP server obtains the program to debug.
 pub enum ServerMode {
@@ -27,7 +28,7 @@ pub fn write(writer: &Writer, message: &Value) {
 }
 
 /// Host a one-shot attach DAP server: bind `addr`, accept one client, and run
-/// the attach-mode server for `program` over the socket. Returns the bound
+/// the attach-mode server for `program` in `vm` over the socket. Returns the bound
 /// address (useful when `addr` has port 0). Blocks until the session ends.
 ///
 /// On `disconnect` the debugger detaches and the program continues unobserved.
@@ -37,18 +38,25 @@ pub fn write(writer: &Writer, message: &Value) {
 pub fn serve_tcp(
     addr: std::net::SocketAddr,
     program: String,
+    vm: VmKind,
 ) -> std::io::Result<std::net::SocketAddr> {
     let listener = std::net::TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     eprintln!("wren-dap: attach server listening on {bound}");
     let (stream, _peer) = listener.accept()?;
     let reader = std::io::BufReader::new(stream.try_clone()?);
-    run(reader, stream, ServerMode::Attach { program });
+    run(reader, stream, ServerMode::Attach { program }, vm);
     Ok(bound)
 }
 
-/// Run the DAP message loop until `disconnect` or EOF.
-pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: ServerMode) {
+/// Run the DAP message loop until `disconnect` or EOF. The program runs in `vm`,
+/// unless a `launch` request asks for another one.
+pub fn run(
+    mut reader: impl BufRead,
+    writer: impl Write + Send + 'static,
+    mode: ServerMode,
+    vm: VmKind,
+) {
     let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
     let seq = Arc::new(Seq::new());
     let breakpoints = Breakpoints::new(std::collections::HashSet::new());
@@ -185,15 +193,22 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
                 );
             }
             "launch" => {
+                let vm = match crate::session::launch_vm(&message) {
+                    Ok(requested) => requested.unwrap_or(vm),
+                    Err(error) => {
+                        write(&writer, &error_response(&seq, &message, &error));
+                        continue;
+                    }
+                };
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
                 if let Some(program) = crate::session::launch_program(&message) {
-                    let _ = driver.send(DriverCommand::Launch { program });
+                    let _ = driver.send(DriverCommand::Launch { program, vm });
                 }
             }
             "attach" => {
                 write(&writer, &response_with_seq(&seq, &message, json!({})));
                 if let Some(program) = attach_program.clone() {
-                    let _ = driver.send(DriverCommand::Launch { program });
+                    let _ = driver.send(DriverCommand::Launch { program, vm });
                 }
             }
             "stackTrace" => {

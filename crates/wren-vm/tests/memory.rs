@@ -199,7 +199,7 @@ fn code_without_calls_and_loops_is_limited() {
             format!("{allocate}\n").repeat(100)
         );
         runs_out(&script);
-        let limit = 6_000_000;
+        let limit = 6_200_000;
         let script = format!(
             "var f = Fn.new {{\n{}}}\nfor (i in 1..100) f.call()",
             format!("{allocate}\n").repeat(2000)

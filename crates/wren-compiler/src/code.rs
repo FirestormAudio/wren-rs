@@ -64,6 +64,8 @@ pub(crate) struct Code {
     constant_indices: HashMap<ConstantKey, u16>,
     /// Debug info of the locals whose scope has ended.
     pub(crate) debug_locals: Vec<DebugLocal>,
+    /// Names of the upvalues, for debug info.
+    pub(crate) debug_upvalues: Vec<String>,
     /// Locals still in scope: (name, slot, index of the first instruction).
     pub(crate) open_locals: Vec<(String, u8, u32)>,
     /// Encoded size in bytes of `instructions`.
@@ -81,6 +83,7 @@ impl Default for Code {
             constants: Vec::new(),
             constant_indices: HashMap::new(),
             debug_locals: Vec::new(),
+            debug_upvalues: Vec::new(),
             open_locals: Vec::new(),
             size: 0,
             slots: 1,
@@ -212,6 +215,7 @@ impl Code {
             name,
             source_spans: self.spans,
             debug_locals: self.debug_locals,
+            debug_upvalues: self.debug_upvalues,
             max_slots: self.max_slots,
             code_size: self.size,
         }

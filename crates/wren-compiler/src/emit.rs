@@ -262,13 +262,16 @@ impl Compiler<'_> {
         // between `found_level + 1` and the current (self) scope.
         let mut capture = UpvalueCapture::Local(local_index as u8);
         for level in found_level + 1..=num_ancestors {
-            let upvalues = match self.ancestors.get_mut(level) {
-                Some(ancestor) => &mut ancestor.upvalues,
-                None => &mut self.upvalues,
+            let (upvalues, code) = match self.ancestors.get_mut(level) {
+                Some(ancestor) => (&mut ancestor.upvalues, &mut ancestor.code),
+                None => (&mut self.upvalues, &mut self.code),
             };
             let index = upvalues.iter().position(|&known| known == capture);
             let index = index.unwrap_or_else(|| {
                 upvalues.push(capture);
+                if self.vm.records_debug_info() {
+                    code.debug_upvalues.push(name.into());
+                }
                 upvalues.len() - 1
             });
             let Ok(index) = u8::try_from(index) else {

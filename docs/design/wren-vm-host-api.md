@@ -1,6 +1,6 @@
 # Using `wren-vm` from Rust
 
-How Rust programs embed the safe Rust VM. All of it is implemented, except the debugger and `set_budget`. The C VM stays the default.
+How Rust programs embed the safe Rust VM. All of it is implemented. The C VM stays the default.
 
 - Foreign classes are Rust structs with `#[derive(WrenForeign)]` and `#[wren_methods]`, with the same source as today.
 - Rust calls Wren with typed arguments and results. Handles release themselves. Errors are `Result`s.
@@ -192,10 +192,19 @@ when the handle is replaced or the VM dropped.
   `&str` or `String`). If a method passes on the error of a call, the trace has the frames on both sides.
 - **Modules.** `Config::resolve_module` and `load_module` are optional callbacks. If there is no source for a module with bindings, the VM uses
   the declarations from the macros. The modules of the VM come last. Names of foreign classes and methods are looked up once, when the `class` statement runs.
-- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. Creating a value from Rust fails if that exceeds `max_heap_size` by more than 1/8. Not implemented yet: `vm.set_budget(Some(n))` allows `n` loop iterations and
+- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. Creating a value from Rust fails if that exceeds `max_heap_size` by more than 1/8. `vm.set_budget(Some(n))` (feature `budget`) allows `n` loop iterations and
   calls. All raise ordinary errors. A spent budget stays spent, so a script that catches the error fails again at its next loop or call.
-- **Debugger.** Not implemented yet. `vm.attach_debugger(Box<dyn Debugger>)`. Its method `event(&mut self, Event, &Paused) -> Flow` runs at each new line and error,
+  Built-in methods that go through much data count as well: one call for each 1000 bytes, list elements or map entries. Compiling with
+  `meta` counts a hundred times as much. A budget doesn't limit foreign methods that run long without calling Wren.
+- **Debugger.** `vm.attach_debugger(Box<dyn Debugger>)` (feature `debugger`). Its method `event(&mut self, Event, &Paused) -> Flow` runs at each new line and error,
   and can wait there, as `wren-dap` does. `Paused` shows fibers, frames, variables and fields. It can't call Wren, like today's evaluator.
+  - The debugger itself checks for breakpoints and whether to pause, as it gets every line. The VM does the stepping: `Flow` starts a step,
+    and `Event::Line` says when it ends. `Flow::Pass` lets a step go on, for lines where the debugger did not stop.
+  - The next iteration of a loop is a new line, even if the whole loop is in one. Built-in classes have no lines.
+  - An error is reported once, where it is raised, before anything is undone. That includes errors in calls through Rust.
+  - Attach it before loading code. The loader then leaves out the optimizations that keep a variable's value somewhere else than in its
+    own slot, and methods that only get or set a field stay functions. The alternative, tables that say where each variable is at each
+    instruction, would need memory and much more code. Code that was loaded before has lines, but no names of variables.
 
 ## Speed
 
@@ -209,6 +218,16 @@ code back into the `Vm` during the call. Measured on a PC (`tests/bindings/measu
 
 Nested calls are slower than in the prototype, where they took 16-26 ns: each has its own fiber. They need about 2 KB of native stack, and
 55 KB in a build without optimizations, as most of it is the interpreter's. The Deluge is not measured.
+
+Budget and debugger are in a second instance of the interpreter loop, made from the same generic function. It only runs while there is one
+of them. Without the features, the normal loop executes the same instructions as before. With them, but without a budget or debugger, the
+benchmarks execute up to 3% more, because the compiler makes other choices. A budget costs 16-25% more instructions, and a debugger
+that does nothing 2.7-2.9 times as many. Code size for `thumbv7em-none-eabihf`, with LTO, in KB (1000 bytes):
+
+| `opt-level` | neither | `budget` | `debugger` | both |
+|---|---|---|---|---|
+| 3 | 416 | +22 | +29 | +33 |
+| `s` | 295 | +19 | +24 | +27 |
 
 ## One set of bindings for both VMs
 
@@ -249,4 +268,4 @@ of the macros, the bindings in three examples and `tests/macros.rs` of `crates/w
 4. **Numbered slots:** none, only `call.arg(1)`.
 5. **Numbers that don't fit,** such as 300 for a `u8`: a Wren error.
 6. **Methods without a result:** return the receiver, as with C today.
-7. **Debugger and budget:** in a second copy of the interpreter loop, behind a Cargo feature.
+7. **Debugger and budget:** in a second copy of the interpreter loop, each behind a Cargo feature.

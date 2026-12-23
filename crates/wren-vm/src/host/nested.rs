@@ -51,6 +51,14 @@ impl NestedCall {
     }
 }
 
+#[cfg(feature = "debugger")]
+impl super::Host {
+    /// The fibers that called the foreign methods that are running, innermost first.
+    pub(crate) fn waiting_fibers(&self) -> impl Iterator<Item = Id<Fiber>> + '_ {
+        self.nested.iter().rev().filter_map(|call| call.waiting)
+    }
+}
+
 /// What happens to a fiber that Rust started, if it does not finish.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suspended {

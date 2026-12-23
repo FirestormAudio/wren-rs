@@ -3,7 +3,8 @@
 A VM for Wren in Rust, without unsafe code, that also works without the standard
 library (`no_std` with `alloc`).
 
-It is an experiment. The C VM in `wren-core` is faster, and the default.
+It is an experiment. The C VM in `wren-core` is faster, and the default. `wren --vm rust`
+of the crate `wren-cli` runs scripts with this one.
 
 ```rust
 use wren_vm::prelude::*;
@@ -80,4 +81,8 @@ fn main() -> Result<(), Error> {
   VM can only be dropped.
 - Bindings with these macros also work with the C VM, as long as no method has a
   `&mut Vm` parameter: `wren = { package = "wren-vm", version = "0.5" }` picks this VM.
-- Cargo features, all on by default: `macros`, and the modules `random` and `meta`.
+- Cargo features that are on by default: `macros`, and the modules `random` and `meta`.
+- Cargo features that are off by default:
+  - `budget`: `Vm::set_budget` limits how many calls and loop iterations scripts can make.
+  - `debugger`: `Vm::attach_debugger` follows a program line by line, and shows its variables.
+  - `std`: `Config::with_files` loads modules from files.

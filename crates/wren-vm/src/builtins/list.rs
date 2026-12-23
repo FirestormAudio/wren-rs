@@ -35,6 +35,7 @@ fn filled(vm: &mut Vm, _: Value, size: Value, value: Value) -> Result<Value, Rai
     let size = size as usize;
     let mut items = vm.heap.with_capacity(size)?;
     items.resize(size, value);
+    vm.spend_work(size);
     Ok(vm.heap.try_new_list(List { items })?.into())
 }
 
@@ -60,6 +61,7 @@ fn subscript_slowly(vm: &mut Vm, list: Id<List>, index: Value) -> Result<Value, 
         return vm.raise("Subscript must be a number or a range.");
     };
     let slice = Slice::new(vm, range, vm.heap.list(list).items.len())?;
+    vm.spend_work(slice.count);
     let mut items = vm.heap.with_capacity(slice.count)?;
     let source = &vm.heap.list(list).items;
     items.extend(slice.indices().map(|index| source[index]));
@@ -132,6 +134,7 @@ fn insert(vm: &mut Vm, this: Value, index: Value, value: Value) -> Result<Value,
     if len == vm.heap.list(list).items.capacity() {
         vm.heap.grow(list)?;
     }
+    vm.spend_work(len - index);
     vm.heap.list_mut(list).items.insert(index, value);
     Ok(value)
 }
@@ -184,12 +187,14 @@ fn remove(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, Rai
 fn take(vm: &mut Vm, list: Id<List>, index: usize) -> Value {
     let items = &mut vm.heap.list_mut(list).items;
     let removed = items.remove(index);
+    let moved = items.len() - index;
     if items.len() < items.capacity() / 4 {
         let mut items = core::mem::take(items);
         let capacity = items.capacity() / 2;
         vm.heap.shrink(&mut items, capacity);
         vm.heap.list_mut(list).items = items;
     }
+    vm.spend_work(moved);
     removed
 }
 
@@ -199,8 +204,10 @@ fn index_of(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, R
 }
 
 fn find(vm: &Vm, list: Id<List>, value: Value) -> Option<usize> {
-    let mut items = vm.heap.list(list).items.iter();
-    items.position(|&item| vm.same(item, value))
+    let items = &vm.heap.list(list).items;
+    let found = items.iter().position(|&item| vm.same(item, value));
+    vm.spend_work(found.unwrap_or(items.len()));
+    found
 }
 
 fn swap(vm: &mut Vm, this: Value, a: Value, b: Value) -> Result<Value, Raised> {

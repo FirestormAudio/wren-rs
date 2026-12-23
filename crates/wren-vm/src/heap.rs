@@ -159,6 +159,9 @@ pub(crate) struct Class {
     /// For a foreign class, what creates its objects, as an index in
     /// [`Program::foreign_methods`](crate::loader::Program::foreign_methods).
     pub(crate) allocate: Option<u32>,
+    /// The names of the fields that are not inherited, if a debugger knows them.
+    #[cfg(feature = "debugger")]
+    pub(crate) fields: Option<Rc<[alloc::string::String]>>,
 }
 
 impl Default for Class {
@@ -171,6 +174,8 @@ impl Default for Class {
             methods: Vec::new(),
             attributes: Value::NULL,
             allocate: None,
+            #[cfg(feature = "debugger")]
+            fields: None,
         }
     }
 }
@@ -1080,6 +1085,12 @@ impl Heap {
     /// Why the last instruction failed, if that was because of too little memory.
     pub(crate) fn take_shortage(&mut self) -> Option<Shortage> {
         self.shortage.take()
+    }
+
+    /// Whether an instruction failed because of too little memory.
+    #[cfg(feature = "budget")]
+    pub(crate) fn has_shortage(&self) -> bool {
+        self.shortage.is_some()
     }
 
     /// Whether what failed can work now, after a collection. And not only that, but

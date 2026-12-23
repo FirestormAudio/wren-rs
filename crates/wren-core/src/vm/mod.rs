@@ -36,8 +36,9 @@ pub mod opcodes;
 pub mod serialize;
 #[cfg(feature = "debug")]
 pub use self::debug::{
-    BreakpointSpec, Breakpoints, DebugSession, DebugStop, Detach, EvalOutcome, ExceptionFilters,
-    FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope, ThreadInfo, Variable,
+    render_primitive, BreakpointSpec, Breakpoints, DebugHook, DebugSession, DebugStop, Detach,
+    EvalOutcome, ExceptionFilters, FnBreakInput, FrameInfo, FunctionBreakpoints, NewLine,
+    OutputWriter, Pause, Program, Resume, Scope, ThreadInfo, ValueKind, Variable,
 };
 mod trampolines;
 
@@ -141,9 +142,7 @@ unsafe extern "C" fn write_trampoline(vm: *mut ffi::WrenVM, text: *const c_char)
         return;
     }
     let ud = unsafe { &*(user_data as *const UserData) };
-    if let Ok(s) = unsafe { CStr::from_ptr(text) }.to_str() {
-        (ud.write_fn)(s);
-    }
+    (ud.write_fn)(&unsafe { CStr::from_ptr(text) }.to_string_lossy());
 }
 
 unsafe extern "C" fn error_trampoline(
@@ -451,12 +450,14 @@ unsafe fn fill_c_function(
         }
     }
 
-    // Register per-local debug info keyed by ObjFn* for the debugger.
+    // Register debug info keyed by ObjFn* for the debugger.
     #[cfg(feature = "debug")]
-    {
-        if !serialized.debug_locals.is_empty() {
-            debug::register_debug_info(c_fn as usize, serialized.debug_locals.clone());
-        }
+    if debug::is_attached() {
+        debug::register_debug_info(
+            c_fn as usize,
+            serialized.debug_locals.clone(),
+            serialized.debug_upvalues.clone(),
+        );
     }
 }
 
@@ -632,7 +633,8 @@ pub struct CWrenVm {
 impl CWrenVm {
     /// Create a new `CWrenVm` with the given write function for `System.print`.
     ///
-    /// The write function receives each piece of text output by the Wren program.
+    /// The write function receives each piece of text output by the Wren program, with
+    /// other characters in place of invalid UTF-8.
     pub fn new(write_fn: impl Fn(&str) + 'static) -> Self {
         Self::new_internal(write_fn, None, None, None, None)
     }
@@ -819,7 +821,7 @@ impl CWrenVm {
 
     /// Attach a debugger hook to this VM's thread. Call before `interpret`.
     #[cfg(feature = "debug")]
-    pub fn attach_debugger(&mut self, hook: debug::DebugHook) {
+    pub fn attach_debugger(&mut self, hook: DebugHook) {
         debug::install(hook);
     }
 

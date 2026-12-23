@@ -66,6 +66,8 @@ pub(crate) struct Host {
     pub(crate) trace: (Vec<StackFrame>, usize),
     /// Something that is in use while garbage is collected.
     pub(crate) kept: Raw,
+    #[cfg(any(feature = "budget", feature = "debugger"))]
+    pub(crate) watch: crate::watch::Watch,
 }
 
 impl Host {
@@ -79,6 +81,8 @@ impl Host {
             result: Raw::NULL,
             trace: (Vec::new(), 0),
             kept: Raw::NULL,
+            #[cfg(any(feature = "budget", feature = "debugger"))]
+            watch: crate::watch::Watch::default(),
         }
     }
 

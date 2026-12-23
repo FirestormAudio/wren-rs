@@ -21,6 +21,8 @@ use wren_compiler::{
 use wren_syntax::lexer::{Lexer, TokenType};
 
 use crate::bytecode::{immediate, op, Word, NO_CONSTANT};
+#[cfg(feature = "debugger")]
+use crate::debugger::{LocalName, Names};
 use crate::heap::{Class, Heap};
 use crate::host::ForeignBody;
 use crate::modules::FindForeign;
@@ -172,7 +174,10 @@ impl Program {
 
     /// The memory that the variables of a module use, and the values of all variables.
     fn variables_size(&self, module: usize) -> usize {
-        self.modules[module].variables.size + self.globals.capacity() * size_of::<Value>()
+        let size = self.globals.capacity() * size_of::<Value>();
+        #[cfg(feature = "debugger")]
+        let size = size + self.modules[module].fields_size();
+        size + self.modules[module].variables.size
     }
 
     /// The index of the module with this name.
@@ -204,12 +209,32 @@ pub(crate) struct Module {
     variables: Variables,
     /// The foreign methods, if this is a module of the VM.
     pub(crate) find_foreign: Option<FindForeign>,
+    /// The names of the fields of each class, without inherited ones.
+    #[cfg(feature = "debugger")]
+    pub(crate) fields: HashMap<String, alloc::rc::Rc<[String]>>,
 }
 
 impl Module {
     #[cfg(feature = "meta")]
     pub(crate) fn variable_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.variables.names.iter().map(String::as_str)
+    }
+
+    /// The names of the variables, and where in [`Program::globals`] they are.
+    #[cfg(feature = "debugger")]
+    pub(crate) fn variables(&self) -> impl Iterator<Item = (&str, u32)> {
+        let names = self.variables.names.iter().map(String::as_str);
+        names.zip(self.variables.slots.iter().copied())
+    }
+
+    /// About how much memory `fields` uses.
+    #[cfg(feature = "debugger")]
+    fn fields_size(&self) -> usize {
+        let size = |name: &String| size_of::<String>() + name.len();
+        let classes = self.fields.iter();
+        let classes =
+            classes.map(|(class, fields)| 2 * size(class) + fields.iter().map(size).sum::<usize>());
+        classes.sum()
     }
 }
 
@@ -266,6 +291,19 @@ pub(crate) struct Function {
     /// Copies of this function for methods of classes with other superclasses. This
     /// does not keep them alive.
     copies: Vec<FunctionId>,
+    /// Only if a debugger was attached when it was loaded.
+    #[cfg(feature = "debugger")]
+    pub(crate) names: Option<Box<Names>>,
+}
+
+impl Function {
+    /// Whether a debugger was attached when it was loaded.
+    pub(crate) fn is_debugged(&self) -> bool {
+        #[cfg(feature = "debugger")]
+        return self.names.is_some();
+        #[cfg(not(feature = "debugger"))]
+        false
+    }
 }
 
 impl Function {
@@ -285,6 +323,17 @@ impl Function {
             + size_of_val(&*self.closures)
             + self.name.capacity()
             + self.copies.capacity() * size_of::<FunctionId>()
+            + self.names_size()
+    }
+
+    #[cfg(not(feature = "debugger"))]
+    fn names_size(&self) -> usize {
+        0
+    }
+
+    #[cfg(feature = "debugger")]
+    fn names_size(&self) -> usize {
+        self.names.as_ref().map_or(0, |names| names.size())
     }
 
     /// The functions it creates closures of.
@@ -396,6 +445,7 @@ struct Context<'a> {
     strings: RefCell<StringPool>,
     functions: RefCell<FunctionPool>,
     max_nesting: usize,
+    is_debugged: bool,
 }
 
 impl CompilationContext for Context<'_> {
@@ -444,6 +494,10 @@ impl CompilationContext for Context<'_> {
 
     fn max_nesting(&self) -> usize {
         self.max_nesting
+    }
+
+    fn records_debug_info(&self) -> bool {
+        self.is_debugged
     }
 }
 
@@ -502,6 +556,7 @@ impl Vm {
         source: &str,
         is_expression: bool,
     ) -> Result<FunctionId, LoadError> {
+        let is_debugged = self.is_debugged();
         let Self {
             program,
             symbols,
@@ -514,6 +569,7 @@ impl Vm {
             name,
             variables,
             find_foreign,
+            ..
         } = &mut program.modules[module];
         let is_built_in = name.is_none() || find_foreign.is_some();
         let context = Context {
@@ -528,6 +584,7 @@ impl Vm {
             } else {
                 config.max_code_nesting
             },
+            is_debugged,
         };
         let unit = if is_expression {
             Compiler::compile_expression(&context, source)
@@ -537,6 +594,12 @@ impl Vm {
         let unit = unit.map_err(LoadError::Compile)?;
         let strings = context.strings.into_inner();
         let pool = context.functions.into_inner();
+
+        #[cfg(feature = "debugger")]
+        for class in unit.debug_classes {
+            let fields = &mut program.modules[module].fields;
+            fields.insert(class.name, class.fields.into());
+        }
 
         let newlines = source.bytes().enumerate().filter(|it| it.1 == b'\n');
         let mut line_starts = vec![0];
@@ -550,6 +613,7 @@ impl Vm {
             string_values: HashMap::new(),
             pool: &pool,
             line_starts,
+            is_debugged,
         };
         loader
             .function(&unit.function, Box::default())
@@ -581,6 +645,8 @@ impl Vm {
             name: name.map(String::from),
             variables,
             find_foreign: None,
+            #[cfg(feature = "debugger")]
+            fields: HashMap::new(),
         });
         modules.len() - 1
     }
@@ -664,6 +730,8 @@ impl Vm {
             closures: original.closures.clone(),
             uses_super: original.uses_super,
             first_field: original.first_field,
+            #[cfg(feature = "debugger")]
+            names: original.names.clone(),
             ..Function::default()
         };
         let copy = self.add_function((&code, &lines), copy)?;
@@ -720,6 +788,7 @@ struct Loader<'a> {
     pool: &'a FunctionPool,
     /// Offset of the start of each line.
     line_starts: Vec<usize>,
+    is_debugged: bool,
 }
 
 impl Loader<'_> {
@@ -738,6 +807,8 @@ impl Loader<'_> {
             name: function.name.clone(),
             closures: translated.closures,
             uses_super: translated.uses_super,
+            #[cfg(feature = "debugger")]
+            names: translated.names,
             ..Function::default()
         };
         let code = (&translated.code[..], &translated.lines[..]);
@@ -778,6 +849,8 @@ struct Translated {
     closures: Box<[u32]>,
     uses_super: bool,
     num_slots: u32,
+    #[cfg(feature = "debugger")]
+    names: Option<Box<Names>>,
 }
 
 /// Translates one function.
@@ -885,6 +958,11 @@ impl<'a, 'b> Translator<'a, 'b> {
             if reachable {
                 self.line = self.loader.line(function.source_spans[at].start);
                 count = self.instruction(at);
+                if self.loader.is_debugged {
+                    // The debugger finds each variable in its own slot, without tables
+                    // that say where else its value is at which instruction.
+                    self.place_all();
+                }
                 reachable = !matches!(
                     instructions[at],
                     Instruction::Jump(_) | Instruction::Loop(_) | Instruction::Return
@@ -895,6 +973,11 @@ impl<'a, 'b> Translator<'a, 'b> {
             positions.resize(at, self.code.len());
         }
 
+        #[cfg(feature = "debugger")]
+        let names = self
+            .loader
+            .is_debugged
+            .then(|| Box::new(self.names(&positions)));
         for (jump, target) in self.jumps {
             let distance = positions[target] as i32 - (jump as i32 + 1);
             self.code[jump] = self.code[jump].with_d(distance as u32);
@@ -917,7 +1000,30 @@ impl<'a, 'b> Translator<'a, 'b> {
             closures: self.closures.into(),
             uses_super: self.uses_super,
             num_slots: self.num_slots as u32,
+            #[cfg(feature = "debugger")]
+            names,
         })
+    }
+
+    /// `positions` is where each instruction is in the code.
+    #[cfg(feature = "debugger")]
+    fn names(&self, positions: &[usize]) -> Names {
+        let position = |at: u32| {
+            let position = positions.get(at as usize).copied();
+            index(position.unwrap_or(self.code.len()))
+        };
+        // The compiler's own variables have names that scripts can't use.
+        let locals = self.function.debug_locals.iter();
+        let locals = locals.filter(|local| !local.name.ends_with(' '));
+        let locals = locals.map(|local| LocalName {
+            name: local.name.clone(),
+            slot: self.position(local.slot.into()),
+            scope: position(local.start)..position(local.end),
+        });
+        Names {
+            locals: locals.collect(),
+            upvalues: self.function.debug_upvalues.clone(),
+        }
     }
 
     /// Emit an instruction, or its second word, whose last operand is a constant.

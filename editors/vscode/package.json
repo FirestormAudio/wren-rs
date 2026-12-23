@@ -34,6 +34,12 @@
                 "description": "Path to the .wren file to debug.",
                 "default": "${file}"
               },
+              "vm": {
+                "type": "string",
+                "enum": ["c", "rust"],
+                "description": "The VM that runs the program.",
+                "default": "c"
+              },
               "stopOnEntry": {
                 "type": "boolean",
                 "description": "Break on the first line (currently a no-op).",

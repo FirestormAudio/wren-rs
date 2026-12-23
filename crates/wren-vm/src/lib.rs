@@ -9,14 +9,18 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 mod builtins;
 mod bytecode;
 mod classes;
+#[cfg(feature = "debugger")]
+pub mod debugger;
 mod error;
 mod fibers;
+#[cfg(feature = "std")]
+mod files;
 mod heap;
 mod host;
 mod interpreter;
@@ -26,6 +30,7 @@ mod number_format;
 mod symbols;
 mod value;
 mod vm;
+mod watch;
 
 pub use core::cell::{Ref, RefMut};
 pub use error::{Error, RuntimeError, StackFrame, WrenResult};

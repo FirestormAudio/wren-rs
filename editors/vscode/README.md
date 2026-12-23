@@ -136,3 +136,6 @@ both match a breakpoint on `bar`; all anonymous closures share the name
 
 Current limitations (experimental): data breakpoints are not yet supported.
 Configure the adapter binary with the `wren.dap.path` setting.
+
+**Choosing the VM**: programs run in the C VM. Add `"vm": "rust"` to a configuration in
+`.vscode/launch.json` to use the VM in Rust.

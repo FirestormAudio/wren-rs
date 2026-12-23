@@ -12,6 +12,7 @@ use crate::loader::{LoadError, WINDOW};
 use crate::symbols::operator;
 use crate::value::{Id, Kind, Value};
 use crate::vm::{Config, FunctionId, Raised, Vm};
+use crate::watch;
 
 /// A function that is waiting for the one it called.
 #[derive(Clone, Copy)]
@@ -312,18 +313,23 @@ fn remainder(a: Value, b: Value) -> Option<Value> {
 /// Run the code from `next` on, until no fiber is left to run. If there is an error
 /// that no fiber catches, [`Vm::frames`] are left as they were at that time.
 pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
+    if vm.error == Value::NULL && vm.spend_call().is_err() {
+        vm.failed = Some(next);
+    }
     loop {
         // There already is an error if there was no memory for the stack.
         if vm.error == Value::NULL {
-            let Err(failed) = execute(vm, next) else {
+            let Err(failed) = watch::execute(vm, next) else {
                 return Ok(());
             };
             if let Some(again) = vm.make_room(failed) {
+                vm.repeat();
                 next = again;
                 continue;
             }
             vm.failed = Some(failed);
         }
+        vm.debug_error();
         let mut stack = take(&mut vm.stack);
         let caller = vm.unwind(&mut stack);
         vm.stack = stack;
@@ -342,8 +348,11 @@ fn constant(code: &[Word], word: Word, ip: usize) -> Value {
 
 /// Run the code from `start` on, until a fiber fails or none is left to run. Returns
 /// which function failed, and the instruction after the one that did.
+///
+/// There is a second instance of this for the budget and the debugger, which is
+/// slower. It is the one that is `WATCHED`. See [`watch`].
 #[inline(never)]
-fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
+pub(crate) fn execute<const WATCHED: bool>(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
     // Being local variables lets the compiler keep them in registers.
     let mut code = take(&mut vm.program.code);
     let mut stack = take(&mut vm.stack);
@@ -351,6 +360,11 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
     let mut ip = start.ip as usize;
     let mut base = start.base;
     let mut frame = window(&mut stack, base);
+    // The line that the debugger knows about.
+    let mut line = 0;
+    if WATCHED {
+        line = vm.line_before(closure, ip);
+    }
 
     let result = 'run: loop {
         macro_rules! here {
@@ -383,6 +397,9 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                 closure = next.closure;
                 ip = next.ip as usize;
                 base = next.base;
+                if WATCHED {
+                    line = vm.line_before(closure, ip);
+                }
                 if vm.error != Value::NULL {
                     fail!();
                 }
@@ -408,8 +425,24 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                 outside!(vm.collect_garbage(Some((closure, base)), false))
             };
         }
+        /// Count a call or a loop iteration.
+        macro_rules! count {
+            () => {
+                // The other instance is slower if it only has unreachable code for this.
+                #[cfg(feature = "budget")]
+                if WATCHED && vm.spend_call().is_err() {
+                    fail!();
+                }
+            };
+        }
 
         let word: Word = code[ip];
+        if WATCHED && vm.is_new_line(word, ip) && vm.program.lines[ip] != line {
+            let before = line;
+            line = vm.program.lines[ip];
+            outside!(vm.debug_line(here!(), before));
+            frame = window(&mut stack, base);
+        }
         ip += 1;
         let (a, b, c) = (
             usize::from(word.a()),
@@ -576,6 +609,11 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                         continue 'run;
                     }
                     op::LOOP => {
+                        count!();
+                        if WATCHED {
+                            // The next iteration is news, even if it is in the same line.
+                            line = 0;
+                        }
                         if vm.heap.should_collect() {
                             collect!();
                             frame = window(&mut stack, base);
@@ -747,7 +785,15 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                         let method = vm.find_method(class, symbol);
                         match method {
                             Method::Primitive(method) => {
+                                let budget = if WATCHED {
+                                    vm.budget_before_work()
+                                } else {
+                                    None
+                                };
                                 let Ok(result) = method(vm, values[0], values[1], values[2]) else {
+                                    if WATCHED {
+                                        vm.undo_work(budget);
+                                    }
                                     fail!();
                                 };
                                 stack[at] = result;
@@ -764,6 +810,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                                 break 'enter (closure, start, position);
                             }
                             Method::Switch(action) => {
+                                count!();
                                 if vm.heap.should_collect() {
                                     collect!();
                                 }
@@ -793,6 +840,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                                 continue 'run;
                             }
                             Method::Foreign(_) => {
+                                count!();
                                 let next = vm.call_foreign(
                                     &mut stack,
                                     here!(),
@@ -822,6 +870,9 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                         closure = caller.closure;
                         ip = caller.ip as usize;
                         base = caller.base;
+                        if WATCHED {
+                            line = vm.line_before(closure, ip);
+                        }
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
@@ -904,7 +955,15 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                             Value::NULL
                         }
                     };
+                    let budget = if WATCHED {
+                        vm.budget_before_work()
+                    } else {
+                        None
+                    };
                     let Ok(result) = method(vm, receiver, argument(1), argument(2)) else {
+                        if WATCHED {
+                            vm.undo_work(budget);
+                        }
                         fail!();
                     };
                     frame[usize::from(at)] = result;
@@ -917,6 +976,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                     (closure, start, base + u32::from(at))
                 }
                 Method::Switch(action) => {
+                    count!();
                     let argument = if args == 0 {
                         Value::NULL
                     } else {
@@ -945,6 +1005,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                 }
                 // Calls to `super` already failed if there is no method.
                 Method::Foreign(_) | Method::None => {
+                    count!();
                     let first = base + u32::from(at);
                     switch!(Some(vm.call_foreign(
                         &mut stack,
@@ -968,10 +1029,15 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
         if stack.len() < size && vm.grow_stack(&mut stack, size).is_err() {
             fail!();
         }
+        // This comes last, as the instruction runs again if there was no memory above.
+        count!();
         vm.frames.push(here!());
         closure = callee;
         ip = start as usize;
         base = callee_base;
+        if WATCHED {
+            line = watch::NO_LINE_YET;
+        }
         frame = window(&mut stack, base);
     };
 
