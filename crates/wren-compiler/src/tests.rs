@@ -355,3 +355,51 @@ fn functions_close_over_at_most_256_variables() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].1, "Too many closure variables in function");
 }
+
+/// Compiling something 16 times as long should not take much longer than that.
+#[test]
+fn compile_time_is_proportional_to_the_length() {
+    use std::time::Instant;
+
+    let shapes: [(&str, &dyn Fn(usize) -> String); 8] = [
+        ("variables", &|n| {
+            repeat(n, |i| format!("var A{i} = 1\nA{i} = A{i} + 1\n"))
+        }),
+        ("uses before the definition", &|n| {
+            repeat(n, |i| format!("A{i}\n")) + &repeat(n, |i| format!("var A{i}\n"))
+        }),
+        ("methods", &|n| {
+            let methods = repeat(n, |i| format!("m{i}() {{ 1 }}\n"));
+            format!("var Object\nclass A {{\n{methods}}}\n")
+        }),
+        ("list", &|n| {
+            format!("var List\n[{}]", repeat(n, |i| format!("\"{i}\", ")))
+        }),
+        ("map", &|n| {
+            format!(
+                "var Map\nvar a = {{{}}}",
+                repeat(n, |i| format!("{i}: 1, "))
+            )
+        }),
+        ("interpolation", &|n| {
+            format!("var List\n\"{}\"", repeat(n, |i| format!("%({i})")))
+        }),
+        ("functions", &|n| {
+            format!("var Fn\n{}", repeat(n, |i| format!("Fn.new {{ {i} }}\n")))
+        }),
+        ("errors", &|n| repeat(n, |_| "break\n".to_string())),
+    ];
+    for (name, shape) in shapes {
+        let time = |count| {
+            let source = shape(count);
+            let times = (0..3).map(|_| {
+                let start = Instant::now();
+                drop(Compiler::compile(&TestContext::new(), &source).map_err(|e| e.to_string()));
+                start.elapsed()
+            });
+            times.min().unwrap()
+        };
+        let (short, long) = (time(1000), time(16_000));
+        assert!(long < short * 80, "{name}: {short:?}, {long:?}");
+    }
+}

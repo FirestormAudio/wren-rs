@@ -375,14 +375,11 @@ unsafe fn fill_c_function(
         ffi::shimSetFunctionName(vm, c_fn, name.as_ptr().cast(), name.len() as c_int);
     }
 
-    // Add constants.
+    // Add constants. The nested functions are in the same order.
+    let mut nested_functions = serialized.nested_functions.iter().peekable();
     for (const_idx, value) in function.constants.iter().enumerate() {
-        let is_nested_fn = serialized
-            .nested_functions
-            .iter()
-            .find(|(idx, _, _)| *idx == const_idx as u16);
-
-        if let Some((_idx, nested_serialized, nested_fn)) = is_nested_fn {
+        let nested = nested_functions.next_if(|(idx, _, _)| usize::from(*idx) == const_idx);
+        if let Some((_, nested_serialized, nested_fn)) = nested {
             unsafe {
                 // Attach the child before filling it in, so that it is reachable.
                 let nested = new_c_function(vm, c_module, nested_fn, nested_serialized);
