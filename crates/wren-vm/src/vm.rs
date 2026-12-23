@@ -294,16 +294,17 @@ impl Vm {
         }
     }
 
-    /// Equality without calling methods: numbers, strings and ranges are equal by
-    /// content, other objects only to themselves.
-    #[inline]
+    /// What `Object.same` and `==` of `Object` compare. Strings and ranges are equal
+    /// by content, everything else only to itself.
+    ///
+    /// Numbers are compared by their bits: a NaN is the same as itself, and `0` is
+    /// not the same as `-0`. `==` of `Num` differs in both.
+    #[inline(always)]
     pub(crate) fn same(&self, a: Value, b: Value) -> bool {
-        if let (Some(a), Some(b)) = (a.as_number(), b.as_number()) {
-            return a == b;
-        }
-        if a == b {
-            return true;
-        }
+        a == b || a.is_object() && b.is_object() && self.same_content(a, b)
+    }
+
+    fn same_content(&self, a: Value, b: Value) -> bool {
         if let (Some(a), Some(b)) = (self.bytes(a), self.bytes(b)) {
             return a == b;
         }
@@ -371,6 +372,7 @@ pub(crate) const CORE_CLASSES: [(&str, CoreSlot); 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::heap::{List, Range};
 
     #[test]
     fn values_have_the_right_class() {
@@ -384,6 +386,41 @@ mod tests {
         let name = vm.heap.class(metaclass).name;
         assert_eq!(vm.bytes(name), Some(&b"Num metaclass"[..]));
         assert_eq!(vm.class_of(metaclass.into()), vm.core.class);
+    }
+
+    #[test]
+    fn values_are_the_same_like_in_upstream() {
+        let mut vm = Vm::bare(Config::default());
+        let number = Value::number;
+        let nan = number(f64::NAN);
+        assert!(vm.same(nan, nan));
+        assert!(!vm.same(nan, number(-f64::NAN)));
+        assert!(!vm.same(number(0.0), number(-0.0)));
+        assert!(vm.same(number(1.0), number(1.0)));
+        assert!(!vm.same(Value::NULL, Value::FALSE));
+
+        let [a, b, c] = ["text", "text", "test"].map(|text| vm.string(text));
+        assert!(vm.same(a, b) && !vm.same(a, c) && !vm.same(a, number(1.0)));
+
+        let mut range = |from, to, inclusive| {
+            Value::from(vm.heap.new_range(Range {
+                from,
+                to,
+                inclusive,
+            }))
+        };
+        let positive = range(0.0, 1.0, true);
+        let negative = range(-0.0, 1.0, true);
+        let exclusive = range(0.0, 1.0, false);
+        let (nan, other_nan) = (range(f64::NAN, 1.0, true), range(f64::NAN, 1.0, true));
+        assert!(vm.same(positive, negative) && !vm.same(positive, exclusive));
+        assert!(vm.same(nan, nan) && !vm.same(nan, other_nan));
+        assert!(!vm.same(positive, a));
+
+        let lists = [(); 2].map(|()| Value::from(vm.heap.new_list(List::default())));
+        assert!(vm.same(lists[0], lists[0]) && !vm.same(lists[0], lists[1]));
+        assert!(vm.same(vm.core.num.into(), vm.core.num.into()));
+        assert!(!vm.same(vm.core.num.into(), vm.core.string.into()));
     }
 
     #[test]

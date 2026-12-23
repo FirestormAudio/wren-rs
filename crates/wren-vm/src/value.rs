@@ -69,6 +69,15 @@ impl Value {
         self.is_number().then(|| f64::from_bits(self.0))
     }
 
+    /// The number this is, if it is a whole one from 0 to `u32::MAX`.
+    #[inline(always)]
+    pub(crate) fn as_index(self) -> Option<usize> {
+        // Other values are NaN here, which is not equal to anything.
+        let number = f64::from_bits(self.0);
+        let index = number as u32;
+        (f64::from(index) == number).then_some(index as usize)
+    }
+
     #[inline(always)]
     pub(crate) fn to_bits(self) -> u64 {
         self.0
@@ -233,6 +242,20 @@ mod tests {
         }
         assert!(Value::NULL.is_falsy() && Value::FALSE.is_falsy());
         assert!(!Value::TRUE.is_falsy() && !Value::number(0.0).is_falsy());
+    }
+
+    #[test]
+    fn only_whole_numbers_are_indices() {
+        let index = |number| Value::number(number).as_index();
+        assert_eq!(index(0.0), Some(0));
+        assert_eq!(index(-0.0), Some(0));
+        assert_eq!(index(4294967295.0), Some(u32::MAX as usize));
+        for number in [4294967296.0, -1.0, 0.5, f64::INFINITY, f64::NAN] {
+            assert_eq!(index(number), None);
+        }
+        for value in [Value::NULL, Value::FALSE, Value::TRUE] {
+            assert_eq!(value.as_index(), None);
+        }
     }
 
     #[test]
