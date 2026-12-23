@@ -126,6 +126,10 @@ impl Debugger for Hook {
     }
 }
 
+/// How many calls of a fiber are shown, starting with the innermost one. Before an
+/// endless recursion fails, there are a million.
+const MAX_FRAMES: usize = 10_000;
+
 /// Lets the debugger look at a program in the Rust VM.
 struct RustProgram<'a>(&'a Paused<'a>);
 
@@ -151,7 +155,8 @@ impl<'a> Program for RustProgram<'a> {
             module: frame.module().to_string(),
             id: 0,
         };
-        fiber.frames().map(|frame| (frame, info(frame))).collect()
+        let frames = fiber.frames().take(MAX_FRAMES);
+        frames.map(|frame| (frame, info(frame))).collect()
     }
 
     fn top_frame(&self) -> Frame<'a> {

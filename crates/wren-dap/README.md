@@ -7,7 +7,8 @@ The program runs in the C VM of `wren-core`. `wren-dap --vm rust`, or `"vm": "ru
 the arguments of the `launch` request, uses the VM in Rust of `wren-vm` instead. With
 `wren --inspect`, `--vm rust` does the same. Both stop at the same lines and show the
 same, except that only the Rust VM knows the names of inherited fields. With the C VM they
-are `field 0`, `field 1` and so on.
+are `field 0`, `field 1` and so on. The Rust VM shows at most the 10,000 innermost calls of
+a fiber.
 
 Launch a `.wren` file under a DAP client and set line breakpoints, inspect the
 call stack, step over/into/out, continue, and view program output. Variable

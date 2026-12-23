@@ -61,6 +61,7 @@ impl Interpreter for RustVm {
             wren_vm::Error::Runtime(error) => WrenError::Runtime(RuntimeError {
                 message: error.message,
                 trace: error.trace.into_iter().map(stack_frame).collect(),
+                omitted: error.omitted,
                 compile_errors,
             }),
             error => WrenError::Foreign(error.to_string()),

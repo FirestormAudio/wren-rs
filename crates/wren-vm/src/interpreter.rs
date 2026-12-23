@@ -428,6 +428,8 @@ pub(crate) fn execute<const WATCHED: bool>(vm: &mut Vm, start: Frame) -> Result<
         /// Count a call or a loop iteration.
         macro_rules! count {
             () => {
+                // The other instance is slower if it only has unreachable code for this.
+                #[cfg(feature = "budget")]
                 if WATCHED && vm.spend_call().is_err() {
                     fail!();
                 }

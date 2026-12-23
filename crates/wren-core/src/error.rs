@@ -24,6 +24,9 @@ pub struct RuntimeError {
     pub message: String,
     /// The calls that led to the error, innermost first.
     pub trace: Vec<StackFrame>,
+    /// How many calls are missing in the middle of the trace. The C VM leaves none
+    /// out.
+    pub omitted: usize,
     /// Errors in modules that failed to compile while the script was running,
     /// which is the usual cause when an import fails.
     pub compile_errors: Vec<CompileError>,
@@ -58,7 +61,10 @@ impl fmt::Display for RuntimeError {
             writeln!(f, "{error}")?;
         }
         f.write_str(&self.message)?;
-        for frame in &self.trace {
+        for (index, frame) in self.trace.iter().enumerate() {
+            if self.omitted > 0 && index == self.trace.len() / 2 {
+                write!(f, "\n... {} more calls", self.omitted)?;
+            }
             write!(f, "\n{frame}")?;
         }
         Ok(())

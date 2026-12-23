@@ -132,3 +132,18 @@ fn usage() {
         .code(64)
         .stderr(predicate::str::contains("unknown VM 'java'"));
 }
+
+/// The C VM only fails when there is no memory left.
+#[test]
+fn endless_recursion_fails_with_a_short_trace_in_the_rust_vm() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("deep.wren");
+    fs::write(&path, "var f\nf = Fn.new { f.call() }\nf.call()").unwrap();
+    let mut command = cargo_bin_cmd!("wren");
+    let output = command.args(["--vm", "rust"]).arg(path).output().unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(70), "{errors}");
+    assert!(errors.starts_with("Runtime error: Stack overflow.\n"));
+    assert!(errors.lines().count() < 300);
+    assert!(errors.contains(" more calls\n"), "{errors}");
+}
