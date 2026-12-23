@@ -254,12 +254,20 @@ impl Vm {
         Err(Raised)
     }
 
+    /// Raise an error about an argument. Formats the message out of line, so that
+    /// checking arguments is fast.
+    #[cold]
+    #[inline(never)]
+    fn raise_argument<T>(&mut self, what: &str, problem: &str) -> Result<T, Raised> {
+        self.raise(&format!("{what} {problem}"))
+    }
+
     /// Check that an argument is a number. `what` is its name in the error.
     #[inline(always)]
     pub(crate) fn expect_number(&mut self, value: Value, what: &str) -> Result<f64, Raised> {
         match value.as_number() {
             Some(number) => Ok(number),
-            None => self.raise(&format!("{what} must be a number.")),
+            None => self.raise_argument(what, "must be a number."),
         }
     }
 
@@ -270,7 +278,7 @@ impl Vm {
         if libm::trunc(number) == number {
             Ok(number)
         } else {
-            self.raise(&format!("{what} must be an integer."))
+            self.raise_argument(what, "must be an integer.")
         }
     }
 
@@ -290,7 +298,7 @@ impl Vm {
         if index >= 0.0 && index < count as f64 {
             Ok(index as usize)
         } else {
-            self.raise(&format!("{what} out of bounds."))
+            self.raise_argument(what, "out of bounds.")
         }
     }
 

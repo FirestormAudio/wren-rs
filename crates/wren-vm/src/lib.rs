@@ -17,6 +17,7 @@ mod builtins;
 mod error;
 mod heap;
 mod interpreter;
+mod number_format;
 mod symbols;
 mod value;
 mod vm;
