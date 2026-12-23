@@ -567,27 +567,15 @@ uint64_t shimModuleVariable(ObjModule* module, int index)
 
 // ── Debug inspection ───────────────────────────────────────────────────
 
-int shimDebugCurrentLine(ObjFiber* fiber)
-{
-    if (fiber == NULL || fiber->numFrames == 0) return -1;
-    CallFrame* frame = &fiber->frames[fiber->numFrames - 1];
-    ObjFn* fn = frame->closure->fn;
-    int offset = (int)(frame->ip - fn->code.data);
-    if (offset < 0 || offset >= fn->code.count) return -1;
-    return fn->debug->sourceLines.data[offset];
-}
-
 int shimDebugFrameCount(ObjFiber* fiber)
 {
     return fiber == NULL ? 0 : fiber->numFrames;
 }
 
-int shimDebugFrameLine(ObjFiber* fiber, int index)
+int shimDebugFrameLineAt(ObjFiber* fiber, int index, int offset)
 {
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return -1;
-    CallFrame* frame = &fiber->frames[index];
-    ObjFn* fn = frame->closure->fn;
-    int offset = (int)(frame->ip - fn->code.data);
+    ObjFn* fn = fiber->frames[index].closure->fn;
     if (offset < 0 || offset >= fn->code.count) return -1;
     return fn->debug->sourceLines.data[offset];
 }
@@ -629,17 +617,6 @@ const char* shimDebugRenderValue(WrenVM* vm, uint64_t value)
     return buf;
 }
 
-const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot)
-{
-    static SHIM_THREAD_LOCAL char empty[1];
-    empty[0] = '\0';
-    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return empty;
-    CallFrame* frame = &fiber->frames[index];
-    ObjFn* fn = frame->closure->fn;
-    if (slot < 0 || slot >= fn->maxSlots) return empty;
-    return shimDebugRenderValue(vm, (uint64_t)frame->stackStart[slot]);
-}
-
 uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot)
 {
     if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;
@@ -647,6 +624,14 @@ uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot)
     ObjFn* fn = frame->closure->fn;
     if (slot < 0 || slot >= fn->maxSlots) return (uint64_t)NULL_VAL;
     return (uint64_t)frame->stackStart[slot];
+}
+
+uint64_t shimDebugUpvalue(ObjFiber* fiber, int index, int upvalue)
+{
+    if (fiber == NULL || index < 0 || index >= fiber->numFrames) return (uint64_t)NULL_VAL;
+    ObjClosure* closure = fiber->frames[index].closure;
+    if (upvalue < 0 || upvalue >= closure->fn->numUpvalues) return (uint64_t)NULL_VAL;
+    return (uint64_t)*closure->upvalues[upvalue]->value;
 }
 
 // ── Value-kind + structured expansion ─────────────────────────────────────

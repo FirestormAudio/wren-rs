@@ -70,6 +70,8 @@ pub struct SerializedFunction {
     /// Per-local debug info, remapped to byte offsets. Empty unless compiled
     /// under an attached debugger.
     pub debug_locals: Vec<wren_compiler::DebugLocal>,
+    /// Names of the variables of outer functions that it uses. Also empty then.
+    pub debug_upvalues: Vec<String>,
 }
 
 /// Serialize a Rust `ObjFunction`'s instructions into C-compatible bytecode.
@@ -377,6 +379,7 @@ pub fn serialize(
         nested_functions,
         source_lines,
         debug_locals,
+        debug_upvalues: function.debug_upvalues.clone(),
     }
 }
 
@@ -444,6 +447,7 @@ mod tests {
             name: String::new(),
             source_spans: vec![Span::point(0), Span::point(2)],
             debug_locals: vec![],
+            debug_upvalues: vec![],
             max_slots: 2,
             code_size: 2,
         };
@@ -492,6 +496,7 @@ mod tests {
             name: String::new(),
             source_spans: vec![],
             debug_locals: vec![],
+            debug_upvalues: vec![],
             max_slots: 2,
             code_size: 2,
         };
@@ -519,6 +524,7 @@ mod tests {
                 start: 1,
                 end: 3,
             }],
+            debug_upvalues: vec![],
             max_slots: 3,
             code_size: 3,
         };

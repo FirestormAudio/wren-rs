@@ -36,8 +36,9 @@ pub mod opcodes;
 pub mod serialize;
 #[cfg(feature = "debug")]
 pub use self::debug::{
-    BreakpointSpec, Breakpoints, DebugSession, DebugStop, Detach, EvalOutcome, ExceptionFilters,
-    FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope, ThreadInfo, Variable,
+    BreakpointSpec, Breakpoints, DebugHook, DebugSession, DebugStop, Detach, EvalOutcome,
+    ExceptionFilters, FnBreakInput, FrameInfo, FunctionBreakpoints, OutputWriter, Pause, Scope,
+    ThreadInfo, Variable,
 };
 mod trampolines;
 
@@ -451,12 +452,14 @@ unsafe fn fill_c_function(
         }
     }
 
-    // Register per-local debug info keyed by ObjFn* for the debugger.
+    // Register debug info keyed by ObjFn* for the debugger.
     #[cfg(feature = "debug")]
-    {
-        if !serialized.debug_locals.is_empty() {
-            debug::register_debug_info(c_fn as usize, serialized.debug_locals.clone());
-        }
+    if debug::is_attached() {
+        debug::register_debug_info(
+            c_fn as usize,
+            serialized.debug_locals.clone(),
+            serialized.debug_upvalues.clone(),
+        );
     }
 }
 
@@ -819,7 +822,7 @@ impl CWrenVm {
 
     /// Attach a debugger hook to this VM's thread. Call before `interpret`.
     #[cfg(feature = "debug")]
-    pub fn attach_debugger(&mut self, hook: debug::DebugHook) {
+    pub fn attach_debugger(&mut self, hook: DebugHook) {
         debug::install(hook);
     }
 

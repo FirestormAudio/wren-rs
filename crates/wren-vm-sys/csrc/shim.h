@@ -199,14 +199,12 @@ void shimCallForeign(WrenVM* vm, WrenForeignMethodFn method);
 
 // ── Debug inspection ───────────────────────────────────────────────────
 
-// Source line for the top frame's current instruction pointer, or -1.
-int shimDebugCurrentLine(ObjFiber* fiber);
-
 // Number of active call frames in [fiber].
 int shimDebugFrameCount(ObjFiber* fiber);
 
-// Source line for frame [index]'s current instruction pointer, or -1.
-int shimDebugFrameLine(ObjFiber* fiber, int index);
+// Source line of the instruction at byte [offset] of frame [index]'s function,
+// or -1.
+int shimDebugFrameLineAt(ObjFiber* fiber, int index, int offset);
 
 // Debug name of frame [index]'s function (never NULL; "" if unavailable).
 const char* shimDebugFrameName(ObjFiber* fiber, int index);
@@ -226,15 +224,14 @@ int shimDebugFrameIp(ObjFiber* fiber, int index);
 // is used; Rust must never dereference the u64 directly.
 const char* shimDebugRenderValue(WrenVM* vm, uint64_t value);
 
-// Render the value in frame [index]'s local slot [slot] to a string. Delegates
-// to shimDebugRenderValue after bounds-checking. The result points into a
-// thread-local buffer valid until the next call on this thread.
-const char* shimDebugRenderSlot(WrenVM* vm, ObjFiber* fiber, int index, int slot);
-
 // Return the raw Value (as an opaque uint64_t handle) from frame [index]'s
 // local slot [slot]. Returns NULL_VAL if any argument is out of bounds.
 // The handle is valid only while the VM is parked.
 uint64_t shimDebugSlotValue(ObjFiber* fiber, int index, int slot);
+
+// The value of variable [upvalue] of an outer function that frame [index]'s
+// function uses. Returns NULL_VAL if any argument is out of bounds.
+uint64_t shimDebugUpvalue(ObjFiber* fiber, int index, int upvalue);
 
 // ── Value-kind classification and structured expansion ─────────────────────
 //

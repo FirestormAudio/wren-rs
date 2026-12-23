@@ -365,19 +365,13 @@ extern "C" {
     /// The caller fiber of `fiber` (the fiber suspended waiting on it), or NULL.
     /// Read-only; valid only while the VM is parked.
     pub fn shimDebugFiberCaller(fiber: *mut ObjFiber) -> *mut ObjFiber;
-    pub fn shimDebugCurrentLine(fiber: *mut ObjFiber) -> c_int;
     pub fn shimDebugFrameCount(fiber: *mut ObjFiber) -> c_int;
-    pub fn shimDebugFrameLine(fiber: *mut ObjFiber, index: c_int) -> c_int;
+    /// Line of the instruction at a byte offset of a frame's function, or -1.
+    pub fn shimDebugFrameLineAt(fiber: *mut ObjFiber, index: c_int, offset: c_int) -> c_int;
     pub fn shimDebugFrameName(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
     pub fn shimDebugFrameModule(fiber: *mut ObjFiber, index: c_int) -> *const c_char;
     pub fn shimDebugFrameFn(fiber: *mut ObjFiber, index: c_int) -> *const c_void;
     pub fn shimDebugFrameIp(fiber: *mut ObjFiber, index: c_int) -> c_int;
-    pub fn shimDebugRenderSlot(
-        vm: *mut WrenVM,
-        fiber: *mut ObjFiber,
-        index: c_int,
-        slot: c_int,
-    ) -> *const c_char;
     /// Render an arbitrary Wren Value (opaque u64 handle) to a C string.
     /// The handle is valid only while the VM is parked; Rust must not
     /// dereference it. Result is a pointer into a thread-local C buffer.
@@ -385,6 +379,8 @@ extern "C" {
     /// Read the raw Value (opaque u64 handle) from frame `index`'s local
     /// slot `slot`. Returns NULL_VAL (NaN-tagged null) if out of bounds.
     pub fn shimDebugSlotValue(fiber: *mut ObjFiber, index: c_int, slot: c_int) -> u64;
+    /// Value of a variable of an outer function that a frame's function uses.
+    pub fn shimDebugUpvalue(fiber: *mut ObjFiber, index: c_int, upvalue: c_int) -> u64;
     /// Classify a value: 0=leaf, 1=list, 2=map, 3=instance.
     pub fn shimDebugValueKind(vm: *mut WrenVM, value: u64) -> c_int;
     /// Number of elements in a list value.

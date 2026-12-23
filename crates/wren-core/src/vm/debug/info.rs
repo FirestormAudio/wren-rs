@@ -7,16 +7,31 @@ use std::collections::HashMap;
 use wren_compiler::{DebugClass, DebugLocal};
 
 thread_local! {
-    pub(super) static DEBUG_INFO: RefCell<HashMap<usize, Vec<DebugLocal>>> =
+    pub(super) static DEBUG_INFO: RefCell<HashMap<usize, FunctionInfo>> =
         RefCell::new(HashMap::new());
     pub(super) static CLASS_FIELDS: RefCell<HashMap<String, Vec<String>>> =
         RefCell::new(HashMap::new());
 }
 
-/// Register a function's (byte-offset) local debug info, keyed by its C `ObjFn*`.
-pub(crate) fn register_debug_info(fn_ptr: usize, locals: Vec<DebugLocal>) {
+/// The variables of a function.
+pub(super) struct FunctionInfo {
+    /// Where they are, in byte offsets.
+    pub(super) locals: Vec<DebugLocal>,
+    /// The names of the variables of outer functions that it uses.
+    pub(super) upvalues: Vec<String>,
+}
+
+/// Register a function's (byte-offset) debug info, keyed by its C `ObjFn*`.
+pub(crate) fn register_debug_info(
+    fn_ptr: usize,
+    mut locals: Vec<DebugLocal>,
+    upvalues: Vec<String>,
+) {
+    // The compiler's own variables have names that scripts can't use.
+    locals.retain(|local| !local.name.ends_with(' '));
     DEBUG_INFO.with(|d| {
-        d.borrow_mut().insert(fn_ptr, locals);
+        let info = FunctionInfo { locals, upvalues };
+        d.borrow_mut().insert(fn_ptr, info);
     });
 }
 
