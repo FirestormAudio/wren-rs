@@ -243,7 +243,6 @@ impl AttributeMap {
 
 /// Class compilation context
 pub(crate) struct ClassInfo {
-    pub(crate) name: String,
     pub(crate) fields: Vec<String>,
     pub(crate) is_foreign: bool,
     pub(crate) class_variable: ClassVariable,
@@ -257,9 +256,8 @@ pub(crate) struct ClassInfo {
 }
 
 impl ClassInfo {
-    pub(crate) fn new(name: String, class_variable: ClassVariable) -> Self {
+    pub(crate) fn new(class_variable: ClassVariable) -> Self {
         ClassInfo {
-            name,
             fields: Vec::new(),
             is_foreign: false,
             class_variable,
@@ -272,9 +270,8 @@ impl ClassInfo {
         }
     }
 
-    pub(crate) fn new_foreign(name: String, class_variable: ClassVariable) -> Self {
+    pub(crate) fn new_foreign(class_variable: ClassVariable) -> Self {
         ClassInfo {
-            name,
             fields: Vec::new(),
             class_variable,
             is_foreign: true,

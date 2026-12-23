@@ -1675,3 +1675,37 @@ fn function_breakpoint_stops_over_dap() {
     to_server.close();
     server.join().unwrap();
 }
+
+/// Without this the client would only see that the program ended.
+#[test]
+fn compile_errors_are_reported_as_output() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
+    });
+    let mut client = to_server.clone();
+    let prog = fixture("syntax_error.wren");
+    for message in [
+        serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"wren"}}),
+        serde_json::json!({"seq":2,"type":"request","command":"configurationDone"}),
+        serde_json::json!({"seq":3,"type":"request","command":"launch","arguments":{"program":prog}}),
+    ] {
+        client.write_all(&frame(message)).unwrap();
+    }
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut stderr = String::new();
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "output" && m["body"]["category"] == "stderr" {
+            stderr += m["body"]["output"].as_str().unwrap();
+        }
+        if m["event"] == "terminated" {
+            break;
+        }
+    }
+    to_server.close();
+    server.join().unwrap();
+    assert!(stderr.contains("line 2] Error: "), "{stderr:?}");
+}

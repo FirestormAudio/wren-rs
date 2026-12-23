@@ -63,6 +63,9 @@ int shimDefineVariable(WrenVM* vm, ObjModule* module,
 int shimFindVariable(WrenVM* vm, ObjModule* module,
                      const char* name, int length);
 
+// Get the name of a module. The core module has none, and is called "core".
+const char* shimModuleName(ObjModule* module);
+
 // Get the number of variables in a module.
 int shimModuleVariableCount(ObjModule* module);
 

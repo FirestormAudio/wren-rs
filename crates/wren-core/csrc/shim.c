@@ -177,6 +177,11 @@ int shimFindVariable(WrenVM* vm, ObjModule* module,
     return wrenSymbolTableFind(&module->variableNames, name, (size_t)length);
 }
 
+const char* shimModuleName(ObjModule* module)
+{
+    return module->name != NULL ? module->name->value : "core";
+}
+
 int shimModuleVariableCount(ObjModule* module)
 {
     return module->variables.count;

@@ -370,12 +370,9 @@ pub trait WrenSlotApi: RawVm {
                 "the call needs {needed} slots, but {count} are set"
             ));
         }
-        match unsafe { ffi::wrenCall(vm, method) } {
-            ffi::WrenInterpretResult::Success => Ok(()),
-            _ => foreign_error(
-                unsafe { crate::vm::last_runtime_error(vm) }
-                    .unwrap_or_else(|| "unknown runtime error".to_string()),
-            ),
+        unsafe {
+            let result = ffi::wrenCall(vm, method);
+            crate::vm::finish_run(vm, result)
         }
     }
 

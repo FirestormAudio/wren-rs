@@ -24,7 +24,7 @@ use wren_syntax::ast::{Diagnostic, Severity};
 use wren_syntax::parser::{parse, parse_expression};
 use wren_syntax::span::Span;
 
-use crate::error::{WrenError, WrenResult};
+use crate::error::CompileError;
 use crate::objects::ObjFunction;
 pub use context::CompilationContext;
 
@@ -289,7 +289,7 @@ impl<'src> Compiler<'src> {
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<CompiledUnit> {
+    ) -> Result<CompiledUnit, CompileError> {
         let parsed = parse(source);
         // Warnings alone don't stop the compilation.
         if parsed
@@ -316,7 +316,7 @@ impl<'src> Compiler<'src> {
     pub fn compile_expression(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<CompiledUnit> {
+    ) -> Result<CompiledUnit, CompileError> {
         let expr = parse_expression(source).map_err(|d| compile_error(vm, source, d))?;
 
         let mut compiler = Compiler::new(vm, source);
@@ -326,7 +326,7 @@ impl<'src> Compiler<'src> {
     }
 
     /// Finish the top-level code.
-    fn finish(mut self, mut diagnostics: Vec<Diagnostic>) -> WrenResult<CompiledUnit> {
+    fn finish(mut self, mut diagnostics: Vec<Diagnostic>) -> Result<CompiledUnit, CompileError> {
         self.check_undefined_variables();
 
         // Register module variables with VM
@@ -357,10 +357,10 @@ fn compile_error(
     vm: &dyn CompilationContext,
     source: &str,
     diagnostics: Vec<Diagnostic>,
-) -> WrenError {
-    WrenError::Compile {
+) -> CompileError {
+    CompileError {
         diagnostics,
         source: source.to_string(),
-        module: vm.current_module_name().unwrap_or_else(|| "main".into()),
+        module: vm.module_name(),
     }
 }

@@ -64,9 +64,7 @@ pub use wren_core::*;
 pub use wren_macros::{wren_class, wren_methods, WrenForeign};
 
 // Re-export the C-backend VM as the primary VM type
-pub use wren_core::vm::CBackendError;
 pub use wren_core::vm::CWrenVm as WrenVm;
-pub use wren_core::vm::Result as WrenVmResult;
 
 /// Prelude module for convenient imports
 pub mod prelude {
@@ -76,6 +74,6 @@ pub mod prelude {
     };
     pub use crate::objects::ForeignMethodFn;
     pub use crate::value::Value;
-    pub use crate::{CBackendError, WrenVm};
+    pub use crate::{WrenError, WrenResult, WrenVm};
     pub use wren_macros::{wren_class, wren_methods, WrenForeign};
 }

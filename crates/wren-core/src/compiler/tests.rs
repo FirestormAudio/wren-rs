@@ -7,7 +7,6 @@ use core::cell::RefCell;
 
 use super::*;
 use crate::compiler::CompilationContext;
-use crate::objects::ForeignMethodFn;
 use crate::pools::{FunctionPool, StringPool};
 use crate::value::Value;
 
@@ -89,28 +88,8 @@ impl CompilationContext for TestContext {
         }
     }
 
-    fn current_module_name(&self) -> Option<String> {
-        None
-    }
-
-    fn resolve_foreign_method(
-        &self,
-        _module: &str,
-        _class: &str,
-        _is_static: bool,
-        _signature: &str,
-    ) -> Option<ForeignMethodFn> {
-        None
-    }
-
-    fn register_foreign_method(
-        &self,
-        _module: &str,
-        _class: &str,
-        _is_static: bool,
-        _signature: &str,
-        _function: ForeignMethodFn,
-    ) {
+    fn module_name(&self) -> String {
+        String::from("main")
     }
 }
 
@@ -296,11 +275,11 @@ fn jumps_are_limited_by_encoded_size() {
     let errors = |source: &str| -> Vec<(usize, String)> {
         match Compiler::compile(&TestContext::new(), source) {
             Ok(_) => Vec::new(),
-            Err(WrenError::Compile { diagnostics, .. }) => diagnostics
+            Err(error) => error
+                .diagnostics
                 .into_iter()
                 .map(|d| (d.span.start_line_col(source).0, d.message))
                 .collect(),
-            Err(error) => panic!("{error}"),
         }
     };
     let too_far = |line| vec![(line, "Too much code to jump over.".to_string())];

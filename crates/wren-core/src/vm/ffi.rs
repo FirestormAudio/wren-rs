@@ -267,6 +267,8 @@ extern "C" {
         length: c_int,
     ) -> c_int;
 
+    pub fn shimModuleName(module: *mut ObjModule) -> *const c_char;
+
     pub fn shimModuleVariableCount(module: *mut ObjModule) -> c_int;
 
     pub fn shimEnsureMethodSymbol(

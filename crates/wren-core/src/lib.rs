@@ -29,7 +29,7 @@ pub mod vm;
 pub use compiler::{CompilationContext, Compiler, Instruction};
 
 // Error handling
-pub use error::{WrenError, WrenResult};
+pub use error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 
 // Values + pool indices
 pub use value::{FunctionId, StringId, Value};
@@ -45,7 +45,7 @@ pub use foreign::{
 pub use objects::{FinalizerFn, ForeignMethodFn};
 
 // VM
-pub use vm::{CBackendError, CWrenVm};
+pub use vm::CWrenVm;
 
 /// Wren VM version major number
 pub const VERSION_MAJOR: u32 = 0;

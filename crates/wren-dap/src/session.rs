@@ -301,6 +301,7 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
 
     let out_writer = writer.clone();
     let out_seq = seq.clone();
+    let (error_writer, error_seq) = (writer.clone(), seq.clone());
     let reg = registry.clone();
     std::thread::spawn(move || {
         let write_fn = move |text: &str| {
@@ -349,7 +350,17 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
             },
         );
         vm.attach_debugger(hook);
-        let _ = vm.interpret(&module, &source);
+        // Runtime errors show up as stops, but nothing else reports these.
+        if let Err(error) = vm.interpret(&module, &source) {
+            write(
+                &error_writer,
+                &event(
+                    &error_seq,
+                    "output",
+                    json!({ "category": "stderr", "output": format!("{error}\n") }),
+                ),
+            );
+        }
         vm.detach_debugger();
     });
 

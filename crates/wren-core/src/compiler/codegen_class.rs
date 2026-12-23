@@ -73,9 +73,9 @@ impl Compiler<'_> {
 
         // Create ClassInfo
         let class_info = if class.is_foreign {
-            ClassInfo::new_foreign(class.name.clone(), class_variable)
+            ClassInfo::new_foreign(class_variable)
         } else {
-            ClassInfo::new(class.name.clone(), class_variable)
+            ClassInfo::new(class_variable)
         };
         let class_info_rc = Rc::new(RefCell::new(class_info));
 
@@ -393,33 +393,6 @@ impl Compiler<'_> {
         let sig_value = self.vm.new_string(signature_string);
         let constant_index = self.make_constant(sig_value);
         self.emit_at(Instruction::Constant(constant_index), span);
-
-        // Try to resolve foreign binding
-        let module_name = self
-            .vm
-            .current_module_name()
-            .unwrap_or_else(|| String::from("main"));
-        let class_name = self
-            .enclosing_class
-            .as_ref()
-            .map(|c| c.borrow().name.clone())
-            .unwrap_or_default();
-
-        let mut found_foreign = false;
-        if let Some(foreign_fn) =
-            self.vm
-                .resolve_foreign_method(&module_name, &class_name, is_static, signature_string)
-        {
-            self.vm.register_foreign_method(
-                &module_name,
-                &class_name,
-                is_static,
-                signature_string,
-                foreign_fn,
-            );
-            found_foreign = true;
-        }
-        let _ = found_foreign;
 
         // Load class, bind method
         self.load_class_for_method(span);

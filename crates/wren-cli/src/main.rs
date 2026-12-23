@@ -22,7 +22,8 @@ use std::process;
 
 #[cfg(feature = "inspect")]
 use wren_cli::parse_inspect;
-use wren_core::vm::{CBackendError, CWrenVm};
+use wren_core::vm::CWrenVm;
+use wren_core::WrenError;
 
 mod diagnostics;
 mod repl;
@@ -155,16 +156,15 @@ fn main() {
 
     match vm.interpret(&module_name, &source) {
         Ok(()) => process::exit(0),
-        Err(CBackendError::CompileError {
-            diagnostics,
-            source: src,
-            ..
-        }) => {
-            diagnostics::render_compile_errors(&diagnostics, &src, &module_name);
+        Err(WrenError::Compile(error)) => {
+            diagnostics::render_compile_error(&error);
             process::exit(65); // EX_DATAERR
         }
-        Err(CBackendError::RuntimeError(msg)) => {
-            eprintln!("Runtime error: {msg}");
+        Err(WrenError::Runtime(mut error)) => {
+            for error in std::mem::take(&mut error.compile_errors) {
+                diagnostics::render_compile_error(&error);
+            }
+            eprintln!("Runtime error: {error}");
             process::exit(70); // EX_SOFTWARE
         }
         Err(e) => {

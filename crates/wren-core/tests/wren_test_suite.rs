@@ -16,7 +16,8 @@
 //! - `// nontest` — file is not a test
 
 use std::sync::{Arc, Mutex};
-use wren_core::vm::{CBackendError, CWrenVm};
+use wren_core::vm::CWrenVm;
+use wren_core::WrenError;
 
 /// The root directory of the Wren project (workspace root).
 fn wren_root() -> std::path::PathBuf {
@@ -276,16 +277,9 @@ fn run_wren_test(path: &str) {
             .collect();
         expected_lines.sort_unstable();
 
-        if let Err(CBackendError::CompileError {
-            diagnostics,
-            source: compile_source,
-            ..
-        }) = &result
-        {
-            let actual_lines: Vec<usize> = diagnostics
-                .iter()
-                .map(|d| d.span.start_line_col(compile_source).0)
-                .collect();
+        if let Err(WrenError::Compile(error)) = &result {
+            let actual_lines: Vec<usize> =
+                error.diagnostics.iter().map(|d| error.line(d)).collect();
 
             for expected_line in &expected_lines {
                 assert!(
@@ -317,11 +311,12 @@ fn run_wren_test(path: &str) {
                 result.is_err(),
                 "[{path}] Expected runtime error but interpretation succeeded"
             );
-            if let Err(CBackendError::RuntimeError(message)) = &result {
+            if let Err(WrenError::Runtime(error)) = &result {
                 let expected_msg = runtime_expectations[0].0;
                 assert!(
-                    message.contains(expected_msg),
-                    "[{path}] Runtime error message mismatch.\n  Expected to contain: '{expected_msg}'\n  Got: '{message}'"
+                    error.message.contains(expected_msg),
+                    "[{path}] Runtime error message mismatch.\n  Expected to contain: '{expected_msg}'\n  Got: '{}'",
+                    error.message
                 );
             }
         }

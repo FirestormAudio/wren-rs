@@ -2,13 +2,12 @@
 //
 // Demonstrates:
 //   - Persistent WrenVm state across multiple interpret() calls
-//   - Error recovery: CompileError and RuntimeError are printed then discarded
+//   - Error recovery: errors are printed then discarded
 //   - Loading a Wren prelude (repl_demo.wren) before entering the loop
 //   - Reading from stdin line-by-line
 
 use std::io::{self, BufRead, Write};
 
-use wren::prelude::CBackendError;
 use wren::WrenVm;
 
 fn main() {
@@ -45,14 +44,8 @@ fn main() {
 
         match vm.interpret(&module, trimmed) {
             Ok(()) => {}
-            Err(CBackendError::CompileError { message, .. }) => {
-                eprintln!("Compile error: {message}");
-            }
-            Err(CBackendError::RuntimeError(msg)) => {
-                eprintln!("Runtime error: {msg}");
-            }
             Err(e) => {
-                eprintln!("Error: {e:?}");
+                eprintln!("Error: {e}");
             }
         }
 

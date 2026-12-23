@@ -6,7 +6,8 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use wren_core::vm::{CBackendError, CWrenVm};
+use wren_core::vm::CWrenVm;
+use wren_core::WrenError;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Outcome {
@@ -52,9 +53,9 @@ fn wren_core(source: &str) -> Outcome {
     let mut vm = CWrenVm::new(move |text| out.lock().unwrap().push_str(text));
     let result = vm.interpret("main", source);
     let mut output = output.lock().unwrap().clone();
-    let compiles = !matches!(result, Err(CBackendError::CompileError { .. }));
-    if let Err(CBackendError::RuntimeError(message)) = result {
-        writeln!(output, "runtime error: {message}").unwrap();
+    let compiles = !matches!(result, Err(WrenError::Compile(_)));
+    if let Err(WrenError::Runtime(error)) = result {
+        writeln!(output, "runtime error: {}", error.message).unwrap();
     }
     Outcome { output, compiles }
 }

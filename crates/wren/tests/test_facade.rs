@@ -1,6 +1,6 @@
 // Tests for the `wren` facade crate re-exports.
 
-use wren::{CBackendError, WrenVm};
+use wren::{WrenError, WrenVm};
 
 #[test]
 fn test_vm_creation() {
@@ -29,8 +29,8 @@ fn test_compile_error() {
 
     assert!(result.is_err());
     match result.unwrap_err() {
-        CBackendError::CompileError { diagnostics, .. } => {
-            assert!(!diagnostics.is_empty());
+        WrenError::Compile(error) => {
+            assert!(!error.diagnostics.is_empty());
         }
         other => panic!("Expected CompileError, got: {other:?}"),
     }
@@ -44,8 +44,8 @@ fn test_runtime_error() {
 
     assert!(result.is_err());
     match result.unwrap_err() {
-        CBackendError::RuntimeError(msg) => {
-            assert!(msg.contains("boom"), "Expected 'boom' in: {msg}");
+        WrenError::Runtime(error) => {
+            assert_eq!(error.message, "boom");
         }
         other => panic!("Expected RuntimeError, got: {other:?}"),
     }

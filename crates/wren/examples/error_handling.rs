@@ -1,6 +1,6 @@
 // Example: Error Handling
 
-use wren::CBackendError;
+use wren::WrenError;
 use wren::WrenVm;
 
 fn main() {
@@ -21,8 +21,8 @@ fn main() {
 
         match result {
             Ok(()) => println!("  Unexpected success"),
-            Err(CBackendError::CompileError { diagnostics, .. }) => {
-                for diag in &diagnostics {
+            Err(WrenError::Compile(error)) => {
+                for diag in &error.diagnostics {
                     println!("  Caught compile error: {}", diag.message);
                 }
             }
@@ -46,8 +46,8 @@ fn main() {
 
         match result {
             Ok(()) => println!("  Unexpected success"),
-            Err(CBackendError::RuntimeError(msg)) => {
-                println!("  Caught runtime error: {msg}");
+            Err(WrenError::Runtime(error)) => {
+                println!("  Caught runtime error: {}", error.message);
             }
             Err(e) => println!("  Other error: {e}"),
         }
@@ -67,8 +67,8 @@ fn main() {
 
         match result {
             Ok(()) => println!("  Unexpected success"),
-            Err(CBackendError::RuntimeError(msg)) => {
-                println!("  Caught abort: {msg}");
+            Err(WrenError::Runtime(error)) => {
+                println!("  Caught abort: {}", error.message);
             }
             Err(e) => println!("  Other error: {e}"),
         }
