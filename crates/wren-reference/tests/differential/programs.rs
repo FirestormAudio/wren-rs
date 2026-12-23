@@ -171,6 +171,13 @@ impl Programs {
             });
         }
         parts.push("System.print([n, f0.isDone, f1.isDone, f2.error, f3.error])\n".into());
+        if self.below(2) == 0 {
+            // Without transfers, upstream defines everything, see `compare`.
+            for part in &mut parts {
+                *part = part.replace(".transferError(", ".try(");
+                *part = part.replace(".transfer(", ".call(");
+            }
+        }
         parts
     }
 
@@ -208,7 +215,6 @@ impl Programs {
         let next = depth.saturating_sub(1);
         match self.below(if depth == 0 { 15 } else { 24 }) {
             0..=1 => format!("n = {value}\nSystem.print(n)\n"),
-            // All results are printed, see `compare_fibers`.
             2..=6 => {
                 let method = self.pick(&["call", "call", "try", "try", "try", "transfer"]);
                 let argument = if self.below(2) == 0 { "" } else { value };

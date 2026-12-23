@@ -181,14 +181,19 @@ type Run = fn(&str) -> Outcome;
 
 /// Describes the difference between upstream and `run`, if there is one.
 fn compare(run: Run, source: &str) -> Option<String> {
-    let actual = run(source);
-    // This is not defined in upstream.
-    if actual.output.contains("Cannot return to a") {
-        return None;
-    }
     let expected = upstream(source)?;
+    let actual = run(source);
     if expected == actual {
         return None;
+    }
+    // After transfers, a fiber can return or fail when its caller has ended.
+    // Upstream continues with the caller then, and this VM ends with an error.
+    if source.contains(".transfer") {
+        let output = actual.output.trim_end();
+        let (before, last) = output.rsplit_once('\n').unwrap_or(("", output));
+        if last.starts_with("runtime error") && expected.output.starts_with(before) {
+            return None;
+        }
     }
     let mut lines = expected.output.lines().zip(actual.output.lines());
     let difference = lines.find(|(a, b)| a != b);
