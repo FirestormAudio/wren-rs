@@ -154,7 +154,7 @@ impl Vm {
             let next = if iterator == Value::NULL {
                 0
             } else {
-                iterator.as_index()? + 1
+                iterator.as_index()?.checked_add(1)?
             };
             Some(if next < count {
                 Value::number(next as f64)

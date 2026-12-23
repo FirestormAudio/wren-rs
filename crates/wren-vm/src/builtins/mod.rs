@@ -27,8 +27,8 @@ pub(crate) fn install(vm: &mut Vm) {
     system::install(vm);
 }
 
-/// The object a method was called on. Methods are only found through the class of
-/// the receiver, so it always has the right type.
+/// The object a method was called on. The receiver always has the right type,
+/// because the classes with these methods can't be inherited from.
 #[inline(always)]
 pub(crate) fn receiver<T: Object>(this: Value) -> Id<T> {
     this.as_object()

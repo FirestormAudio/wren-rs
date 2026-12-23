@@ -668,3 +668,21 @@ fn garbage_is_collected() {
     vm.interpret("main", source).unwrap();
     assert_eq!(take(&output), "4\n");
 }
+
+#[test]
+fn instances_of_metaclasses_are_not_classes() {
+    for getter in ["name", "supertype", "toString", "attributes"] {
+        let source = format!(
+            "var T = Num.type
+            class Foo is T {{
+              construct new() {{}}
+            }}
+            Foo.new().{getter}"
+        );
+        assert_eq!(fail(&source).message, "Receiver must be a class.");
+    }
+    assert_eq!(
+        run("var T = List.type\nclass A is T {}\nSystem.print(A.name)"),
+        "A"
+    );
+}
