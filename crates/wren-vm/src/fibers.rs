@@ -168,6 +168,7 @@ impl Vm {
                     self.error = argument;
                 }
                 if !can_run {
+                    // Only a result if there is no error.
                     stack[top - 1] = argument;
                     return Some(here);
                 }
