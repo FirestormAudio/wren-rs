@@ -842,6 +842,14 @@ fn memory_in_small_parts_is_an_error() {
 }
 
 #[test]
+fn a_script_can_use_what_the_last_one_used() {
+    let script = "{\n var l = []\n while (true) l.add(Fiber.new { 1 })\n}";
+    for limit in (500_000..1_500_000).step_by(20_000) {
+        fails(limit, script, &[NO_MEMORY]);
+    }
+}
+
+#[test]
 fn a_module_is_loaded_once() {
     let module = "{\nclass A {\n foo(x) { [x, x + 1] }\n}\n}\n".repeat(100);
     let garbage = "for (i in 1..20000) [i, \"%(i)\"]\nimport \"module\"";
@@ -865,4 +873,39 @@ fn a_module_is_loaded_once() {
         assert_eq!(calls.get(), (1, 1), "{limit}: {result:?}");
     }
     assert!(imported > 10, "{imported}");
+}
+
+#[test]
+fn garbage_does_not_keep_a_module_from_loading() {
+    let module: String = (0..60)
+        .map(|number| {
+            let name = number % 50;
+            format!(
+                "class A{number} {{
+                  construct new(x) {{ _x = x }}
+                  x {{ _x }}
+                  foo{name}(y) {{ [_x, y, \"text\"] }}
+                }}
+                "
+            )
+        })
+        .collect();
+    // Some objects stay between the garbage.
+    let source = "
+        var kept = []
+        for (i in 1..20000) {
+          var x = [i, \"%(i)\", 1..2]
+          if (i % 500 == 0) kept.add(x)
+        }
+        import \"module\"";
+    for limit in (2_200_000..5_000_000).step_by(100_000) {
+        let module = module.clone();
+        let config = Config {
+            max_heap_size: limit,
+            load_module: Some(Box::new(move |_| Some(module.clone()))),
+            ..Config::default()
+        };
+        let (outcomes, _) = run(config, [source]);
+        assert_eq!(outcomes, [""], "with limit {limit}");
+    }
 }

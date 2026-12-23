@@ -342,6 +342,9 @@ impl Vm {
         let collected = self.collect_garbage(Some((closure, base)), true);
         if collected.is_err() || !self.heap.is_over(shortage) {
             self.error = self.messages.of(shortage);
+            // Then what the failed fiber used is free, before others use the slots
+            // between.
+            self.heap.collect_soon();
             return None;
         }
         // The last word of an instruction has the same opcode as the first.

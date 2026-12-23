@@ -968,7 +968,7 @@ impl Heap {
             memory: 0,
             shortage: None,
             peak: 0,
-            threshold: limits.initial.min(limits.max),
+            threshold: limits.initial.min(limits.max / 2),
             limits,
             collections: 0,
             clock: None,
@@ -1147,7 +1147,7 @@ impl Heap {
     /// Change the limit.
     pub(crate) fn set_max(&mut self, max: usize) {
         self.limits.max = max;
-        self.threshold = self.threshold.min(max);
+        self.threshold = self.threshold.min(self.halfway_to_max());
         self.count(0);
     }
 
@@ -1381,7 +1381,7 @@ impl Heap {
             .size
             .saturating_add(growth)
             .max(self.limits.min)
-            .min(self.limits.max);
+            .min(self.halfway_to_max());
         let wanted = self.threshold.saturating_add(self.threshold / 8);
         self.remove_chunks(if is_urgent {
             0
@@ -1393,6 +1393,13 @@ impl Heap {
             self.total_pause += pause;
             self.longest_pause = self.longest_pause.max(pause);
         }
+    }
+
+    /// The latest that it makes sense to collect. Memory is freed only from the end of
+    /// each arena, so if garbage filled all of it, the few objects between could keep
+    /// most from being used for something else.
+    fn halfway_to_max(&self) -> usize {
+        self.size + self.limits.max.saturating_sub(self.size) / 2
     }
 
     /// Free empty chunks at the end while more than `wanted` bytes are in use.
