@@ -1338,3 +1338,14 @@ fn newlines_that_upstream_allows() {
     }
     assert!(!parse("a\n..b").diagnostics.is_empty());
 }
+
+#[test]
+fn fields_of_other_objects_are_errors() {
+    for source in ["a._b", "a.__b", "a._b = 1", "a._b.c", "a._b { 1 }"] {
+        let diagnostics = parse(source).diagnostics;
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].message, "Expected method name after '.'");
+    }
+    // A method with such a name, which this parser allows.
+    parse_ok("a._b()\na.__b(1)");
+}

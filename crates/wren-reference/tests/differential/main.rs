@@ -549,6 +549,10 @@ fn edge_cases_behave_the_same_in_wren_vm() {
 }
 
 const EDGE_CASES: &[&str] = &[
+        "class A {\nconstruct new() {}\n}\nA.new()._x",
+        "null.__x",
+        "null._x = 1",
+        "class A {\nconstruct new() { this._x = 1 }\n}\nA.new()",
         // Which line of these fails?
         "null.foo(\n1,\n2\n)",
         "null\n.foo",

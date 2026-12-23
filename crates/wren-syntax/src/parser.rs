@@ -1946,10 +1946,14 @@ impl<'src> Parser<'src> {
         let receiver_start = receiver.span.start;
         self.ignore_newlines();
         self.advance();
-        if self.previous.token_type != TokenType::Name
-            && self.previous.token_type != TokenType::Field
-            && self.previous.token_type != TokenType::StaticField
-        {
+        // Unlike upstream, methods can have names such as `_foo`. Those can only be
+        // called with parentheses, because `a._foo` is a mistake for a field.
+        let is_name = match self.previous.token_type {
+            TokenType::Name => true,
+            TokenType::Field | TokenType::StaticField => self.check(TokenType::LeftParen),
+            _ => false,
+        };
+        if !is_name {
             self.error("Expected method name after '.'");
         }
         let method = self.previous.lexeme.clone();
