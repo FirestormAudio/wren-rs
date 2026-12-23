@@ -119,11 +119,49 @@ fn wren_core(source: &str) -> Outcome {
     }
 }
 
-/// Runs the script in a thread, which is left behind if it takes too long.
 fn wren_vm(source: &str) -> Outcome {
+    in_thread(source, |_| ())
+}
+
+/// With a budget, and a debugger that looks at all variables.
+#[cfg(feature = "watched")]
+fn watched_wren_vm(source: &str) -> Outcome {
+    use wren_vm::debugger::{Debugger, Event, Flow, Paused};
+
+    #[derive(Default)]
+    struct Looker {
+        events: u32,
+        seen: usize,
+    }
+
+    impl Debugger for Looker {
+        fn event(&mut self, _: Event, paused: &Paused<'_>) -> Flow {
+            self.events += 1;
+            // Long loops would take too long otherwise.
+            if self.events < 1000 {
+                for frame in paused.fibers().take(5).flat_map(|it| it.frames().take(5)) {
+                    let variables = frame.locals().chain(frame.upvalues());
+                    for (_, value) in variables.chain([("this", frame.receiver())]) {
+                        self.seen += format!("{value:?}").len();
+                        self.seen += paused.fields(value).count();
+                    }
+                }
+            }
+            [Flow::Pass, Flow::StepOver, Flow::StepIn][self.events as usize % 3]
+        }
+    }
+
+    in_thread(source, |vm| {
+        vm.set_budget(Some(u64::MAX));
+        vm.attach_debugger(Box::<Looker>::default());
+    })
+}
+
+/// Runs the script in a thread, which is left behind if it takes too long.
+fn in_thread(source: &str, prepare: fn(&mut wren_vm::Vm)) -> Outcome {
     let (sender, receiver) = mpsc::channel();
     let source = source.to_string();
-    std::thread::spawn(move || drop(sender.send(run_wren_vm(&source))));
+    std::thread::spawn(move || drop(sender.send(run_wren_vm(&source, prepare))));
     let outcome = receiver.recv_timeout(Duration::from_secs(20));
     outcome.unwrap_or_else(|_| Outcome {
         output: "the VM panicked or did not finish".into(),
@@ -132,7 +170,7 @@ fn wren_vm(source: &str) -> Outcome {
     })
 }
 
-fn run_wren_vm(source: &str) -> Outcome {
+fn run_wren_vm(source: &str, prepare: fn(&mut wren_vm::Vm)) -> Outcome {
     let output = Rc::new(RefCell::new(Vec::new()));
     let (out, errors) = (output.clone(), output.clone());
     let mut parts = source.split('\x01');
@@ -158,6 +196,7 @@ fn run_wren_vm(source: &str) -> Outcome {
         max_heap_size: 1 << 30,
         ..wren_vm::Config::default()
     });
+    prepare(&mut vm);
     let result = vm.interpret("main", source);
     let mut output = output.borrow().clone();
     let mut trace = Vec::new();
@@ -467,8 +506,8 @@ fn compare_programs(run: Run, generate: impl Fn(u64) -> Vec<String>) {
 
 #[test]
 fn simple_random_programs_behave_the_same_in_wren_core() {
-    // wren-core doesn't print text that is not valid UTF-8, such as half of a
-    // character.
+    // wren-core replaces text that is not valid UTF-8, such as half of a character,
+    // even if the other half follows.
     compare_simple_programs(wren_core, |part| {
         let part = part.replace("\\u20ac", "z");
         part.replace(|c: char| !c.is_ascii(), "z")
@@ -483,6 +522,17 @@ fn simple_random_programs_behave_the_same_in_wren_vm() {
 #[test]
 fn maps_behave_the_same_in_wren_vm() {
     compare_programs(wren_vm, |seed| Programs::new(seed).map_program());
+}
+
+/// The budget and the debugger use a second instance of the interpreter loop, and
+/// the debugger also other code.
+#[cfg(feature = "watched")]
+#[test]
+fn random_programs_behave_the_same_with_a_debugger() {
+    compare_simple_programs(watched_wren_vm, |part| part);
+    compare_programs(watched_wren_vm, |seed| Programs::new(seed).fiber_program());
+    compare_programs(watched_wren_vm, modules::program);
+    compare_super(watched_wren_vm);
 }
 
 #[test]

@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+## Also compares `wren-vm` with a budget and a debugger.
+watched = ["wren-vm/budget", "wren-vm/debugger"]
+
 [dev-dependencies]
 wren-core = { workspace = true }
 wren-vm = { workspace = true }
