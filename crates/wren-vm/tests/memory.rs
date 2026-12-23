@@ -1028,3 +1028,42 @@ fn instructions_that_need_much_at_once_end() {
         }
     }
 }
+
+/// A script that compiles code with ever new names of methods does not use them up.
+#[test]
+fn names_of_methods_are_freed() {
+    let script = "import \"meta\" for Meta
+        for (i in 1..200) {
+          var code = \"\"
+          for (j in 1..500) code = code + \"x.method%(i)_%(j)(1)\\n\"
+          Meta.compile(\"Fn.new {|x|\\n%(code)}\")
+        }
+        class Last {\n static last_method(a) { a }\n}
+        System.print(Last.last_method(1))";
+    let limit = 4_000_000;
+    let (outcomes, peak) = run(config(limit), [script, STILL_WORKS]);
+    assert_eq!(outcomes, ["1", "1000"]);
+    assert!(peak <= limit + EXCESS, "{peak} bytes");
+}
+
+#[test]
+fn names_of_methods_in_use_are_not_freed() {
+    let script = "import \"meta\" for Meta
+        class A {
+          construct new() {}
+          early(a) { a + 1 }
+          static make() { Fn.new {|x| x.onlyCalled(2) } }
+        }
+        var call = A.make()
+        for (i in 1..150) {
+          var code = \"\"
+          for (j in 1..500) code = code + \"x.method%(i)_%(j)(1)\\n\"
+          Meta.compile(\"Fn.new {|x|\\n%(code)}\")
+          if (i % 50 == 0) System.gc()
+        }
+        class B is A {\n construct new() {}\n onlyCalled(b) { early(b) }\n}
+        System.print(call.call(B.new()))
+        System.print(Fiber.new { B.new().unknown(3) }.try())";
+    let (outcomes, _) = run(config(4_000_000), [script, STILL_WORKS]);
+    assert_eq!(outcomes, ["3 B does not implement 'unknown(_)'.", "1000"]);
+}

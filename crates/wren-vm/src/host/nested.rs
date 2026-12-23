@@ -195,11 +195,13 @@ impl Vm {
     }
 
     /// Look up a method by its signature, for calling it repeatedly. It does not
-    /// have to exist yet.
+    /// have to exist yet. The VM never forgets the signature.
     pub fn method(&mut self, signature: &str) -> Result<Method, Error> {
+        let call = signature::Resolve::resolve(signature, self)?;
+        self.symbols.keep(call.symbol);
         Ok(Method {
             table: self.host.handles.clone(),
-            call: signature::Resolve::resolve(signature, self)?,
+            call,
         })
     }
 

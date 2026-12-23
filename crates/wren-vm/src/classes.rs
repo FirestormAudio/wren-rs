@@ -357,6 +357,38 @@ impl Vm {
         })
     }
 
+    /// Free the names of methods that no code and no class uses.
+    fn free_symbols(&mut self) {
+        let Self {
+            symbols,
+            heap,
+            program,
+            functions,
+            ..
+        } = self;
+        let before = symbols.size();
+        let mut work = 0;
+        symbols.sweep(|used| {
+            let mut mark = |number: usize| used[number / 64] |= 1 << (number % 64);
+            for function in functions.iter().filter(|function| !function.is_free()) {
+                work += function.size();
+                for symbol in function.symbols(program) {
+                    mark(symbol.into());
+                }
+            }
+            heap.for_each_class(|class| {
+                work += size_of_val(&*class.methods);
+                for (number, method) in class.methods.iter().enumerate() {
+                    if !matches!(method, Method::None) {
+                        mark(number);
+                    }
+                }
+            });
+        });
+        heap.resized(before, symbols.size());
+        self.spend_work(work);
+    }
+
     /// Collect garbage. `running` is the function that runs, if there is one, and where
     /// its slots start. If `is_urgent`, more memory is freed than usually. An error if
     /// too much is in use afterwards.
@@ -415,6 +447,9 @@ impl Vm {
             }
         });
         self.program.globals = globals;
+        if is_urgent || self.symbols.should_sweep() {
+            self.free_symbols();
+        }
         // Marking an object takes longer than copying it.
         self.spend_work(self.heap.size().saturating_mul(4));
 

@@ -1164,6 +1164,16 @@ impl Heap {
         max
     }
 
+    pub(crate) fn for_each_class(&self, mut visit: impl FnMut(&Class)) {
+        for (chunk, bits) in self.classes.chunks.iter().zip(&self.classes.bits) {
+            for (slot, class) in chunk.iter().enumerate() {
+                if bits.used[slot / 64] & 1 << (slot % 64) != 0 {
+                    visit(class);
+                }
+            }
+        }
+    }
+
     /// Change the limit.
     pub(crate) fn set_max(&mut self, max: usize) {
         self.limits.max = max;

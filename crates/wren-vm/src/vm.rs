@@ -65,10 +65,9 @@ pub struct Config {
     /// afterwards. A new VM needs about 120 KB on 32-bit systems and 170 KB on 64-bit
     /// ones, and more than twice as much while it is created, which has no limit.
     ///
-    /// This counts objects, stacks, code, and the names of variables and methods. Names
-    /// are never freed, and there can be 65536 different ones of methods. So a script
-    /// that compiles code with the module `meta` can use those up for all later ones:
-    /// after scripts that you don't trust, create a new VM.
+    /// This counts objects, stacks, code, and the names of variables and methods. The
+    /// variables of modules exist as long as the VM. So a script can use up memory for
+    /// all later ones: after scripts that you don't trust, create a new VM.
     ///
     /// The following can exceed the limit:
     ///
@@ -296,6 +295,7 @@ impl Vm {
         }
         builtins::install(&mut vm);
         vm.add_stub();
+        vm.symbols.keep_all();
         vm.heap.set_max(vm.config.max_heap_size);
         vm
     }

@@ -373,6 +373,26 @@ impl Function {
         words.map(|word| Value::from_bits(word.0))
     }
 
+    /// The numbers of the methods that its code calls or defines.
+    pub(crate) fn symbols<'a>(&self, program: &'a Program) -> impl Iterator<Item = u16> + 'a {
+        let mut code = program.code[self.start as usize..self.constants as usize].iter();
+        core::iter::from_fn(move || loop {
+            let word = code.next()?;
+            match word.op() {
+                op::CALL | op::METHOD => return Some(word.d() as u16),
+                op::SUPER => {
+                    code.next();
+                    return Some(word.d() as u16);
+                }
+                op::CALL_FAR => {
+                    let next = code.next()?;
+                    return Some(u16::from_le_bytes([next.b(), next.c()]));
+                }
+                _ => (),
+            }
+        })
+    }
+
     /// Forget the superclass and the copies that are about to be freed.
     pub(crate) fn forget_unused(
         &mut self,
@@ -531,6 +551,9 @@ impl Vm {
         let result = self.compile(module, source, is_expression);
         let after = self.program.variables_size(module) + self.symbols.size();
         self.heap.resized(before, after);
+        if self.symbols.should_sweep() {
+            self.heap.collect_soon();
+        }
         result
     }
 
