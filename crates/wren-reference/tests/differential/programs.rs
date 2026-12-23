@@ -1,4 +1,4 @@
-//! Random programs without fibers.
+//! Random programs.
 //!
 //! An error ends a program, so most expressions have the type that is needed.
 //! The programs only loop over what is short, and keep their variables small, so
@@ -72,6 +72,43 @@ var x = null
 var r = Random.new([1, 2])
 ";
 
+const FIBER_DECLARATIONS: &str = "
+import \"meta\" for Meta
+var n = 1
+var f0
+var f1
+var f2
+var f3
+var main = Fiber.current
+var get = Fn.new { 0 }
+var set = Fn.new {|x| x }
+class Named is Sequence {
+  construct new() { _name = \"name\" }
+  name { Fiber.yield(_name) }
+}
+class Yields is Named {
+  construct new() {
+    super()
+    _a = Fiber.yield(\"new\")
+  }
+  getter { _a }
+  setter=(value) { _a = Fiber.yield(value) }
+  [index] { [index, Fiber.yield(index), _a] }
+  +(other) { [this.getter, Fiber.yield(other)] }
+  name { [super.name, super.name] }
+  toString { \"Yields %(Fiber.yield(9))\" }
+  iterate(i) {
+    Fiber.yield([\"iterate\", i])
+    return i == null ? 1 : (i < 3 ? i + 1 : false)
+  }
+  iteratorValue(i) { [i, Fiber.yield(i)] }
+  static down(depth) {
+    var result = depth == 0 ? Fiber.yield(\"bottom\") : down(depth - 1)
+    return [depth, result].count
+  }
+}
+";
+
 impl Programs {
     pub fn new(seed: u64) -> Self {
         // Spreads small seeds.
@@ -113,6 +150,148 @@ impl Programs {
         }
         parts.push("System.print(map)\n".into());
         parts
+    }
+
+    /// The parts of a program with fibers that run each other in all possible ways.
+    pub fn fiber_program(&mut self) -> Vec<String> {
+        let mut parts = vec![FIBER_DECLARATIONS.to_string()];
+        for number in 0..4 {
+            parts.push(format!("f{number} = {}\n", self.fiber(2)));
+        }
+        for _ in 0..8 + self.below(20) {
+            let statement = self.fiber_statement(1);
+            // In the main fiber, an error or a yield ends the program.
+            parts.push(if self.below(12) == 0 {
+                statement
+            } else {
+                format!(
+                    "{{\nvar fiber = Fiber.new {{\n{statement}}}\nfor (i in 1..5) {{\n\
+                     if (!fiber.isDone) System.print([\"main\", fiber.try(i)])\n}}\n}}\n"
+                )
+            });
+        }
+        parts.push("System.print([n, f0.isDone, f1.isDone, f2.error, f3.error])\n".into());
+        parts
+    }
+
+    /// Creates a fiber.
+    fn fiber(&mut self, depth: usize) -> String {
+        let parameter = self.pick(&["", "", "|n|", "|a|"]);
+        let mut fiber = format!("Fiber.new {{{parameter}\n");
+        for _ in 0..=self.below(6) {
+            fiber += &self.fiber_statement(depth);
+        }
+        fiber + &format!("return {}\n}}", self.fiber_value())
+    }
+
+    fn fiber_value(&mut self) -> &'static str {
+        self.pick(&[
+            "n",
+            "n + 1",
+            "[n]",
+            "\"text\"",
+            "null",
+            "false",
+            "Fiber.yield(n)",
+            "Fiber.yield()",
+            "(1 + Fiber.yield(2))",
+            "\"%(n) %(Fiber.yield(3)) %(n)\"",
+            "[n, Fiber.yield(4), n = n + 1]",
+            "get.call()",
+            "Fiber.current.isDone",
+        ])
+    }
+
+    fn fiber_statement(&mut self, depth: usize) -> String {
+        let fiber = self.pick(&["f0", "f1", "f2", "f3", "main"]);
+        let value = self.fiber_value();
+        let next = depth.saturating_sub(1);
+        match self.below(if depth == 0 { 15 } else { 24 }) {
+            0..=1 => format!("n = {value}\nSystem.print(n)\n"),
+            // All results are printed, see `compare_fibers`.
+            2..=6 => {
+                let method = self.pick(&["call", "call", "try", "try", "try", "transfer"]);
+                let argument = if self.below(2) == 0 { "" } else { value };
+                // What a fiber gets that resumes itself is arbitrary in upstream.
+                format!(
+                    "System.print([\"{method}\", {fiber} == Fiber.current ? 0 : \
+                     {fiber}.{method}({argument}), n])\n"
+                )
+            }
+            7..=8 => format!("System.print([{fiber}.isDone, {fiber}.error])\n"),
+            9 => match self.below(6) {
+                0..=1 => format!(
+                    "System.print({fiber}.transferError({}))\n",
+                    ["[1]", "\"error\""][self.below(2)]
+                ),
+                2 => "Fiber.abort(\"aborted\")\n".into(),
+                3 => format!("Fiber.abort({value})\n"),
+                4 => "n.missing\n".into(),
+                _ if self.below(4) == 0 => "System.print(Fiber.suspend())\n".into(),
+                _ => "get.call(1).missing(2)\n".into(),
+            },
+            10 => "set.call(n)\nSystem.print(get.call())\n".into(),
+            11 => format!(
+                "System.print(Yields.down({}))\n",
+                [2, 9, 40, 300][self.below(4)]
+            ),
+            12 => {
+                let action = self.pick(&[
+                    "Yields.new().getter",
+                    "Yields.new().setter = 5",
+                    "Yields.new()[7]",
+                    "Yields.new() + 1",
+                    "Yields.new().name",
+                    "Yields.new().toString",
+                    "Yields.new().map {|x| Fiber.yield(x) }.toList",
+                    "Yields.new().where {|x| Fiber.yield(x) == null }.toList",
+                    "[3, 1, 2, 5, 4].sort {|a, b| Fiber.yield([a, b]) ? a > b : a < b }",
+                    "[1, 2].map {|x| f0 == Fiber.current ? x : f0.try(x) }.toList",
+                ]);
+                format!("System.print({action})\n")
+            }
+            13 => "Meta.eval(\"System.print(Fiber.yield(6))\")\n".into(),
+            14 => format!("System.print({fiber} == Fiber.current)\n"),
+            15..=16 => {
+                let fiber = self.pick(&["f0", "f1", "f2", "f3"]);
+                format!("{fiber} = {}\n", self.fiber(next))
+            }
+            17..=18 => {
+                let sequence = self.pick(&["1..3", "Yields.new()", "[4, 5]"]);
+                let jump = self.pick(&["break", "continue"]);
+                format!(
+                    "for (i in {sequence}) {{\nvar j = i\nget = Fn.new {{ [i, j] }}\n\
+                     set = Fn.new {{|x| j = x }}\n{}if (j == 2) {jump}\n\
+                     System.print([i, j, n])\n}}\n",
+                    self.fiber_statement(next)
+                )
+            }
+            19..=20 => {
+                // The variables stay on the stack while others use them.
+                let count = 1 + self.below(90);
+                let mut block = String::from("{\n");
+                for number in 0..count {
+                    writeln!(block, "var v{number} = [{number}]").unwrap();
+                }
+                write!(
+                    block,
+                    "get = Fn.new {{ [v0, v{last}] }}\nset = Fn.new {{|x| v{last} = x }}\n\
+                     {}{}System.print([v0, v{}, v{last}])\n}}\n",
+                    self.fiber_statement(next),
+                    self.fiber_statement(next),
+                    count / 2,
+                    last = count - 1
+                )
+                .unwrap();
+                block
+            }
+            21 => format!("System.print({}.try())\n", self.fiber(next)),
+            22 => format!("System.print({}.call(n))\n", self.fiber(next)),
+            _ => format!(
+                "System.print(Fn.new {{|n|\n{}return n\n}}.call(8))\n",
+                self.fiber_statement(next)
+            ),
+        }
     }
 
     fn map_statement(&mut self) -> String {
