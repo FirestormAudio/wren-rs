@@ -840,3 +840,29 @@ fn memory_in_small_parts_is_an_error() {
     LARGEST.set(usize::MAX);
     assert_eq!(outcomes, [NO_MEMORY, "1000"]);
 }
+
+#[test]
+fn a_module_is_loaded_once() {
+    let module = "{\nclass A {\n foo(x) { [x, x + 1] }\n}\n}\n".repeat(100);
+    let garbage = "for (i in 1..20000) [i, \"%(i)\"]\nimport \"module\"";
+    let mut imported = 0;
+    for limit in (700_000..1_500_000).step_by(20_000) {
+        let calls = Rc::new(Cell::new((0, 0)));
+        let (load, resolve, module) = (calls.clone(), calls.clone(), module.clone());
+        let mut vm = Vm::new(Config {
+            resolve_module: Some(Box::new(move |_, name| {
+                resolve.set((resolve.get().0 + 1, resolve.get().1));
+                Some(name.into())
+            })),
+            load_module: Some(Box::new(move |_| {
+                load.set((load.get().0, load.get().1 + 1));
+                Some(module.clone())
+            })),
+            ..config(limit)
+        });
+        let result = vm.interpret("main", garbage);
+        imported += usize::from(result.is_ok());
+        assert_eq!(calls.get(), (1, 1), "{limit}: {result:?}");
+    }
+    assert!(imported > 10, "{imported}");
+}

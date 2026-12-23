@@ -60,7 +60,7 @@ impl Vm {
             op::IMPORT => {
                 let slot = base + word.d();
                 self.make_room_for_call(slot)?;
-                let import = self.import(closure, slot as usize)?;
+                let import = self.import(closure, base, slot as usize)?;
                 return Ok(import.map(|(closure, start)| (closure, start, slot)));
             }
             _ => unreachable!("the interpreter runs the others"),

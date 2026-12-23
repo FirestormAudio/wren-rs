@@ -49,7 +49,7 @@ impl Vm {
     /// script can resume it.
     pub fn interpret(&mut self, module: &str, source: &str) -> Result<(), Error> {
         self.check_usable();
-        self.make_room_for(source)
+        self.make_room_for(source, self.running())
             .map_err(|Raised| Error::Runtime(self.take_message()))?;
         let module = self.module(Some(module));
         // This code is not part of the VM, even if the module is.
@@ -78,9 +78,13 @@ impl Vm {
         result.map_err(|Raised| Error::Runtime(self.take_message()))
     }
 
-    /// Collect garbage before source code is loaded, if there is too much.
-    fn make_room_for(&mut self, source: &str) -> Result<(), Raised> {
-        let running = self.running();
+    /// Collect garbage before source code is loaded, if there is too much. `running` is
+    /// as for [`Self::collect_garbage`].
+    pub(crate) fn make_room_for(
+        &mut self,
+        source: &str,
+        running: Option<(Id<Closure>, u32)>,
+    ) -> Result<(), Raised> {
         let is_ready = !self.heap.should_collect() || self.collect_garbage(running, false).is_ok();
         if is_ready && self.check_source(source, 0).is_ok() {
             return Ok(());

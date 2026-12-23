@@ -46,9 +46,11 @@ impl Vm {
     pub(crate) fn import(
         &mut self,
         importer: Id<Closure>,
+        base: u32,
         slot: usize,
     ) -> Result<Option<(Id<Closure>, u32)>, Raised> {
         let name = self.text(self.stack[slot]);
+        let running = Some((importer, base));
         let importer = self.module_of(importer);
         let importer = self.program.modules[importer].name.clone();
         let importer = importer.unwrap_or_default();
@@ -79,7 +81,8 @@ impl Vm {
                 None => return self.raise(&format!("Could not load module '{name}'.")),
             },
         };
-        self.check_source(&source, 0)?;
+        // The instruction can't run again, as that would load the source again.
+        self.make_room_for(&source, running)?;
         let module = self.module(Some(&name));
         self.program.modules[module].find_foreign = find_foreign;
         let function = match self.load(module, &source, false) {
