@@ -14,7 +14,7 @@ use crate::interpreter::Frame;
 use crate::loader::{Capture, WINDOW};
 use crate::modules::ALLOCATE;
 use crate::value::{Id, Value};
-use crate::vm::{ForeignMethod, FunctionId, Raised, Vm};
+use crate::vm::{ForeignMethod, FunctionId, Messages, Raised, Vm};
 
 /// The instruction that returns the value of a slot.
 fn return_slot(slot: u8) -> Word {
@@ -336,25 +336,87 @@ impl Vm {
 
     /// Make sure that an instruction that failed because of too little memory does not
     /// fail again for that reason. Returns where to continue to repeat it. If that is
-    /// not possible, or it failed for another reason, there is an error.
+    /// not possible, or it failed for another reason, there is an error. Then it
+    /// returns where the failed function is now.
     #[cold]
-    pub(crate) fn make_room(&mut self, failed: Frame) -> Option<Frame> {
-        let shortage = self.heap.take_shortage()?;
+    pub(crate) fn make_room(&mut self, mut failed: Frame) -> Result<Frame, Frame> {
+        let Some(shortage) = self.heap.take_shortage() else {
+            return Err(failed);
+        };
         let Frame { closure, ip, base } = failed;
-        let collected = self.collect_garbage(Some((closure, base)), true);
-        if collected.is_err() || !self.heap.is_over(shortage) {
+        // The error is set again if there still is one.
+        let _ = self.collect_garbage(Some((closure, base)), true);
+        let mut is_over = !self.heap.is_too_large() && self.heap.is_over(shortage);
+        while !is_over && self.compact(Some(&mut failed.closure)) {
+            is_over = !self.heap.is_too_large() && self.heap.is_over(shortage);
+        }
+        self.error = Value::NULL;
+        if !is_over {
+            self.host.loaded = None;
             self.error = self.messages.of(shortage);
             // Then what the failed fiber used is free, before others use the slots
             // between.
             self.heap.collect_soon();
-            return None;
+            return Err(failed);
         }
         // The last word of an instruction has the same opcode as the first.
         let size = self.program.code[ip as usize - 1].size();
-        Some(Frame {
+        Ok(Frame {
             ip: ip - size as u32,
             ..failed
         })
+    }
+
+    /// Move objects together to free memory, after a collection. `running` is the
+    /// function that runs. Returns false if that is not possible or does not help.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn compact(&mut self, running: Option<&mut Id<Closure>>) -> bool {
+        // Rust code that waits for a call knows where some objects are.
+        if self.host.is_waiting() {
+            return false;
+        }
+        // Everything is changed that refers to something.
+        self.spend_work(self.heap.size().saturating_mul(4));
+        let Self {
+            heap,
+            program,
+            functions,
+            core,
+            error,
+            messages,
+            stack,
+            frames,
+            open_upvalues,
+            fiber,
+            host,
+            ..
+        } = self;
+        let mut globals = take(&mut program.globals);
+        let is_smaller = heap.compact(program, functions, |moves| {
+            for class in core.all() {
+                moves.class(class);
+            }
+            let Messages {
+                out_of_memory,
+                stack_overflow,
+            } = messages;
+            moves.values([error, out_of_memory, stack_overflow]);
+            moves.fiber(fiber);
+            host.change(moves);
+            let frames = frames.iter_mut().map(|frame| &mut frame.closure);
+            for closure in frames.chain(running) {
+                moves.closure(closure);
+            }
+            for upvalue in open_upvalues {
+                moves.upvalue(upvalue);
+            }
+            // The slots that are not in use are null.
+            moves.values(stack);
+            moves.values(&mut globals);
+        });
+        self.program.globals = globals;
+        is_smaller
     }
 
     /// Free the names of methods that no code and no class uses.
@@ -426,7 +488,9 @@ impl Vm {
         } = self;
         let globals = take(&mut program.globals);
         heap.collect_with_code(program, functions, is_urgent, |heap| {
-            Self::mark_core(heap, core);
+            for class in core.all() {
+                heap.mark((*class).into());
+            }
             for value in [*error, messages.out_of_memory, messages.stack_overflow] {
                 heap.mark(value);
             }

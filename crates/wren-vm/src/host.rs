@@ -29,7 +29,8 @@ pub use output::{Args, IntoWren, ListMut, MapMut, Out};
 pub use value::{FromWren, Kind, List, Map, Mismatch, Value};
 
 use crate::error::{Error, StackFrame};
-use crate::heap::{Closure, Heap};
+use crate::heap::{Closure, Heap, Moves};
+use crate::modules::Loaded;
 use crate::value::{Id, Value as Raw};
 use crate::vm::Vm;
 
@@ -64,6 +65,8 @@ pub(crate) struct Host {
     /// If the error is from a call that a foreign method made, the functions that
     /// led to it there, and how many are missing in the middle.
     pub(crate) trace: (Vec<StackFrame>, usize),
+    /// What the import has loaded that runs again because there was too little memory.
+    pub(crate) loaded: Option<Loaded>,
     /// Something that is in use while garbage is collected.
     pub(crate) kept: Raw,
     #[cfg(any(feature = "budget", feature = "debugger"))]
@@ -80,6 +83,7 @@ impl Host {
             stub,
             result: Raw::NULL,
             trace: (Vec::new(), 0),
+            loaded: None,
             kept: Raw::NULL,
             #[cfg(any(feature = "budget", feature = "debugger"))]
             watch: crate::watch::Watch::default(),
@@ -94,6 +98,16 @@ impl Host {
             call.mark(heap);
         }
         self.handles.mark(heap);
+    }
+
+    /// Change what Rust code uses, if it is not [waiting](Self::is_waiting).
+    pub(crate) fn change(&mut self, moves: &Moves<'_>) {
+        moves.closure(&mut self.stub);
+        moves.values([&mut self.kept, &mut self.result]);
+        for call in &mut self.nested {
+            call.change(moves);
+        }
+        self.handles.change(moves);
     }
 
     /// The source code for a module that has only bindings.

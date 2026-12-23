@@ -1029,6 +1029,102 @@ fn instructions_that_need_much_at_once_end() {
     }
 }
 
+/// Objects that are in use can be far apart, with free memory between them that has
+/// the wrong size for other objects.
+#[test]
+fn memory_between_objects_can_be_used_for_others() {
+    let kinds = [
+        "[]",
+        "{}",
+        "1..2",
+        "\"a\" + \"b\"",
+        "Fn.new { i }",
+        "Fiber.new { i }",
+        "A.new(i)",
+        "B.new(i)",
+    ];
+    let mut script = String::from(
+        "class A {\nconstruct new(i) { _i = i }\n}
+        class B {\nconstruct new(i) { _a = _b = _c = i }\n}
+        var kept = []\n",
+    );
+    for create in kinds {
+        // Uses most of the memory, and then keeps one object of each 200.
+        write!(
+            script,
+            "Fiber.new {{
+              var l = []
+              var i = 0
+              while (true) l.add({create})
+            }}.try()
+            {{
+              var l = []
+              for (i in 1..12000) l.add({create})
+              for (i in 0...60) kept.add(l[i * 200])
+            }}\n"
+        )
+        .unwrap();
+    }
+    script += "System.print(kept.count)
+        System.print(kept[60 * 3 + 5])
+        System.print(kept[60 * 4 + 5].call())
+        System.print(kept[-1] is B)";
+    let limit = if cfg!(debug_assertions) {
+        3_000_000
+    } else {
+        2_500_000
+    };
+    let (outcomes, peak) = run(config(limit), [&script, STILL_WORKS]);
+    assert_eq!(outcomes, ["480 ab 1001 true", "1000"]);
+    // Debug builds remember all places that ever had an object.
+    if !cfg!(debug_assertions) {
+        assert!(peak <= limit + limit / 28 + EXCESS, "{peak} bytes");
+    }
+}
+
+/// With more memory, a script never does worse.
+#[test]
+fn larger_limits_are_not_worse() {
+    let mut module = String::new();
+    for i in 0..100 {
+        write!(module, "class C{i} {{\nconstruct new(a) {{ _a = [a, {{}}] }}\nfoo{i}(x) {{ x + _a.count }}\n}}\nvar v{i} = C{i}.new(\"{i}\")\n").unwrap();
+    }
+    let main = "var kept = []
+        for (i in 1..6000) {
+          var garbage = [i, \"%(i)\", i..i]
+          if (i % 300 == 0) kept.add(garbage)
+        }
+        import \"module\" for v99
+        System.print(kept.count + v99.foo99(1))";
+    let works = |limit| {
+        let module = module.clone();
+        let mut vm = Vm::new(Config {
+            load_module: Some(Box::new(move |_| Some(module.clone()))),
+            ..config(limit)
+        });
+        match vm.interpret("main", main) {
+            Ok(()) => true,
+            Err(Error::Runtime(error)) if error.message == NO_MEMORY[1..] => false,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let step = if cfg!(debug_assertions) {
+        60_000
+    } else {
+        20_000
+    };
+    let results: Vec<_> = (600_000..3_000_000).step_by(step).map(works).collect();
+    let first = results.iter().position(|&works| works).unwrap();
+    assert!(first > 0);
+    let failed: Vec<_> = (first..results.len()).filter(|&at| !results[at]).collect();
+    let limits: Vec<_> = failed.iter().map(|at| 600_000 + at * step).collect();
+    assert!(
+        limits.is_empty(),
+        "works with {}, but not {limits:?}",
+        600_000 + first * step
+    );
+}
+
 /// A script that compiles code with ever new names of methods does not use them up.
 #[test]
 fn names_of_methods_are_freed() {

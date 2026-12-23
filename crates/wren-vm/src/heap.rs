@@ -253,6 +253,17 @@ fn append<T>(items: &mut Vec<T>, item: T) -> bool {
     true
 }
 
+/// Give a vector that was much longer less memory, if there is some for the copy.
+fn trim<T>(items: &mut Vec<T>) {
+    if items.capacity() / 2 > items.len().max(4) {
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(items.len()).is_ok() {
+            smaller.append(items);
+            *items = smaller;
+        }
+    }
+}
+
 /// Which slots of a chunk are used and marked.
 #[derive(Clone, Copy, Default)]
 struct Bits {
@@ -1095,6 +1106,12 @@ impl Heap {
         Err(Raised)
     }
 
+    /// Make an instruction fail that has to run again after a collection.
+    pub(crate) fn fail_until_collected(&mut self) -> Raised {
+        let result: Result<(), Raised> = self.short_of(0);
+        result.expect_err("it always fails")
+    }
+
     /// Say that the last shortage was for the stack.
     pub(crate) fn is_for_stack(&mut self) {
         if let Some(shortage) = &mut self.shortage {
@@ -1439,6 +1456,8 @@ impl Heap {
                     while self.memory > wanted && self.$arena.remove_chunk() {
                         self.memory = self.memory.saturating_sub(Arena::<$type>::CHUNK_SIZE);
                     }
+                    trim(&mut self.$arena.chunks);
+                    trim(&mut self.$arena.bits);
                 )*
             };
         }
@@ -1459,6 +1478,10 @@ impl Heap {
         }
         if self.instances.chunks.len() < before {
             self.instances.list_empty_chunks();
+            trim(&mut self.instances.chunks);
+            trim(&mut self.instances.bits);
+            trim(&mut self.instances.strides);
+            trim(&mut self.instances.next);
         }
     }
 
@@ -1730,6 +1753,8 @@ impl Heap {
     }
 }
 
+mod compact;
+pub(crate) use compact::Moves;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]

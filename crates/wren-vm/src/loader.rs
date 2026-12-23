@@ -23,7 +23,7 @@ use wren_syntax::lexer::{Lexer, TokenType};
 use crate::bytecode::{immediate, op, Word, NO_CONSTANT};
 #[cfg(feature = "debugger")]
 use crate::debugger::{LocalName, Names};
-use crate::heap::{Class, Heap};
+use crate::heap::{Class, Heap, Moves};
 use crate::host::ForeignBody;
 use crate::modules::FindForeign;
 use crate::symbols::{Symbols, OPERATORS};
@@ -371,6 +371,18 @@ impl Function {
         let start = self.constants as usize + usize::from(self.uses_super);
         let words = program.code[start..self.end as usize].iter();
         words.map(|word| Value::from_bits(word.0))
+    }
+
+    /// Change the references to objects that were moved.
+    pub(crate) fn change(&mut self, program: &mut Program, moves: &Moves<'_>) {
+        if let Some(superclass) = &mut self.superclass {
+            moves.class(superclass);
+        }
+        for word in &mut program.code[self.constants as usize..self.end as usize] {
+            let mut constant = Value::from_bits(word.0);
+            moves.value(&mut constant);
+            word.0 = constant.to_bits();
+        }
     }
 
     /// The numbers of the methods that its code calls or defines.

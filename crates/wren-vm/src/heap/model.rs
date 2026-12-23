@@ -440,6 +440,22 @@ impl Model {
         });
     }
 
+    /// Move objects. This has to follow a collection.
+    fn compact(&mut self) {
+        let mut program = Program::default();
+        let objects = &mut self.objects;
+        let before = self.heap.memory;
+        let is_smaller = self.heap.compact(&mut program, &mut [], |moves| {
+            for object in objects.values_mut() {
+                match &mut object.reference {
+                    Reference::Value(value) => moves.value(value),
+                    Reference::Upvalue(id) => moves.upvalue(id),
+                }
+            }
+        });
+        assert_eq!(is_smaller, self.heap.memory < before);
+    }
+
     /// Compare the contents of all objects, and the size of the heap.
     fn check(&self) {
         let heap = &self.heap;
@@ -566,6 +582,10 @@ impl Model {
                 _ => {
                     self.collect();
                     self.check();
+                    if self.random.below(2) == 0 {
+                        self.compact();
+                        self.check();
+                    }
                     // Drop many roots at times, so that the heap also shrinks.
                     if self.random.below(4) == 0 {
                         let kept = self.random.below(20);

@@ -78,8 +78,8 @@ impl Vm {
         result.map_err(|Raised| Error::Runtime(self.take_message()))
     }
 
-    /// Collect garbage before source code is loaded, if there is too much. `running` is
-    /// as for [`Self::collect_garbage`].
+    /// Collect garbage before Rust code loads source code, if there is too much.
+    /// `running` is as for [`Self::collect_garbage`].
     pub(crate) fn make_room_for(
         &mut self,
         source: &str,
@@ -89,14 +89,19 @@ impl Vm {
         if is_ready && self.check_source(source, 0).is_ok() {
             return Ok(());
         }
-        self.error = Value::NULL;
-        self.heap.take_shortage();
-        self.collect_garbage(running, true)?;
-        let result = self.check_source(source, 0);
-        if let Some(shortage) = self.heap.take_shortage() {
-            self.error = self.messages.of(shortage);
+        let _ = self.collect_garbage(running, true);
+        loop {
+            self.error = Value::NULL;
+            self.heap.take_shortage();
+            if !self.heap.is_too_large() && self.check_source(source, 0).is_ok() {
+                return Ok(());
+            }
+            if !self.compact(None) {
+                self.heap.take_shortage();
+                self.error = self.messages.out_of_memory;
+                return Err(Raised);
+            }
         }
-        result
     }
 
     /// The error that stopped the interpreter. Leaves the VM ready to run again.
@@ -326,12 +331,14 @@ pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
             let Err(failed) = watch::execute(vm, next) else {
                 return Ok(());
             };
-            if let Some(again) = vm.make_room(failed) {
-                vm.repeat();
-                next = again;
-                continue;
+            match vm.make_room(failed) {
+                Ok(again) => {
+                    vm.repeat();
+                    next = again;
+                    continue;
+                }
+                Err(failed) => vm.failed = Some(failed),
             }
-            vm.failed = Some(failed);
         }
         vm.debug_error();
         let mut stack = take(&mut vm.stack);

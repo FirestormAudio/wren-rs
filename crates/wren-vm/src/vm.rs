@@ -85,12 +85,11 @@ pub struct Config {
     /// - what the allocator needs for itself, and the memory of the functions in this
     ///   configuration, which include the source code that they return.
     ///
-    /// Memory can also be unavailable because it is split into parts that are too
-    /// small, as objects are never moved. So a script that needs almost all of it can
-    /// fail with a limit that is larger than one that it works with. To make this rare,
-    /// garbage is collected at the latest when half of what was free after the last
-    /// time is in use, whatever the other settings say. A script also fails if less than
-    /// 1/64 of the limit is free after a collection.
+    /// Garbage is collected at the latest when half of what was free after the last time
+    /// is in use, whatever the other settings say. If a script still needs more memory
+    /// than there is, objects are moved together, so that the memory between them can
+    /// be used. That is slow, and not possible during a call from a foreign method. A
+    /// script fails if less than 1/64 of the limit is free afterwards.
     ///
     /// If the allocator has no memory for something large, that is the same error.
     pub max_heap_size: usize,
@@ -636,26 +635,26 @@ impl Vm {
             None => String::from("[error object]"),
         }
     }
+}
 
-    /// Mark the built-in classes.
-    pub(crate) fn mark_core(heap: &mut Heap, core: &CoreClasses) {
-        for class in [
-            core.object,
-            core.class,
-            core.object_metaclass,
-            core.bool,
-            core.fiber,
-            core.function,
-            core.list,
-            core.map,
-            core.null,
-            core.num,
-            core.range,
-            core.string,
-            core.system,
-        ] {
-            heap.mark(class.into());
-        }
+impl CoreClasses {
+    /// All of them.
+    pub(crate) fn all(&mut self) -> [&mut Id<Class>; 13] {
+        [
+            &mut self.object,
+            &mut self.class,
+            &mut self.object_metaclass,
+            &mut self.bool,
+            &mut self.fiber,
+            &mut self.function,
+            &mut self.list,
+            &mut self.map,
+            &mut self.null,
+            &mut self.num,
+            &mut self.range,
+            &mut self.string,
+            &mut self.system,
+        ]
     }
 }
 

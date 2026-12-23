@@ -7,7 +7,6 @@ mod random;
 
 use alloc::borrow::Cow;
 use alloc::format;
-#[cfg(feature = "meta")]
 use alloc::string::String;
 #[cfg(feature = "meta")]
 use core::str::Utf8Chunk;
@@ -39,6 +38,13 @@ const BUILT_IN: &[BuiltIn] = &[
     random::MODULE,
 ];
 
+/// The source code of a module that is about to run.
+pub(crate) struct Loaded {
+    name: String,
+    source: Cow<'static, str>,
+    find_foreign: Option<FindForeign>,
+}
+
 impl Vm {
     /// Import the module that is named by the string in a stack slot. If it has to
     /// run first, returns its closure, which is then also in the slot, and where the
@@ -49,8 +55,58 @@ impl Vm {
         base: u32,
         slot: usize,
     ) -> Result<Option<(Id<Closure>, u32)>, Raised> {
+        // If there was too little memory for the source code, the instruction runs again.
+        let (loaded, is_repeated) = match self.host.loaded.take() {
+            Some(loaded) => (loaded, true),
+            None => match self.find_import(importer, slot)? {
+                Some(loaded) => (loaded, false),
+                None => return Ok(None),
+            },
+        };
+        if self.heap.should_collect() {
+            // If there is too much, the next check fails.
+            let _ = self.collect_garbage(Some((importer, base)), false);
+            self.error = Value::NULL;
+        }
+        if self.heap.is_too_large() || self.check_source(&loaded.source, 0).is_err() {
+            if is_repeated {
+                self.heap.take_shortage();
+                self.error = self.messages.out_of_memory;
+                return Err(Raised);
+            }
+            self.host.loaded = Some(loaded);
+            return Err(self.heap.fail_until_collected());
+        }
+        let Loaded {
+            name,
+            source,
+            find_foreign,
+        } = loaded;
+        let module = self.module(Some(&name));
+        self.program.modules[module].find_foreign = find_foreign;
+        let function = match self.load(module, &source, false) {
+            Ok(function) => function,
+            Err(LoadError::Compile(error)) => {
+                (self.config.compile_error)(&error);
+                return self.raise(&format!("Could not compile module '{name}'."));
+            }
+            Err(LoadError::OutOfMemory) => return self.raise("Out of memory."),
+        };
+        let closure = self.heap.new_closure(Closure {
+            function,
+            ..Closure::default()
+        });
+        self.stack[slot] = closure.into();
+        Ok(Some((closure, self.functions[function.0 as usize].start)))
+    }
+
+    /// Load the source code of a module, unless it was imported before.
+    fn find_import(
+        &mut self,
+        importer: Id<Closure>,
+        slot: usize,
+    ) -> Result<Option<Loaded>, Raised> {
         let name = self.text(self.stack[slot]);
-        let running = Some((importer, base));
         let importer = self.module_of(importer);
         let importer = self.program.modules[importer].name.clone();
         let importer = importer.unwrap_or_default();
@@ -81,24 +137,11 @@ impl Vm {
                 None => return self.raise(&format!("Could not load module '{name}'.")),
             },
         };
-        // The instruction can't run again, as that would load the source again.
-        self.make_room_for(&source, running)?;
-        let module = self.module(Some(&name));
-        self.program.modules[module].find_foreign = find_foreign;
-        let function = match self.load(module, &source, false) {
-            Ok(function) => function,
-            Err(LoadError::Compile(error)) => {
-                (self.config.compile_error)(&error);
-                return self.raise(&format!("Could not compile module '{name}'."));
-            }
-            Err(LoadError::OutOfMemory) => return self.raise("Out of memory."),
-        };
-        let closure = self.heap.new_closure(Closure {
-            function,
-            ..Closure::default()
-        });
-        self.stack[slot] = closure.into();
-        Ok(Some((closure, self.functions[function.0 as usize].start)))
+        Ok(Some(Loaded {
+            name,
+            source,
+            find_foreign,
+        }))
     }
 
     /// A variable of the module that was imported last.
