@@ -195,6 +195,14 @@ int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length)
                                 signature, (size_t)length);
 }
 
+bool shimHasMethodSymbol(WrenVM* vm, const char* signature, size_t length)
+{
+    // Finding a symbol takes long.
+    if (vm->methodNames.count <= MAX_METHODS) return true;
+    int symbol = wrenSymbolTableFind(&vm->methodNames, signature, length);
+    return symbol != -1 && symbol <= MAX_METHODS;
+}
+
 // ── Execution ──────────────────────────────────────────────────────────
 
 WrenHandle* shimMakeClosureHandle(WrenVM* vm, ObjFn* fn)

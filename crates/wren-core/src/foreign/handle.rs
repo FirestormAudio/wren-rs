@@ -128,6 +128,9 @@ impl Handle {
             return Err(message.into());
         }
         let method = vm.make_call_handle(signature);
+        if method.is_null() {
+            return Err("There are too many different methods.".into());
+        }
         // SAFETY: the handle was just created, and is not used again.
         unsafe {
             let result = self.call_method(vm, method, args);

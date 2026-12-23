@@ -289,6 +289,8 @@ extern "C" {
         length: c_int,
     ) -> c_int;
 
+    pub fn shimHasMethodSymbol(vm: *mut WrenVM, signature: *const c_char, length: usize) -> bool;
+
     pub fn shimMakeClosureHandle(vm: *mut WrenVM, func: *mut ObjFn) -> *mut WrenHandle;
 
     pub fn shimRunClosure(vm: *mut WrenVM, func: *mut ObjFn) -> WrenInterpretResult;

@@ -595,3 +595,31 @@ fn call_handles_need_the_signature_of_a_method() {
         unsafe { vm.release_handle(handle) };
     }
 }
+
+/// Instructions refer to methods with 16 bits.
+#[test]
+fn there_are_at_most_65536_methods() {
+    let mut vm = CWrenVm::new(|_| {});
+    let script = "class A {\n construct new() {}\n last { 1 }\n}\nvar a = A.new()";
+    vm.interpret("main", script).unwrap();
+    let object = variable(&mut vm, "a");
+    let mut call = |name: &str| {
+        let result = object.invoke(&mut vm, name, ());
+        result.map(|_| ()).unwrap_err().to_string()
+    };
+    let limit = (0..=65536).find(|index| {
+        let name = format!("m{index}");
+        let error = call(&name);
+        assert!(
+            error.contains(&name) || error.contains("too many"),
+            "{error}"
+        );
+        error.contains("too many")
+    });
+    assert!(limit.is_some());
+    assert!(call("m0").contains("does not implement 'm0'"));
+    assert!(vm.make_call_handle("another").is_null());
+    object.invoke(&mut vm, "last", ()).unwrap();
+    assert!(vm.interpret("main", "a.another").is_err());
+    vm.interpret("main", "a.last").unwrap();
+}

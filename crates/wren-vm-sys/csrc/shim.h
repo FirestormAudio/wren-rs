@@ -74,6 +74,10 @@ int shimModuleVariableCount(ObjModule* module);
 // Intern a method signature in vm->methodNames. Returns its symbol index.
 int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length);
 
+// Whether instructions can refer to the method, which wrenMakeCallHandle()
+// requires. They only have 16 bits for it.
+bool shimHasMethodSymbol(WrenVM* vm, const char* signature, size_t length);
+
 // ── Execution ──────────────────────────────────────────────────────────
 
 // Create a WrenHandle* wrapping an ObjClosure for the given ObjFn.

@@ -578,13 +578,19 @@ pub trait WrenSlotApi: RawVm {
     ///
     /// Release it with [`release_handle`](WrenSlotApi::release_handle). Returns
     /// null if `signature` is not one that a method can have, or has more than 16
-    /// parameters.
+    /// parameters, or if there are already 65536 methods with other signatures.
     fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
-        match CString::new(signature) {
-            Ok(text) if is_signature(signature) && parameter_count(signature) <= 16 => unsafe {
-                ffi::wrenMakeCallHandle(self.raw_vm(), text.as_ptr())
-            },
-            _ => std::ptr::null_mut(),
+        if !is_signature(signature) || parameter_count(signature) > 16 {
+            return std::ptr::null_mut();
+        }
+        let (vm, text) = (self.raw_vm(), format!("{signature}\0"));
+        // SAFETY: the text is NUL-terminated.
+        unsafe {
+            if ffi::shimHasMethodSymbol(vm, text.as_ptr().cast(), signature.len()) {
+                ffi::wrenMakeCallHandle(vm, text.as_ptr().cast())
+            } else {
+                std::ptr::null_mut()
+            }
         }
     }
 
