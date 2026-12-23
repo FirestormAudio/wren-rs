@@ -790,6 +790,7 @@ fn methods_are_limited_for_large_values() {
         "Meta.eval(\"import \\\"%(text)\\\"\")",
         "Meta.eval(\"class A%(text) is Num {}\")",
         "Meta.eval(\"class B%(text) {}\")",
+        "Meta.eval(\"class C%(text) { construct new() {} }\nC%(text).new().toString\")",
         "Meta.eval(\"class C%(text) {}\nC%(text).foo\")",
         "Fiber.new { Fiber.abort(bad) }.try()",
         "list.join(text[0..5])",

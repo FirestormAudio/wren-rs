@@ -11,7 +11,9 @@ use wren_compiler::CompileError;
 
 use crate::builtins;
 use crate::fibers::Fiber;
-use crate::heap::{Class, Closure, Foreign, Heap, Instance, Limits, Method, Shortage, Upvalue};
+use crate::heap::{
+    Class, Closure, Foreign, Heap, Instance, Limits, Method, Shortage, Str, Upvalue,
+};
 use crate::host::{Bindings, Host};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
@@ -380,9 +382,7 @@ impl Vm {
         superclass: Id<Class>,
         num_fields: u8,
     ) -> Result<Id<Class>, Raised> {
-        let mut metaclass_name = self.bytes(name).unwrap_or_default().to_vec();
-        metaclass_name.extend_from_slice(b" metaclass");
-        let metaclass_name = self.heap.try_string(&metaclass_name)?;
+        let metaclass_name = self.string_with(b"", name, b" metaclass")?;
         // Metaclasses inherit from Class, not from each other.
         let metaclass = self.inherit(metaclass_name, self.core.class, self.core.class, 0)?;
         self.inherit(name, superclass, metaclass, num_fields)
@@ -576,6 +576,23 @@ impl Vm {
     /// A string value.
     pub(crate) fn string(&mut self, text: &str) -> Value {
         self.heap.string(text.as_bytes())
+    }
+
+    /// A string with something before and after it.
+    pub(crate) fn string_with(
+        &mut self,
+        prefix: &[u8],
+        string: Value,
+        suffix: &[u8],
+    ) -> Result<Value, Raised> {
+        let len = self.bytes(string).map_or(0, <[u8]>::len);
+        let len = prefix.len() + len + suffix.len();
+        self.spend_work(len);
+        let mut sum = self.heap.with_capacity(len)?;
+        for part in [prefix, self.bytes(string).unwrap_or_default(), suffix] {
+            sum.extend_from_slice(part);
+        }
+        Ok(self.heap.try_new_str(Str::new(sum.into()))?.into())
     }
 
     /// The text of a string, for showing it to the user.
