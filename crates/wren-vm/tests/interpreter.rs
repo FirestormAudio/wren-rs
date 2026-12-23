@@ -522,22 +522,6 @@ fn missing_methods_are_errors() {
 }
 
 #[test]
-fn what_is_not_supported_is_an_error() {
-    assert_eq!(
-        fail("class A {\nforeign foo(a)\n}").message,
-        "Could not find foreign method 'foo(_)' for class A in module 'main'."
-    );
-    assert_eq!(
-        fail("import \"a\"").message,
-        "Imports are not supported yet."
-    );
-    assert_eq!(
-        fail("foreign class A {}").message,
-        "Foreign classes are not supported yet."
-    );
-}
-
-#[test]
 fn errors_have_a_stack_trace_without_built_in_methods() {
     let source = "class A {
   static run(list) {
@@ -821,5 +805,23 @@ fn classes_have_their_runtime_attributes() {
          methods:{foo(_): {null: {m: [null]}}, static bar: {g: {z: [1]}}} \
          attributes:null methods:{foo: {null: {m: [null]}}} \
          null"
+    );
+}
+
+#[test]
+fn instances_of_metaclasses_are_not_classes() {
+    for getter in ["name", "supertype", "toString", "attributes"] {
+        let source = format!(
+            "var T = Num.type
+            class Foo is T {{
+              construct new() {{}}
+            }}
+            Foo.new().{getter}"
+        );
+        assert_eq!(fail(&source).message, "Receiver must be a class.");
+    }
+    assert_eq!(
+        run("var T = List.type\nclass A is T {}\nSystem.print(A.name)"),
+        "A"
     );
 }

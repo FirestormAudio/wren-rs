@@ -1,4 +1,4 @@
-//! Random programs without fibers and imports.
+//! Random programs without fibers.
 //!
 //! An error ends a program, so most expressions have the type that is needed.
 //! The programs only loop over what is short, and keep their variables small, so
@@ -15,6 +15,8 @@ pub struct Programs {
 }
 
 const DECLARATIONS: &str = "
+import \"random\" for Random
+import \"meta\" for Meta
 class Shape {
   construct new(size) {
     _size = size
@@ -67,6 +69,7 @@ var p = Shape.new(3)
 var q = Square.new(2)
 var f = Fn.new {|x| x }
 var x = null
+var r = Random.new([1, 2])
 ";
 
 impl Programs {
@@ -211,7 +214,7 @@ impl Programs {
 
     fn statement(&mut self, depth: usize) -> String {
         let simple = depth == 0;
-        match self.below(if simple { 13 } else { 21 }) {
+        match self.below(if simple { 13 } else { 23 }) {
             0..=2 => format!("System.print({})\n", self.any(3)),
             3 => format!("{} = {}\n", self.pick(&["n", "m"]), self.number(2)),
             4 => {
@@ -300,6 +303,18 @@ impl Programs {
                 ]);
                 format!("System.print(Shape.{method})\n")
             }
+            20 => {
+                // C libraries differ in what a single number gives.
+                let seed = format!("[{}, {}]", self.number(1), self.number(1));
+                self.pick(&["r = Random.new(SEED)\n", "r.shuffle(l)\n"])
+                    .replace("SEED", &seed)
+            }
+            21 => {
+                // Fails if the code uses local variables.
+                let code = self.statement(depth - 1).replace('\\', "\\\\");
+                let code = code.replace('"', "\\\"").replace('%', "\\%");
+                format!("Meta.eval(\"{code}\")\n")
+            }
             _ => self.block(depth - 1) + "\n",
         }
     }
@@ -370,7 +385,7 @@ impl Programs {
     }
 
     fn any(&mut self, depth: usize) -> String {
-        match self.below(13) {
+        match self.below(14) {
             0..=2 => self.number(depth),
             3..=4 => self.string(depth),
             5 => self.boolean(depth),
@@ -389,6 +404,17 @@ impl Programs {
                     2 => format!("({map}).containsKey({})", self.key()),
                     _ => format!("({map}).count"),
                 }
+            }
+            12 => {
+                let method = self.pick(&[
+                    "int()",
+                    "float()",
+                    "int(n)",
+                    "float(m, 9)",
+                    "sample(l)",
+                    "sample(l, 2)",
+                ]);
+                format!("r.{method}")
             }
             _ => {
                 let f = self.callee();

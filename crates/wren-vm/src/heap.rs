@@ -10,12 +10,13 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::cell::Cell;
 use core::ffi::c_char;
 use core::marker::PhantomData;
 
 use crate::value::{Id, Kind, Value};
-use crate::vm::{FunctionId, Primitive, Stats};
+use crate::vm::{ForeignMethod, FunctionId, Primitive, Stats};
 
 /// Marker type for instances, which are stored as plain words.
 pub(crate) enum Instance {}
@@ -113,6 +114,22 @@ pub(crate) enum Method {
     SetField(u8),
 }
 
+/// An object of a foreign class.
+pub(crate) struct Foreign {
+    /// Only `None` in free slots.
+    pub(crate) class: Option<Id<Class>>,
+    pub(crate) data: Box<dyn Any>,
+}
+
+impl Default for Foreign {
+    fn default() -> Self {
+        Self {
+            class: None,
+            data: Box::new(()),
+        }
+    }
+}
+
 pub(crate) struct Class {
     /// A string.
     pub(crate) name: Value,
@@ -124,6 +141,8 @@ pub(crate) struct Class {
     /// Indexed by symbol. Includes the inherited ones.
     pub(crate) methods: Vec<Method>,
     pub(crate) attributes: Value,
+    /// For a foreign class, what creates its objects.
+    pub(crate) allocate: Option<ForeignMethod>,
 }
 
 impl Default for Class {
@@ -135,6 +154,7 @@ impl Default for Class {
             num_fields: 0,
             methods: Vec::new(),
             attributes: Value::NULL,
+            allocate: None,
         }
     }
 }
@@ -168,6 +188,11 @@ impl Extra for Closure {
     }
 }
 impl Extra for Upvalue {}
+impl Extra for Foreign {
+    fn extra(&self) -> usize {
+        size_of_val(&*self.data)
+    }
+}
 impl Extra for Class {
     fn extra(&self) -> usize {
         self.methods.capacity() * size_of::<Method>()
@@ -595,6 +620,7 @@ pub(crate) struct Heap {
     closures: Arena<Closure>,
     upvalues: Arena<Upvalue>,
     classes: Arena<Class>,
+    foreigns: Arena<Foreign>,
     /// Marked objects whose references are not marked yet.
     gray: Vec<Value>,
     /// Bytes in use by objects.
@@ -647,6 +673,7 @@ impl Heap {
             closures: Arena::new(),
             upvalues: Arena::new(),
             classes: Arena::new(),
+            foreigns: Arena::new(),
             gray: Vec::new(),
             size: 0,
             peak: 0,
@@ -667,6 +694,7 @@ impl Heap {
         closures: Closure, new_closure, closure, closure_mut;
         upvalues: Upvalue, new_upvalue, upvalue, upvalue_mut;
         classes: Class, new_class, class, class_mut;
+        foreigns: Foreign, new_foreign, foreign, foreign_mut;
     }
 
     /// A string value with these bytes, which don't have to be valid UTF-8.
@@ -764,7 +792,8 @@ impl Heap {
             + self.ranges.sweep()
             + self.closures.sweep()
             + self.upvalues.sweep()
-            + self.classes.sweep();
+            + self.classes.sweep()
+            + self.foreigns.sweep();
         self.size = self.size.saturating_sub(freed);
         let growth = (self.size / 100).saturating_mul(self.limits.growth);
         self.threshold = self
@@ -800,6 +829,7 @@ impl Heap {
             Kind::Class => mark!(classes),
             Kind::String => mark!(strings),
             Kind::Range => mark!(ranges),
+            Kind::Foreign => mark!(foreigns),
             Kind::Map => mark!(maps),
             Kind::Fiber => false,
         };
@@ -862,6 +892,10 @@ impl Heap {
                 }
             }
             *self.class_mut(id) = class;
+        } else if let Some(id) = value.as_object::<Foreign>() {
+            if let Some(class) = self.foreign(id).class {
+                self.mark(class.into());
+            }
         }
     }
 }
@@ -913,6 +947,33 @@ mod tests {
         assert_eq!(value, Value::NULL);
         heap.collect(|_| ());
         assert_eq!(heap.size(), 0);
+    }
+
+    #[test]
+    fn foreign_objects_are_dropped_and_keep_their_class() {
+        use alloc::rc::Rc;
+
+        let mut heap = heap();
+        let size = heap.size();
+        let name = heap.string(b"Foreign");
+        let class = heap.new_class(Class {
+            name,
+            ..Class::default()
+        });
+        let data = Rc::new(());
+        let [kept, _] = [(); 2].map(|()| {
+            heap.new_foreign(Foreign {
+                class: Some(class),
+                data: Box::new((data.clone(), [0u8; 1000])),
+            })
+        });
+        assert!(heap.size() > size + 2000);
+        heap.collect(|heap| heap.mark(kept.into()));
+        assert_eq!(Rc::strong_count(&data), 2);
+        assert_eq!(heap.str(name.as_object().unwrap()).bytes[..], *b"Foreign");
+        assert_eq!(heap.class(class).name, name);
+        heap.collect(|_| ());
+        assert_eq!((Rc::strong_count(&data), heap.size()), (1, 0));
     }
 
     #[test]

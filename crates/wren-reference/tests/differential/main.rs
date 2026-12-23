@@ -1,6 +1,7 @@
 //! Runs the same scripts with upstream Wren, with wren-core, which has its own
 //! compiler, and with wren-vm, and expects the same behavior.
 
+mod modules;
 mod programs;
 
 use std::cell::RefCell;
@@ -21,7 +22,7 @@ struct Outcome {
     /// Printed text, followed by the message of an uncaught runtime error.
     output: String,
     compiles: bool,
-    /// The function of each call that led to a runtime error. The lines are left
+    /// The module and function of each call that led to a runtime error. The lines are left
     /// out, because our compiler chooses another one for a call with several.
     trace: Vec<String>,
 }
@@ -61,13 +62,29 @@ fn upstream(source: &str) -> Option<Outcome> {
     if output.starts_with("compile error") {
         return Some(Outcome::compile_error());
     }
+    // One mistake can cause several errors, and the compilers differ in how many.
+    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
+    lines.dedup_by(|b, a| [a, b].iter().all(|line| line.starts_with("compile error")));
+    let output = lines.concat();
     // The error itself comes before the calls, and has no module.
     let errors = String::from_utf8_lossy(&result.stderr);
+    let mut initializer = "";
     let calls = errors.lines().filter_map(|line| {
-        let (_, function) = line.strip_prefix("[main line ")?.split_once("] ")?;
+        let (place, function) = line.strip_prefix('[')?.split_once("] ")?;
+        let (module, _) = place.split_once(" line ")?;
+        if module == "?" || function.starts_with("Error") {
+            return None;
+        }
         // Our compiler names all of these the same.
         let is_block = function.ends_with(" block argument");
-        Some(if is_block { "<block>" } else { function }.to_string())
+        let function = match function {
+            _ if is_block => "<block>",
+            // The function that creates the object, and then calls the initializer.
+            "" => initializer,
+            _ => function,
+        };
+        initializer = function.strip_prefix("init ").unwrap_or_default();
+        Some(format!("{module} {function}"))
     });
     Some(Outcome {
         output,
@@ -88,7 +105,7 @@ fn wren_core(source: &str) -> Outcome {
         Err(WrenError::Runtime(error)) => {
             writeln!(output, "runtime error: {}", error.message).unwrap();
             let calls = error.trace.iter();
-            trace.extend(calls.map(|call| call.function.clone()));
+            trace.extend(calls.map(|call| format!("{} {}", call.module, call.function)));
         }
         Err(_) => return Outcome::compile_error(),
     }
@@ -114,9 +131,23 @@ fn wren_vm(source: &str) -> Outcome {
 
 fn run_wren_vm(source: &str) -> Outcome {
     let output = Rc::new(RefCell::new(Vec::new()));
-    let out = output.clone();
+    let (out, errors) = (output.clone(), output.clone());
+    let mut parts = source.split('\x01');
+    let source = parts.next().unwrap();
+    let modules: Vec<_> = parts
+        .filter_map(|part| part.split_once('\n'))
+        .map(|(name, source)| (name.to_string(), source.to_string()))
+        .collect();
     let mut vm = wren_vm::Vm::new(wren_vm::Config {
         write: Box::new(move |text| out.borrow_mut().extend_from_slice(text)),
+        load_module: Box::new(move |name| {
+            let found = modules.iter().find(|module| module.0 == name);
+            found.map(|module| module.1.clone())
+        }),
+        compile_error: Box::new(move |error| {
+            let line = error.line(&error.diagnostics[0]);
+            writeln!(errors.borrow_mut(), "compile error in line {line}").unwrap();
+        }),
         // Collect often, to find objects that are collected too early.
         initial_heap_size: 0,
         min_heap_size: 1 << 16,
@@ -132,7 +163,7 @@ fn run_wren_vm(source: &str) -> Outcome {
         Err(wren_vm::Error::Runtime(error)) => {
             writeln!(output, "runtime error: {}", error.message).unwrap();
             let calls = error.trace.iter();
-            trace.extend(calls.map(|call| call.function.clone()));
+            trace.extend(calls.map(|call| format!("{} {}", call.module, call.function)));
         }
         Err(wren_vm::Error::Compile(_)) => return Outcome::compile_error(),
     }
@@ -353,12 +384,20 @@ fn random_programs_behave_the_same() {
     }
 }
 
-/// Compares programs that don't need fibers and imports.
+/// Compares programs that don't need fibers.
 ///
 /// This takes a few seconds. To compare more programs, set
 /// `DIFFERENTIAL_SECONDS` to the time to spend. `prepare` can change each part of a
 /// program first.
 fn compare_simple_programs(run: Run, prepare: fn(String) -> String) {
+    compare_programs(run, |seed| {
+        let parts = Programs::new(seed).program().into_iter();
+        parts.map(prepare).collect()
+    });
+}
+
+/// Compares the programs that `generate` returns the parts of.
+fn compare_programs(run: Run, generate: impl Fn(u64) -> Vec<String>) {
     let seconds = std::env::var("DIFFERENTIAL_SECONDS").ok();
     let seconds = seconds.map(|seconds| seconds.parse().expect("not a number of seconds"));
     let (count, seconds) = seconds.map_or((400, 20), |seconds| (u64::MAX, seconds));
@@ -369,8 +408,7 @@ fn compare_simple_programs(run: Run, prepare: fn(String) -> String) {
         if start.elapsed() > Duration::from_secs(seconds) || differences.len() == 5 {
             break;
         }
-        let parts = Programs::new(seed).program().into_iter();
-        let difference = compare_parts(run, parts.map(prepare).collect());
+        let difference = compare_parts(run, generate(seed));
         differences.extend(difference.map(|difference| format!("seed {seed}\n{difference}")));
         compared += 1;
     }
@@ -395,24 +433,17 @@ fn simple_random_programs_behave_the_same_in_wren_vm() {
 
 #[test]
 fn maps_behave_the_same_in_wren_vm() {
-    let seconds = std::env::var("DIFFERENTIAL_SECONDS").ok();
-    let seconds = seconds.map(|seconds| seconds.parse().expect("not a number of seconds"));
-    let (count, seconds) = seconds.map_or((100, 20), |seconds| (u64::MAX, seconds));
-    let start = Instant::now();
-    let seeds = (1..=count).take_while(|_| start.elapsed() < Duration::from_secs(seconds));
-    let mut compared = 0;
-    for seed in seeds {
-        if let Some(difference) = compare_parts(wren_vm, Programs::new(seed).map_program()) {
-            panic!("seed {seed}\n{difference}");
-        }
-        compared += 1;
-    }
-    println!("compared {compared} programs");
+    compare_programs(wren_vm, |seed| Programs::new(seed).map_program());
+}
+
+#[test]
+fn random_modules_behave_the_same_in_wren_vm() {
+    compare_programs(wren_vm, modules::program);
 }
 
 /// Whether wren-vm has everything that a script uses.
 fn is_simple(source: &str) -> bool {
-    let missing = ["Fiber.new", "import"];
+    let missing = ["Fiber.new"];
     !missing.iter().any(|feature| source.contains(feature))
 }
 

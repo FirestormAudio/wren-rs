@@ -26,9 +26,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use libtest_mimic::{Arguments, Failed, Trial};
-use wren_syntax::{
-    parse, visitor, ClassDecl, Expr, ExprKind, ImportStmt, MethodDef, SyntaxVisitor,
-};
+use wren_syntax::{modules, parse, visitor, ClassDecl, Expr, ExprKind, MethodDef, SyntaxVisitor};
 use wren_vm::{Config, Error, Vm};
 
 /// The parts of the test directories that this runs.
@@ -164,14 +162,6 @@ fn missing_feature(source: &str) -> Option<&'static str> {
             visitor::walk_expr(self, expr);
         }
 
-        fn visit_import(&mut self, import: &ImportStmt) {
-            self.add(match import.module_name.as_str() {
-                "meta" => "meta",
-                "random" => "random",
-                _ => "imports",
-            });
-        }
-
         fn visit_class(&mut self, class: &ClassDecl) {
             if class.is_foreign {
                 self.add("foreign classes");
@@ -195,6 +185,8 @@ fn missing_feature(source: &str) -> Option<&'static str> {
 struct Test {
     name: String,
     source: Arc<str>,
+    /// The directory that the name is relative to.
+    root: PathBuf,
     is_skipped: bool,
     expected: Expected,
 }
@@ -291,8 +283,10 @@ impl Test {
         if source.contains("// nontest") {
             return None;
         }
+        let depth = Path::new(&name).components().count();
         Some(Self {
             name,
+            root: path.ancestors().nth(depth)?.into(),
             is_skipped: source.contains("// skip:"),
             expected: Expected::new(&source),
             source,
@@ -316,10 +310,10 @@ impl Test {
     /// Run the test in a thread, which is left behind if it takes too long.
     fn run(&self) -> Result<(), String> {
         let (sender, receiver) = mpsc::channel();
-        let source = self.source.clone();
+        let (source, root) = (self.source.clone(), self.root.clone());
         let module = format!("./{}", self.name.trim_end_matches(".wren"));
         std::thread::spawn(move || {
-            let outcome = std::panic::catch_unwind(|| interpret(&module, &source));
+            let outcome = std::panic::catch_unwind(|| interpret(&module, &source, root));
             let outcome = outcome.map_err(|_| PANIC.take());
             // Nobody listens after the timeout.
             drop(sender.send(outcome));
@@ -333,11 +327,22 @@ impl Test {
 }
 
 /// What a script prints, and how it ends.
-fn interpret(module: &str, source: &str) -> (String, Result<(), Error>) {
+fn interpret(module: &str, source: &str, root: PathBuf) -> (String, Result<(), Error>) {
     let output = Rc::new(RefCell::new(Vec::new()));
     let written = output.clone();
     let mut vm = Vm::new(Config {
         write: Box::new(move |text| written.borrow_mut().extend_from_slice(text)),
+        // Errors mention other names as they are in the import.
+        resolve_module: Box::new(|importer, name| {
+            Some(if modules::is_relative(name) {
+                modules::resolve_import(importer, importer, name)
+            } else {
+                name.into()
+            })
+        }),
+        load_module: Box::new(move |name| {
+            std::fs::read_to_string(root.join(modules::module_file(name))).ok()
+        }),
         // A script that never stops should not use up all memory before the timeout.
         max_heap_size: 1 << 30,
         ..Config::default()

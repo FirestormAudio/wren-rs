@@ -287,7 +287,7 @@ mod tests {
     use alloc::vec::Vec;
 
     use crate::builtins::call;
-    use crate::heap::{Entry, List, Range};
+    use crate::heap::{Entry, Foreign, List, Range};
     use crate::value::Value;
     use crate::vm::{Config, Vm};
 
@@ -391,7 +391,8 @@ mod tests {
         let map = with_count(&mut vm, 1);
         let list = vm.heap.new_list(List::default()).into();
         let instance = vm.heap.new_instance(vm.core.object, 0).into();
-        for key in [list, instance, map] {
+        let foreign = vm.heap.new_foreign(Foreign::default()).into();
+        for key in [list, instance, map, foreign] {
             for signature in [
                 "[_]",
                 "[_]=(_)",
