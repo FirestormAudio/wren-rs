@@ -301,7 +301,7 @@ impl<'src> Compiler<'src> {
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> Result<CompiledUnit, CompileError> {
-        let parsed = parse_with_limits(source, limits());
+        let parsed = parse_with_limits(source, limits(vm));
         // Warnings alone don't stop the compilation.
         if parsed
             .diagnostics
@@ -328,7 +328,7 @@ impl<'src> Compiler<'src> {
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> Result<CompiledUnit, CompileError> {
-        let expr = parse_expression_with_limits(source, limits())
+        let expr = parse_expression_with_limits(source, limits(vm))
             .map_err(|d| compile_error(vm, source, d))?;
 
         let mut compiler = Compiler::new(vm, source);
@@ -365,10 +365,10 @@ impl<'src> Compiler<'src> {
 }
 
 /// Generating code takes no stack for operators in a row.
-fn limits() -> Limits {
+fn limits(vm: &dyn CompilationContext) -> Limits {
     Limits {
+        nesting: vm.max_nesting(),
         count_chains: false,
-        ..Limits::default()
     }
 }
 

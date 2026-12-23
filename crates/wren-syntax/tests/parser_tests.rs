@@ -1313,7 +1313,7 @@ fn long_but_reasonable_code_is_not_too_deep() {
     let sources = [
         format!("var a = 1{}", " +\n 1".repeat(900)),
         format!("var a = 1{}", ".abs".repeat(900)),
-        format!("{}1{}", "(".repeat(300), ")".repeat(300)),
+        format!("{}1{}", "(".repeat(280), ")".repeat(280)),
         format!("if (a) 1{}", " else if (a) 1".repeat(300)),
         format!("{}1{}", "Fn.new {".repeat(100), "}".repeat(100)),
         // Siblings do not add up.

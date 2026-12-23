@@ -29,6 +29,14 @@ pub struct ParseResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// How deep code may nest. Anything deeper is an error.
+    ///
+    /// Parsing and compiling are recursive, and this keeps them from overflowing the
+    /// stack. A pair of parentheses counts as 7, a closure as 12 to 25 and a class
+    /// with a method as 22, according to the stack that they take.
+    ///
+    /// Parsing and compiling take up to 40 KB of stack, plus 100 KB for each 1000 on
+    /// 64-bit targets, or 75 KB on 32-bit ARM. It is half as much again if panics
+    /// unwind, and six times as much without optimization.
     pub nesting: usize,
     /// Whether each operator, call and `else if` in a row counts as nesting too.
     ///
@@ -38,9 +46,10 @@ pub struct Limits {
 }
 
 impl Default for Limits {
+    /// Compiling with these limits fits on a stack of 256 KB, if panics abort.
     fn default() -> Self {
         Self {
-            nesting: 1000,
+            nesting: 2000,
             count_chains: true,
         }
     }
@@ -177,15 +186,21 @@ struct Parser<'src> {
     gave_up: bool,
 }
 
-/// One more operator, call or subscript applied to an expression.
-const CHAIN_COST: usize = 1;
-const EXPRESSION_COST: usize = 2;
-/// Being inside the right-hand side of an infix operator, or inside an
-/// argument list, on top of what the expression there costs itself.
-const OPERAND_COST: usize = 2;
-const STATEMENT_COST: usize = 3;
-const BLOCK_ARGUMENT_COST: usize = 3;
-const CLASS_COST: usize = 7;
+// How much stack each construct takes, in the unit of [`Limits::nesting`].
+
+// These two only take stack in recursive users of the tree.
+const CHAIN_COST: usize = 2;
+const ELSE_IF_COST: usize = 4;
+const EXPRESSION_COST: usize = 7;
+/// Being an operand of an infix operator, on top of [`EXPRESSION_COST`].
+const OPERAND_COST: usize = 1;
+const ARGUMENT_COST: usize = 2;
+const MAP_ENTRY_COST: usize = 2;
+const BLOCK_ARGUMENT_COST: usize = 4;
+const STATEMENT_COST: usize = 8;
+/// Being in a list of definitions and statements.
+const DEFINITION_COST: usize = 5;
+const CLASS_COST: usize = 17;
 
 impl<'src> Parser<'src> {
     fn new(source: &'src str, limits: Limits) -> Self {
@@ -389,6 +404,15 @@ impl<'src> Parser<'src> {
     // ---- Definitions ----
 
     fn definition(&mut self) -> Definition {
+        // What is inside checks the depth.
+        self.depth += DEFINITION_COST;
+        let definition = self.definition_inner();
+        self.depth -= DEFINITION_COST;
+        definition
+    }
+
+    #[inline(never)]
+    fn definition_inner(&mut self) -> Definition {
         log::trace!(
             "parser: definition at byte {} (token={:?})",
             self.current.span.start,
@@ -408,74 +432,67 @@ impl<'src> Parser<'src> {
             while self.match_token(TokenType::Line) {}
         }
 
-        if self.match_token(TokenType::Class) {
-            let class = self.nested_class(false);
-            let end = self.previous.span.end;
-            Definition {
-                attributes,
-                kind: DefinitionKind::Class(class),
-                span: Span::new(start, end),
-            }
-        } else if self.match_token(TokenType::Foreign) {
+        let is_foreign = self.match_token(TokenType::Foreign);
+        if is_foreign {
             self.consume(TokenType::Class, "Expect 'class' after 'foreign'.");
-            let class = self.nested_class(true);
-            let end = self.previous.span.end;
-            Definition {
+        }
+        if is_foreign || self.match_token(TokenType::Class) {
+            let kind = DefinitionKind::Class(self.nested_class(is_foreign));
+            let span = Span::new(start, self.previous.span.end);
+            return Definition {
                 attributes,
-                kind: DefinitionKind::Class(class),
-                span: Span::new(start, end),
-            }
-        } else if self.match_token(TokenType::Import) {
-            if !attributes.is_empty() {
-                for attr in &attributes {
-                    self.error_at_span_cascaded(
-                        attr.span,
-                        "Attributes can only be specified before a class or a method",
-                    );
-                }
-            }
-            let import = self.import_statement();
-            let end = self.previous.span.end;
-            Definition {
-                attributes: Vec::new(),
-                kind: DefinitionKind::Import(import),
-                span: Span::new(start, end),
-            }
+                kind,
+                span,
+            };
+        }
+
+        for attr in &attributes {
+            self.error_at_span_cascaded(
+                attr.span,
+                "Attributes can only be specified before a class or a method",
+            );
+        }
+        if self.match_token(TokenType::Import) {
+            self.import_definition(start)
         } else if self.match_token(TokenType::Var) {
-            if !attributes.is_empty() {
-                for attr in &attributes {
-                    self.error_at_span_cascaded(
-                        attr.span,
-                        "Attributes can only be specified before a class or a method",
-                    );
-                }
-            }
-            let var = self.var_declaration();
-            let end = self.previous.span.end;
-            Definition {
-                attributes: Vec::new(),
-                kind: DefinitionKind::Variable(var),
-                span: Span::new(start, end),
-            }
+            self.var_definition(start)
         } else {
-            if !attributes.is_empty() {
-                for attr in &attributes {
-                    self.error_at_span_cascaded(
-                        attr.span,
-                        "Attributes can only be specified before a class or a method",
-                    );
-                }
-            }
-            let stmt = self.statement();
-            let end = stmt.span.end;
-            Definition {
-                attributes: Vec::new(),
-                kind: DefinitionKind::Statement(stmt),
-                span: Span::new(start, end),
-            }
+            self.statement_definition()
         }
     }
 
+    #[inline(never)]
+    fn import_definition(&mut self, start: usize) -> Definition {
+        let kind = DefinitionKind::Import(self.import_statement());
+        Definition {
+            attributes: Vec::new(),
+            kind,
+            span: Span::new(start, self.previous.span.end),
+        }
+    }
+
+    #[inline(never)]
+    fn var_definition(&mut self, start: usize) -> Definition {
+        let kind = DefinitionKind::Variable(self.var_declaration());
+        Definition {
+            attributes: Vec::new(),
+            kind,
+            span: Span::new(start, self.previous.span.end),
+        }
+    }
+
+    #[inline(never)]
+    fn statement_definition(&mut self) -> Definition {
+        let stmt = self.statement();
+        let span = stmt.span;
+        Definition {
+            attributes: Vec::new(),
+            kind: DefinitionKind::Statement(stmt),
+            span,
+        }
+    }
+
+    #[cold]
     fn error_definition(&mut self, start: usize) -> Definition {
         let end = self.previous.span.end;
         Definition {
@@ -548,6 +565,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn return_statement(&mut self, start: usize) -> Stmt {
         // No value if immediately followed by a newline, EOF, or `}`.
         // The `}` case arises in inline block bodies: `{ return }`.
@@ -566,6 +584,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn if_statement(&mut self, mut start: usize) -> Stmt {
         let depth = self.depth;
         let mut branches = Vec::new();
@@ -590,7 +609,7 @@ impl<'src> Parser<'src> {
                 else_branch = Some(self.statement().into());
                 break;
             }
-            if self.limits.count_chains && !self.enter(STATEMENT_COST) {
+            if self.limits.count_chains && !self.enter(ELSE_IF_COST) {
                 break;
             }
         }
@@ -618,6 +637,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn while_statement(&mut self, start: usize) -> Stmt {
         if self.check(TokenType::Line) {
             self.error("Newline not allowed after 'while'");
@@ -633,6 +653,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn for_statement(&mut self, start: usize) -> Stmt {
         log::trace!("parser: for_statement at byte {start}");
         if self.check(TokenType::Line) {
@@ -665,6 +686,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn block_statement(&mut self, start: usize) -> Stmt {
         let defs = self.parse_block_body();
         let end = self.previous.span.end;
@@ -688,13 +710,7 @@ impl<'src> Parser<'src> {
             // Use `statement()` rather than `expression()` so that keywords
             // like `return`, `break`, and `continue` are valid here, e.g.
             // `if (cond) { return value }`.
-            let stmt = self.statement();
-            let span = stmt.span;
-            defs.push(Definition {
-                attributes: Vec::new(),
-                kind: DefinitionKind::Statement(stmt),
-                span,
-            });
+            defs.push(self.statement_definition());
             self.consume(TokenType::RightBrace, "Expected '}' after block");
             return defs;
         }
@@ -714,6 +730,7 @@ impl<'src> Parser<'src> {
         defs
     }
 
+    #[inline(never)]
     fn var_declaration(&mut self) -> VarDecl {
         let start = self.previous.span.start; // 'var' was already consumed
         self.consume(TokenType::Name, "Expected variable name");
@@ -740,6 +757,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn import_statement(&mut self) -> ImportStmt {
         let start = self.previous.span.start;
         self.ignore_newlines();
@@ -798,6 +816,7 @@ impl<'src> Parser<'src> {
         class
     }
 
+    #[inline(never)]
     fn class_declaration(&mut self, is_foreign: bool) -> ClassDecl {
         log::trace!("parser: class_declaration is_foreign={is_foreign}");
         let start = self.previous.span.start;
@@ -872,6 +891,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn class_method(&mut self) -> Option<MethodDef> {
         log::trace!(
             "parser: class_method at byte {} (token={:?})",
@@ -900,8 +920,46 @@ impl<'src> Parser<'src> {
             self.error("A constructor cannot be static");
         }
 
+        let signature = self.method_signature(is_constructor)?;
+
+        // Parse body (foreign methods have no body)
+        let body = if is_foreign {
+            // If a body is provided for a foreign method, report an error and skip it.
+            if self.check(TokenType::LeftBrace) {
+                self.error("A foreign method must not have a body.");
+                self.advance(); // consume '{'
+                let mut depth = 1u32;
+                while depth > 0 && !self.check(TokenType::Eof) {
+                    if self.check(TokenType::LeftBrace) {
+                        depth += 1;
+                    } else if self.check(TokenType::RightBrace) {
+                        depth -= 1;
+                    }
+                    self.advance();
+                }
+            }
+            None
+        } else {
+            self.consume(TokenType::LeftBrace, "Expected '{' to begin method body");
+            Some(self.parse_method_body())
+        };
+
+        let end = self.previous.span.end;
+        Some(MethodDef {
+            attributes,
+            is_static,
+            is_foreign,
+            is_constructor,
+            signature,
+            body,
+            span: Span::new(start, end),
+        })
+    }
+
+    #[inline(never)]
+    fn method_signature(&mut self, is_constructor: bool) -> Option<MethodSignature> {
         let current_type = self.current.token_type;
-        let sig_result = match current_type {
+        match current_type {
             // Plain identifiers, _field-style names, and __static-field-style names
             // are all valid method name tokens in a class body.
             TokenType::Name | TokenType::Field | TokenType::StaticField => {
@@ -920,26 +978,13 @@ impl<'src> Parser<'src> {
                     let _ = self.match_token(TokenType::Name);
                     let _ = self.match_token(TokenType::RightParen);
                     let end = self.previous.span.end;
-                    return Some(MethodDef {
-                        attributes,
-                        is_static,
-                        is_foreign,
-                        is_constructor,
-                        signature: MethodSignature {
-                            kind: SignatureKind::Initializer {
-                                name: method_name,
-                                params: Vec::new(),
-                            },
-                            span: Span::new(method_span.start, end),
+                    Some(MethodSignature {
+                        kind: SignatureKind::Initializer {
+                            name: method_name,
+                            params: Vec::new(),
                         },
-                        body: if is_foreign {
-                            None
-                        } else {
-                            self.consume(TokenType::LeftBrace, "Expected '{' to begin method body");
-                            Some(self.parse_method_body())
-                        },
-                        span: Span::new(start, self.previous.span.end),
-                    });
+                        span: Span::new(method_span.start, end),
+                    })
                 } else if !is_constructor && self.match_token(TokenType::Eq) {
                     // Setter
                     self.consume(TokenType::LeftParen, "Expected '(' after '='");
@@ -1117,46 +1162,12 @@ impl<'src> Parser<'src> {
             }
             _ => {
                 self.error("Expected method name");
-                return None;
+                None
             }
-        };
-
-        let signature = sig_result?;
-
-        // Parse body (foreign methods have no body)
-        let body = if is_foreign {
-            // If a body is provided for a foreign method, report an error and skip it.
-            if self.check(TokenType::LeftBrace) {
-                self.error("A foreign method must not have a body.");
-                self.advance(); // consume '{'
-                let mut depth = 1u32;
-                while depth > 0 && !self.check(TokenType::Eof) {
-                    if self.check(TokenType::LeftBrace) {
-                        depth += 1;
-                    } else if self.check(TokenType::RightBrace) {
-                        depth -= 1;
-                    }
-                    self.advance();
-                }
-            }
-            None
-        } else {
-            self.consume(TokenType::LeftBrace, "Expected '{' to begin method body");
-            Some(self.parse_method_body())
-        };
-
-        let end = self.previous.span.end;
-        Some(MethodDef {
-            attributes,
-            is_static,
-            is_foreign,
-            is_constructor,
-            signature,
-            body,
-            span: Span::new(start, end),
-        })
+        }
     }
 
+    #[inline(never)]
     fn parse_method_body(&mut self) -> MethodBody {
         log::trace!(
             "parser: parse_method_body (token={:?})",
@@ -1251,6 +1262,7 @@ impl<'src> Parser<'src> {
 
     // ---- Attributes ----
 
+    #[inline(never)]
     fn parse_attribute(&mut self) -> Option<Attribute> {
         if !self.match_token(TokenType::Hash) {
             return None;
@@ -1432,7 +1444,12 @@ impl<'src> Parser<'src> {
             TokenType::Super => self.super_expr(can_assign),
             TokenType::LeftParen => self.grouping_expr(),
             TokenType::LeftBracket => self.list_literal(),
-            TokenType::LeftBrace => self.map_literal(),
+            TokenType::LeftBrace => {
+                self.depth += MAP_ENTRY_COST;
+                let map = self.map_literal();
+                self.depth -= MAP_ENTRY_COST;
+                map
+            }
             TokenType::Minus | TokenType::Bang | TokenType::Tilde => self.unary_expr(),
             _ => {
                 let span = self.previous.span;
@@ -1491,6 +1508,7 @@ impl<'src> Parser<'src> {
         left
     }
 
+    #[inline(never)]
     fn number_literal(&mut self) -> Expr {
         let span = self.previous.span;
         let value = self.previous.number_value.unwrap_or(0.0);
@@ -1500,6 +1518,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn string_literal(&mut self) -> Expr {
         let span = self.previous.span;
         let bytes = self.previous.string_bytes.clone().unwrap_or_default();
@@ -1509,6 +1528,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn string_interpolation(&mut self) -> Expr {
         let start = self.previous.span.start;
         let mut parts = Vec::new();
@@ -1546,6 +1566,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn variable_expr(&mut self, can_assign: bool) -> Expr {
         let name = self.previous.lexeme.clone();
         let name_span = self.previous.span;
@@ -1627,6 +1648,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn field_expr(&mut self, can_assign: bool) -> Expr {
         let name = self.previous.lexeme.clone();
         let name_span = self.previous.span;
@@ -1651,6 +1673,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn static_field_expr(&mut self, can_assign: bool) -> Expr {
         let name = self.previous.lexeme.clone();
         let name_span = self.previous.span;
@@ -1683,6 +1706,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn super_expr(&mut self, can_assign: bool) -> Expr {
         let start = self.previous.span.start;
 
@@ -1722,6 +1746,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn grouping_expr(&mut self) -> Expr {
         let start = self.previous.span.start;
         let inner = self.expression();
@@ -1733,6 +1758,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn list_literal(&mut self) -> Expr {
         let start = self.previous.span.start;
         let mut elements = Vec::new();
@@ -1756,6 +1782,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn map_literal(&mut self) -> Expr {
         let start = self.previous.span.start;
         let mut entries = Vec::new();
@@ -1789,6 +1816,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn unary_expr(&mut self) -> Expr {
         let op_type = self.previous.token_type;
         let op_span = self.previous.span;
@@ -1810,6 +1838,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn binary_expr(&mut self, left: Expr) -> Expr {
         let op_type = self.previous.token_type;
         let op_span = self.previous.span;
@@ -1853,6 +1882,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn logical_and_expr(&mut self, left: Expr) -> Expr {
         self.ignore_newlines();
         let right = self.parse_precedence(Precedence::LogicalAnd.next());
@@ -1866,6 +1896,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn logical_or_expr(&mut self, left: Expr) -> Expr {
         self.ignore_newlines();
         let right = self.parse_precedence(Precedence::LogicalOr.next());
@@ -1879,6 +1910,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn is_expr(&mut self, left: Expr) -> Expr {
         self.ignore_newlines();
         let type_expr = self.parse_precedence(Precedence::Is.next());
@@ -1892,6 +1924,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn conditional_expr(&mut self, condition: Expr) -> Expr {
         self.ignore_newlines();
         let then_expr = self.parse_precedence(Precedence::Conditional);
@@ -1912,6 +1945,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn dot_expr(&mut self, receiver: Expr, can_assign: bool) -> Expr {
         let receiver_start = receiver.span.start;
         self.ignore_newlines();
@@ -1995,6 +2029,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn call_expr(&mut self, callee: Expr) -> Expr {
         let start = callee.span.start;
         let args = self.parse_argument_list();
@@ -2008,6 +2043,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn subscript_expr(&mut self, receiver: Expr, can_assign: bool) -> Expr {
         let start = receiver.span.start;
         self.ignore_newlines();
@@ -2059,12 +2095,13 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_argument_list(&mut self) -> Vec<Expr> {
-        self.depth += OPERAND_COST;
+        self.depth += ARGUMENT_COST;
         let args = self.parse_argument_list_inner();
-        self.depth -= OPERAND_COST;
+        self.depth -= ARGUMENT_COST;
         args
     }
 
+    #[inline(never)]
     fn parse_argument_list_inner(&mut self) -> Vec<Expr> {
         let mut args = Vec::new();
         self.ignore_newlines();
@@ -2100,6 +2137,7 @@ impl<'src> Parser<'src> {
         expr
     }
 
+    #[inline(never)]
     fn block_argument_inner(&mut self) -> Expr {
         let start = self.previous.span.start;
 
@@ -2160,14 +2198,9 @@ impl<'src> Parser<'src> {
             ) {
                 // Statement keyword in an inline block arg body — parse as a
                 // statement rather than an expression, just like parse_block_body.
-                let stmt = self.statement();
-                let span = stmt.span;
+                let definition = self.statement_definition();
                 self.consume(TokenType::RightBrace, "Expected '}' after block body");
-                BlockBody::Statements(vec![Definition {
-                    attributes: Vec::new(),
-                    kind: DefinitionKind::Statement(stmt),
-                    span,
-                }])
+                BlockBody::Statements(vec![definition])
             } else {
                 let expr = self.expression();
                 self.consume(TokenType::RightBrace, "Expected '}' after block body");

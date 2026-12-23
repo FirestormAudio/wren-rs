@@ -43,6 +43,7 @@ impl Compiler<'_> {
     ///
     /// In `a && b && c`, both `a` and `b` can skip everything after them. `jumps`
     /// are those, and `next` is the operator that the result is for.
+    #[inline(never)]
     fn compile_operator(&mut self, expr: &Expr, next: Option<&Expr>, jumps: &mut Vec<Jump>) {
         let span = expr.span;
         match &expr.kind {
@@ -118,6 +119,7 @@ impl Compiler<'_> {
     }
 
     /// Compile an expression that has no left operand.
+    #[inline(never)]
     fn compile_first_operand(&mut self, expr: &Expr) {
         let span = expr.span;
 
@@ -267,6 +269,7 @@ impl Compiler<'_> {
     /// 1. Try local/upvalue
     /// 2. If inside a class and not found → implicit this.getter
     /// 3. Otherwise → module variable
+    #[inline(never)]
     fn compile_variable_load_ast(&mut self, name: &str, span: Span) {
         let variable = self.resolve_nonmodule(name);
         match variable {
@@ -297,6 +300,7 @@ impl Compiler<'_> {
     }
 
     /// Compile an assignment to a target.
+    #[inline(never)]
     fn compile_assign_ast(&mut self, target: &AssignTarget, value: &Expr, span: Span) {
         // Compile value first
         self.compile_expr_ast(value);
@@ -334,6 +338,7 @@ impl Compiler<'_> {
     // ─── Field access ─────────────────────────────────────────────────
 
     /// Load an instance field: `_fieldName`
+    #[inline(never)]
     fn compile_field_load_ast(&mut self, name: &str, span: Span) {
         let field_index = self.resolve_field_index(name, span);
 
@@ -395,6 +400,7 @@ impl Compiler<'_> {
     }
 
     /// Load a static field: `__fieldName`
+    #[inline(never)]
     fn compile_static_field_load_ast(&mut self, name: &str, span: Span) {
         if self.get_enclosing_class().is_none() {
             self.error_at_span(
@@ -477,6 +483,7 @@ impl Compiler<'_> {
     // ─── Dot call / subscript ─────────────────────────────────────────
 
     /// Compile the arguments of a call, and return how many there are.
+    #[inline(never)]
     fn compile_arguments_ast(
         &mut self,
         args: &Option<Vec<Expr>>,
@@ -490,6 +497,7 @@ impl Compiler<'_> {
         count
     }
 
+    #[inline(never)]
     fn compile_subscript_ast(&mut self, args: &[Expr]) {
         for arg in args {
             self.compile_expr_ast(arg);
@@ -506,6 +514,7 @@ impl Compiler<'_> {
         self.call_method(args.len(), &sig);
     }
 
+    #[inline(never)]
     fn compile_subscript_assign_ast(&mut self, args: &[Expr], value: &Expr) {
         for arg in args {
             self.compile_expr_ast(arg);
@@ -524,6 +533,7 @@ impl Compiler<'_> {
     }
 
     /// Emit a method call instruction (mirrors `emit_call` in parser.rs).
+    #[inline(never)]
     fn emit_call_ast(&mut self, arg_count: u8, method_name: &str, is_getter: bool, span: Span) {
         let sig_type = if is_getter {
             MethodSignatureType::Getter
@@ -545,6 +555,7 @@ impl Compiler<'_> {
 
     // ─── String interpolation ─────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_interpolation_ast(&mut self, parts: &[InterpolationPart], span: Span) {
         // List.new()
         self.load_core_variable("List");
@@ -570,6 +581,7 @@ impl Compiler<'_> {
 
     // ─── List / Map literals ──────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_list_ast(&mut self, elements: &[Expr], _span: Span) {
         self.load_core_variable("List");
         self.call_method(0, "new()");
@@ -579,6 +591,7 @@ impl Compiler<'_> {
         }
     }
 
+    #[inline(never)]
     fn compile_map_ast(&mut self, entries: &[MapEntry], _span: Span) {
         self.load_core_variable("Map");
         self.call_method(0, "new()");
@@ -591,6 +604,7 @@ impl Compiler<'_> {
 
     // ─── Super ────────────────────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_super_ast(&mut self, call: &SuperExpr, span: Span) {
         let Some(class) = self.get_enclosing_class() else {
             self.error_at_span(span, "Cannot use 'super' outside of a method.");
@@ -647,6 +661,7 @@ impl Compiler<'_> {
 
     // ─── Block / Closure ──────────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_block_ast(&mut self, block: &BlockExpr, span: Span) {
         self.push_scope();
         self.begin_scope();

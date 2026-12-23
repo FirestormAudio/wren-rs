@@ -25,6 +25,7 @@ struct TestContext {
     symbols: RefCell<HashMap<String, u32>>,
     variables: RefCell<HashMap<String, usize>>,
     debug: bool,
+    max_nesting: usize,
 }
 
 impl TestContext {
@@ -35,6 +36,7 @@ impl TestContext {
             symbols: RefCell::default(),
             variables: RefCell::default(),
             debug: false,
+            max_nesting: Limits::default().nesting,
         }
     }
 }
@@ -81,6 +83,10 @@ impl CompilationContext for TestContext {
 
     fn records_debug_info(&self) -> bool {
         self.debug
+    }
+
+    fn max_nesting(&self) -> usize {
+        self.max_nesting
     }
 }
 
@@ -448,4 +454,75 @@ fn logical_operators_in_a_row_skip_all_the_rest() {
     assert_eq!(start("(1 && 1) && 1"), [one, And(1), one, And(1), one]);
     let mixed = [one, And(1), one, Or(5), one, And(1), one, Or(1), one];
     assert_eq!(start("1 && 1 || 1 && 1 || 1"), mixed);
+}
+
+/// Code that nests as deep as the limit has to fit the stack that its documentation
+/// promises. If it does not, this crashes.
+#[test]
+fn the_deepest_code_fits_the_stack() {
+    let shapes: [(&str, &str); 24] = [
+        ("(", ")"),
+        ("-", ""),
+        ("[", "]"),
+        ("[{1: ", "}]"),
+        ("[{(", "): 1}]"),
+        ("Fn[", "]"),
+        ("Fn.b(1, ", ")"),
+        ("1 + (", ")"),
+        ("1 || (1 && 1 == 1 + 1 * (", "))"),
+        ("1 ? 1 : ", ""),
+        ("1 ? (", ") : 1"),
+        ("Fn = ", ""),
+        ("Fn.a = ", ""),
+        ("Fn[1] = ", ""),
+        ("Fn.new { ", " }"),
+        ("Fn.new {\nreturn ", "\n}"),
+        ("Fn.new {\nvar a = ", "\n}"),
+        ("Fn.new { if (1) return ", " }"),
+        ("{\n", "\n}"),
+        ("if (1) ", ""),
+        ("if (1) 1 else {\n", "\n}"),
+        ("for (a in 1) {\n", "\n}"),
+        ("class A {\nf() {\n", "\n}\n}"),
+        ("class A {\nf() { super(Fn.new {\n", "\n}) }\n}"),
+    ];
+    for max_nesting in [500, 2000] {
+        for (open, close) in shapes {
+            let is_accepted = move |depth: usize| {
+                let ctx = TestContext {
+                    max_nesting,
+                    ..TestContext::new()
+                };
+                for name in ["Fn", "List", "Map", "Object"] {
+                    ctx.define_module_variable(name);
+                }
+                let nested = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+                let errors = errors_in(&ctx, &format!("{{\n{nested}\n}}"));
+                if let Some((_, message)) = errors.first() {
+                    // For loops take three variables each.
+                    let too_deep = ["Code is nested too deeply.", TOO_MANY_LOCALS];
+                    assert!(too_deep.contains(&message.as_str()), "{open}: {message}");
+                }
+                errors.is_empty()
+            };
+            // Tests can unwind.
+            let percent = if cfg!(debug_assertions) { 600 } else { 150 };
+            let size = (40_000 + max_nesting * 100) * percent / 100;
+            let thread = std::thread::Builder::new().stack_size(size);
+            let deepest = thread.spawn(move || {
+                let (mut accepted, mut rejected) = (1, max_nesting);
+                while rejected - accepted > 1 {
+                    let depth = usize::midpoint(accepted, rejected);
+                    if is_accepted(depth) {
+                        accepted = depth;
+                    } else {
+                        rejected = depth;
+                    }
+                }
+                accepted
+            });
+            let deepest = deepest.unwrap().join().unwrap();
+            assert!(deepest > max_nesting / 70, "{open}: only {deepest}");
+        }
+    }
 }
