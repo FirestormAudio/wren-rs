@@ -159,7 +159,7 @@ impl Handle {
             WrenSlotApi::call(vm, method)?;
         }
         if vm.get_slot_count() == 0 {
-            return Err("the function yielded instead of returning".into());
+            return Err("The function yielded instead of returning.".into());
         }
         Ok(())
     }

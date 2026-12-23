@@ -450,7 +450,10 @@ fn call_handles_have_at_most_16_parameters() {
 fn unknown_foreign_class_is_a_wren_error() {
     let (result, _) = run("foreign class A {\n construct new() {}\n}\nA.new()");
     let error = result.unwrap_err();
-    assert!(error.contains("foreign class 'A'"), "{error}");
+    assert_eq!(
+        error,
+        "Could not find foreign class 'A'.\n[main line 2] in new()\n[main line 4] in (script)"
+    );
 }
 
 /// The methods of the built-in modules are C functions that do not check what

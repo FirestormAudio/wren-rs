@@ -203,7 +203,7 @@ fn expect_map_key<V: WrenSlotApi + ?Sized>(vm: &V, slot: usize) -> WrenResult<()
     if unsafe { ffi::shimSlotIsMapKey(vm.raw_vm(), c_slot(slot)) } {
         Ok(())
     } else {
-        foreign_error(format!("the value in slot {slot} cannot be a key in a map"))
+        foreign_error("Key must be a value type.".to_string())
     }
 }
 
@@ -547,10 +547,12 @@ pub trait WrenSlotApi: RawVm {
         // SAFETY: the C functions require the module, then the variable, to exist.
         unsafe {
             if !self.has_module(module) {
-                return foreign_error(format!("there is no module '{module}'"));
+                return foreign_error(format!("There is no module '{module}'."));
             }
             if !self.has_variable(module, name) {
-                return foreign_error(format!("there is no variable '{name}' in '{module}'"));
+                return foreign_error(format!(
+                    "There is no variable '{name}' in module '{module}'."
+                ));
             }
             ffi::wrenGetVariable(
                 self.raw_vm(),
@@ -711,7 +713,7 @@ pub fn new_foreign<T: WrenForeign>(
     vm.ensure_slots(slot.max(class_slot) + 1);
     if !unsafe { ffi::shimSlotIsTypedClass(vm.raw_vm(), c_slot(class_slot)) } {
         return foreign_error(format!(
-            "{} is not bound to a foreign class",
+            "{} is not bound to a foreign class.",
             T::class_name()
         ));
     }

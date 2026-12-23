@@ -49,7 +49,7 @@ impl fmt::Display for WrenError {
         match self {
             Self::Compile(error) => error.fmt(f),
             Self::Runtime(error) => error.fmt(f),
-            Self::Foreign(message) => write!(f, "Foreign error: {message}"),
+            Self::Foreign(message) => f.write_str(message),
             Self::InvalidModuleName(name) => write!(f, "Invalid module name: {name:?}"),
         }
     }

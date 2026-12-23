@@ -602,7 +602,7 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
         }
         // The VM would call a null pointer to create an object.
         None => {
-            let message = format!("there is no foreign class '{class}' in module '{module}'");
+            let message = format!("Could not find foreign class '{class}'.");
             let allocate = move |_: &dyn WrenSlotApi| Err(WrenError::Foreign(message.clone()));
             let allocate = ForeignMethodFn::Closure(Rc::new(allocate));
             (Some(BoundMethod::Rust(allocate)), None)
@@ -888,10 +888,10 @@ pub(crate) unsafe fn class_value<T: WrenForeign>(vm: *mut ffi::WrenVM) -> WrenRe
             let (module, class) = (T::module_name(), T::class_name());
             let api = CSlotApi { vm };
             if !api.has_module(module) {
-                return Err(format!("there is no module '{module}'").into());
+                return Err(format!("There is no module '{module}'.").into());
             }
             if !api.has_variable(module, class) {
-                let message = format!("there is no variable '{class}' in '{module}'");
+                let message = format!("There is no variable '{class}' in module '{module}'.");
                 return Err(message.into());
             }
             let c_module = CString::new(module).unwrap_or_default();
