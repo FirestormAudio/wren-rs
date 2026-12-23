@@ -966,12 +966,26 @@ fn instructions_that_need_much_at_once_end() {
     }
     methods.push("class A {\n method9999() {}\n}".into());
     variables.push("import \"meta\" for Meta".into());
-    for (setup, script) in [
-        (methods, "class B is A {}\nl.add(B)"),
-        #[cfg(feature = "meta")]
-        (variables, "l.add(Meta.getModuleVariables(\"main\"))"),
+    let large = (3_000_000..3_600_000).step_by(20_000);
+    let mut cases = vec![(methods, "class B is A {}\nl.add(B)", large.clone())];
+    if cfg!(feature = "meta") {
+        let script = "l.add(Meta.getModuleVariables(\"main\"))";
+        cases.push((variables, script, large));
+    }
+    for script in [
+        "class A {}\nl.add(A)",
+        "class A {\nfoo { super.toString }\n}\nclass B is A {\nbar { super.foo }\n}\nl.add(B)",
+        "l.add(Fiber.new { 1 })",
+        "l.add(Fn.new { l })",
+        "l.add([l.count, \"%(l.count)\", 1..2, {1: 2}])",
+        "l.add((1..300).toList)",
+        "l.add((\"ab\" * 3000)[-1..0])",
+        "l.add(Object.type.toString)",
     ] {
-        for limit in (3_000_000..3_600_000).step_by(20_000) {
+        cases.push((Vec::new(), script, (600_000..900_000).step_by(10_000)));
+    }
+    for (setup, script, limits) in cases {
+        for limit in limits {
             let shown = format!("{script} with limit {limit}");
             let script = format!("{{\n var l = []\n while (true) {{\n{script}\n}}\n}}");
             let setup = setup.clone();

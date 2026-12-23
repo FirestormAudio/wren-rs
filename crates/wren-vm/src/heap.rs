@@ -1136,6 +1136,23 @@ impl Heap {
         result
     }
 
+    /// The most memory that slots for a class, its metaclass and a string can need.
+    pub(crate) fn chunks_for_class(&self) -> usize {
+        let has_slots = self.classes.free_slots() >= 2 * size_of::<Class>();
+        let classes = if has_slots {
+            0
+        } else {
+            Arena::<Class>::CHUNK_SIZE
+        };
+        classes + Arena::<Str>::CHUNK_SIZE
+    }
+
+    /// The most memory that slots for so many strings and a list can need.
+    pub(crate) fn chunks_for_strings(count: usize) -> usize {
+        let chunks = count.div_ceil(CHUNK);
+        chunks * Arena::<Str>::CHUNK_SIZE + Arena::<List>::CHUNK_SIZE
+    }
+
     /// Let `limits.max` be larger for what Rust code creates. Unlike a script, it can't
     /// be repeated after a collection.
     pub(crate) fn extend_max(&mut self) -> usize {

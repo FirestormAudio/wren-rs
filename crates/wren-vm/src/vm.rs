@@ -382,11 +382,12 @@ impl Vm {
         superclass: Id<Class>,
         num_fields: u8,
     ) -> Result<Id<Class>, Raised> {
-        // The tables of methods, and the name. Each of them could fit where not all do.
+        // Each of the tables of methods and the slots could fit where not all do.
         let methods = [superclass, self.core.class].map(|id| self.heap.class(id).methods.len());
         let size = (methods[0] + methods[1]) * size_of::<Method>();
         let name_len = self.bytes(name).map_or(0, <[u8]>::len);
-        self.heap.check_available(size + name_len)?;
+        let size = size + name_len + self.heap.chunks_for_class();
+        self.heap.check_available(size)?;
         let metaclass_name = self.string_with(b"", name, b" metaclass")?;
         // Metaclasses inherit from Class, not from each other.
         let metaclass = self.inherit(metaclass_name, self.core.class, self.core.class, 0)?;
