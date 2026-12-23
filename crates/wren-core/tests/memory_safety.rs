@@ -220,8 +220,14 @@ fn imports_and_breaks_do_not_shrink_the_stack() {
     const N: usize = 200;
     let deep_list = format!("{}0{}", "[1, ".repeat(150), "]".repeat(150));
 
-    let module: String = (0..N).map(|i| format!("var V{i} = {i}\n")).collect();
-    let imports: String = (0..N).map(|i| format!("import \"m\" for V{i}\n")).collect();
+    let module = (0..N)
+        .map(|i| format!("var V{i} = {i}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let imports = (0..N)
+        .map(|i| format!("import \"m\" for V{i}\n"))
+        .collect::<Vec<_>>()
+        .concat();
     let mut vm = CWrenVm::with_modules(
         |_| {},
         |_, name| Some(name.to_string()),
@@ -230,7 +236,10 @@ fn imports_and_breaks_do_not_shrink_the_stack() {
     vm.interpret("main", &format!("{imports}var list = {deep_list}"))
         .unwrap();
 
-    let locals: String = (0..N).map(|i| format!("var v{i} = {i}\n")).collect();
+    let locals = (0..N)
+        .map(|i| format!("var v{i} = {i}\n"))
+        .collect::<Vec<_>>()
+        .concat();
     let (result, output) = run(&format!(
         "Fn.new {{
 while (true) {{

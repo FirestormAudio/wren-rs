@@ -603,6 +603,8 @@ impl CWrenVm {
         method_registry: Option<ForeignMethodRegistry>,
         class_registry: Option<ForeignClassRegistry>,
     ) -> Self {
+        static SET_CALLBACKS: std::sync::Once = std::sync::Once::new();
+
         let has_resolve = resolve_fn.is_some();
         let has_load = load_fn.is_some();
         log::debug!(
@@ -639,7 +641,6 @@ impl CWrenVm {
 
             // Install the callbacks BEFORE wrenNewVM because the
             // core module is compiled inside wrenNewVM → wrenInitializeCore.
-            static SET_CALLBACKS: std::sync::Once = std::sync::Once::new();
             SET_CALLBACKS.call_once(|| {
                 ffi::shimSetCompileFn(Some(compile_trampoline));
                 ffi::shimSetCallForeignFn(Some(call_foreign));

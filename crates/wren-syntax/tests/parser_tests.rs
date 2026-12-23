@@ -1317,7 +1317,7 @@ fn long_but_reasonable_code_is_not_too_deep() {
         format!("if (a) 1{}", " else if (a) 1".repeat(300)),
         format!("{}1{}", "Fn.new {".repeat(100), "}".repeat(100)),
         // Siblings do not add up.
-        format!("var a = [{}]", ["(1 + 2).abs"; 20_000].join(",")),
+        format!("var a = [{}]", vec!["(1 + 2).abs"; 20_000].join(",")),
         "a.b(1)\n".repeat(20_000),
     ];
     for source in sources {

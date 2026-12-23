@@ -18,6 +18,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# Most benchmarks come from upstream Wren.
+UPSTREAM_DIR="$REPO_ROOT/ext/wren/test/benchmark"
 
 ITERATIONS=3
 WREN_RS_PATH=""
@@ -171,9 +173,18 @@ run_benchmark() {
 # Get list of available benchmarks (*.wren files, excluding api_* and *_gc.wren)
 get_available_benchmarks() {
     local files
-    files=$(find "$SCRIPT_DIR" -maxdepth 1 -name '*.wren' -printf '%f\n' | \
-        grep -v '^api_' | grep -v '_gc\.wren$' | sed 's/\.wren$//' | sort)
+    files=$(find "$SCRIPT_DIR" "$UPSTREAM_DIR" -maxdepth 1 -name '*.wren' -printf '%f\n' | \
+        grep -v '^api_' | grep -v '_gc\.wren$' | sed 's/\.wren$//' | sort -u)
     echo "$files"
+}
+
+# Path of a benchmark, which is either here or in upstream's directory.
+benchmark_file() {
+    if [[ -f "$SCRIPT_DIR/$1" ]]; then
+        echo "$SCRIPT_DIR/$1"
+    else
+        echo "$UPSTREAM_DIR/$1"
+    fi
 }
 
 # Helper: compute minimum of space-separated numbers
@@ -262,27 +273,27 @@ main() {
 
             case $lang in
                 wren-rs)
-                    file="$SCRIPT_DIR/$benchmark.wren"
+                    file="$(benchmark_file "$benchmark.wren")"
                     exe="$WREN_RS"
                     ;;
                 wren-rc)
-                    file="$SCRIPT_DIR/$benchmark.wren"
+                    file="$(benchmark_file "$benchmark.wren")"
                     exe="$WREN_RC"
                     ;;
                 wren-c)
-                    file="$SCRIPT_DIR/$benchmark.wren"
+                    file="$(benchmark_file "$benchmark.wren")"
                     exe="$WREN_C"
                     ;;
                 python)
-                    file="$SCRIPT_DIR/$benchmark.py"
+                    file="$(benchmark_file "$benchmark.py")"
                     exe="${INTERPRETERS[python]:-}"
                     ;;
                 lua)
-                    file="$SCRIPT_DIR/$benchmark.lua"
+                    file="$(benchmark_file "$benchmark.lua")"
                     exe="${INTERPRETERS[lua]:-}"
                     ;;
                 ruby)
-                    file="$SCRIPT_DIR/$benchmark.rb"
+                    file="$(benchmark_file "$benchmark.rb")"
                     exe="${INTERPRETERS[ruby]:-}"
                     ;;
             esac

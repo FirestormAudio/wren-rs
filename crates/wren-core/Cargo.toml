@@ -39,12 +39,12 @@ name = "run"
 path = "examples/run.rs"
 
 [[example]]
-name = "foreign_example"
-path = "examples/foreign_example.rs"
+name = "core_foreign_example"
+path = "examples/core_foreign_example.rs"
 
 [[example]]
-name = "foreign_codegen_example"
-path = "examples/foreign_codegen_example.rs"
+name = "core_foreign_codegen_example"
+path = "examples/core_foreign_codegen_example.rs"
 
 [lints]
 workspace = true

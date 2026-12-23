@@ -58,6 +58,9 @@ unused_qualifications = "deny"
 # Enable pedantic by default
 pedantic = { level = "deny", priority = -1 }
 
+# The suggested `assert_eq!(x, [] as [T; 0])` is harder to read.
+assert_is_empty = "allow"
+
 # Correctness
 enum_glob_use = "deny"
 redundant_closure_for_method_calls = "deny"

@@ -523,7 +523,8 @@ impl<'a> Binding<'a> {
                 vm: &dyn #krate::foreign::WrenSlotApi,
             ) -> #krate::error::WrenResult<Self> {
                 #read
-                Ok(Self::#method(#(#args),*) #question_mark)
+                let value = Self::#method(#(#args),*) #question_mark;
+                Ok(value)
             }
         }
     }
