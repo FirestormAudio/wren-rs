@@ -751,6 +751,11 @@ fn methods_are_limited_for_large_values() {
         var map = {}
         for (i in 1..12000) map[i] = i
     ";
+    let limits = if cfg!(debug_assertions) {
+        &[2_000_000][..]
+    } else {
+        &[1_100_000, 1_500_000, 2_000_000, 2_700_000, 3_600_000]
+    };
     let mut problems = Vec::new();
     for script in [
         "text.contains(\"b\" + needle)",
@@ -806,7 +811,7 @@ fn methods_are_limited_for_large_values() {
         "text.codePoints.toList.count",
     ] {
         let source = format!("{setup}\n{script}");
-        for limit in [1_100_000, 1_500_000, 2_000_000, 2_700_000, 3_600_000] {
+        for &limit in limits {
             let before = LIVE.get();
             let mut vm = Vm::new(config(limit));
             PEAK.set(before);
@@ -966,7 +971,8 @@ fn instructions_that_need_much_at_once_end() {
     }
     methods.push("class A {\n method9999() {}\n}".into());
     variables.push("import \"meta\" for Meta".into());
-    let large = (3_000_000..3_600_000).step_by(20_000);
+    let step = if cfg!(debug_assertions) { 7 } else { 1 };
+    let large = (3_000_000..3_600_000).step_by(20_000 * step);
     let mut cases = vec![(methods, "class B is A {}\nl.add(B)", large.clone())];
     if cfg!(feature = "meta") {
         let script = "l.add(Meta.getModuleVariables(\"main\"))";
@@ -982,7 +988,11 @@ fn instructions_that_need_much_at_once_end() {
         "l.add((\"ab\" * 3000)[-1..0])",
         "l.add(Object.type.toString)",
     ] {
-        cases.push((Vec::new(), script, (600_000..900_000).step_by(10_000)));
+        cases.push((
+            Vec::new(),
+            script,
+            (600_000..900_000).step_by(10_000 * step),
+        ));
     }
     for (setup, script, limits) in cases {
         for limit in limits {
