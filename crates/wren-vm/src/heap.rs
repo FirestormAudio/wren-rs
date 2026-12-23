@@ -1287,7 +1287,6 @@ impl Heap {
     }
 
     /// Bytes in use, including garbage.
-    #[cfg(test)]
     pub(crate) fn size(&self) -> usize {
         self.size
     }

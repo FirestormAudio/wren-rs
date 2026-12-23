@@ -62,7 +62,9 @@ fn module_variables(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
     let Some(module) = modules.position(is_module) else {
         return Ok(Value::NULL);
     };
+    vm.spend_work(name.len());
     let names = vm.program.modules[module].variable_names();
+    vm.spend_work(names.len() * 32);
     let mut items = vm.heap.with_capacity(names.len())?;
     for name in names {
         items.push(vm.heap.try_string(name.as_bytes())?);

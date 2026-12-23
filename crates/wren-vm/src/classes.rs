@@ -307,6 +307,8 @@ impl Vm {
             );
             return self.raise(&message);
         };
+        // Takes a little longer than a call.
+        self.spend_work(256);
         let function = self.heap.closure(closure).function;
         let superclass = self.heap.class(class).superclass.unwrap_or(class);
         let function = self.bind(function, superclass)?;
@@ -413,6 +415,8 @@ impl Vm {
             }
         });
         self.program.globals = globals;
+        // Marking an object takes longer than copying it.
+        self.spend_work(self.heap.size().saturating_mul(4));
 
         let size = size_after_shrinking(self.stack.len(), used);
         if size < self.stack.len() {

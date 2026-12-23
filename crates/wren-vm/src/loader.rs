@@ -198,6 +198,9 @@ impl Program {
     }
 }
 
+/// How many words of code can run without counting for the budget.
+const MAX_UNCOUNTED: usize = 100;
+
 fn count_lines(source: &str) -> usize {
     1 + source.bytes().filter(|&byte| byte == b'\n').count()
 }
@@ -726,6 +729,7 @@ impl Vm {
             Some(bound) if bound == superclass => return Ok(function),
             Some(_) => {}
         }
+        self.spend_work(self.functions[id].copies.len() * 8);
         for &copy in &self.functions[id].copies {
             if self.functions[copy.0 as usize].superclass == Some(superclass) {
                 return Ok(copy);
@@ -734,6 +738,8 @@ impl Vm {
 
         let original = &self.functions[id];
         let range = original.start as usize..original.end as usize;
+        // For copying, and then changing it.
+        self.spend_work(range.len() * 32);
         let mut code = self.heap.with_capacity(range.len())?;
         code.extend_from_slice(&self.program.code[range.clone()]);
         let mut lines = self.heap.with_capacity(range.len())?;
@@ -893,6 +899,8 @@ struct Translator<'a, 'b> {
     arrivals: Vec<Option<usize>>,
     /// The jumps, and which instructions they go to.
     jumps: Vec<(usize, usize)>,
+    /// Where the code last had an instruction that counts for the budget.
+    counted: usize,
     constants: Vec<Value>,
     /// Finds equal constants.
     constant_indices: HashMap<u64, u32>,
@@ -926,6 +934,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             is_target: vec![false; count + 1],
             arrivals: vec![None; count + 1],
             jumps: Vec::new(),
+            counted: 0,
             constants: Vec::new(),
             constant_indices: HashMap::new(),
             constant_words: Vec::new(),
@@ -976,6 +985,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             let mut count = 1;
             if reachable {
                 self.line = self.loader.line(function.source_spans[at].start);
+                self.count_long_code();
                 count = self.instruction(at);
                 if self.loader.is_debugged {
                     // The debugger finds each variable in its own slot, without tables
@@ -1022,6 +1032,16 @@ impl<'a, 'b> Translator<'a, 'b> {
             #[cfg(feature = "debugger")]
             names,
         })
+    }
+
+    /// Code without loops and calls is not free either if there is much of it. So this
+    /// adds a loop with nothing in it now and then. Debuggers would stop at those.
+    fn count_long_code(&mut self) {
+        let is_long = self.code.len() - self.counted >= MAX_UNCOUNTED;
+        if cfg!(feature = "budget") && is_long && !self.loader.is_debugged {
+            self.emit(op::LOOP, 0, 0, 0, 0);
+            self.counted = self.code.len();
+        }
     }
 
     /// `positions` is where each instruction is in the code.

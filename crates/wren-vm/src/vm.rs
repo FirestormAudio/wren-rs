@@ -398,6 +398,7 @@ impl Vm {
     ) -> Result<Id<Class>, Raised> {
         let count = self.heap.class(superclass).methods.len();
         let mut methods = self.heap.with_capacity(count)?;
+        self.spend_work(count * size_of::<Method>());
         let parent = self.heap.class(superclass);
         methods.extend_from_slice(&parent.methods);
         let num_fields = parent.num_fields + num_fields;
@@ -431,6 +432,7 @@ impl Vm {
                 }
             }
             if result.is_ok() {
+                self.spend_work((index + 1 - methods.len()) * size_of::<Method>());
                 methods.resize(index + 1, Method::None);
             }
             self.heap.class_mut(class).methods = methods;

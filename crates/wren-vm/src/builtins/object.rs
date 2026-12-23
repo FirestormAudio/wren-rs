@@ -60,6 +60,7 @@ fn is(vm: &mut Vm, this: Value, class: Value, _: Value) -> Result<Value, Raised>
     };
     let mut class = Some(vm.class_of(this));
     while let Some(id) = class {
+        vm.spend_work(32);
         if id == wanted {
             return Ok(Value::TRUE);
         }

@@ -172,7 +172,7 @@ fn each_iteration_and_call_counts() {
         (1, "var x = 1 + 2\nx = [x, x].count"),
         (4, "for (i in 1..3) {}"),
         (3, "var f = Fn.new { 1 }\nf.call()\nf.call()"),
-        (2, "class A { static x { 1 } }\nA.x"),
+        (2, "A.x"),
         (2, "Rust.plain()"),
         // The function, the foreign method, and its call.
         (3, "Rust.call { 1 }"),
@@ -180,6 +180,7 @@ fn each_iteration_and_call_counts() {
         (4, "var f = Fiber.new { Fiber.yield() }\nf.call()\nf.call()"),
     ] {
         let mut vm = vm();
+        vm.interpret("main", "class A { static x { 1 } }").unwrap();
         vm.set_budget(Some(cost));
         assert_eq!(
             message(vm.interpret("main", source)),
@@ -188,7 +189,7 @@ fn each_iteration_and_call_counts() {
         );
         assert_eq!(vm.budget(), Some(0), "{source}");
         vm.set_budget(Some(cost - 1));
-        let again = source.replace("var ", "").replace("class A", "class B");
+        let again = source.replace("var ", "");
         assert_eq!(message(vm.interpret("main", &again)), SPENT, "{source}");
     }
 }
@@ -287,7 +288,7 @@ fn it_does_not_matter_which_loop_runs() {
         var run
         run = Fn.new {|depth|
             var before = [depth, \"%(depth)\"]
-            Rust.setBudget(depth % 2 == 0 ? 100000 : null)
+            Rust.setBudget(depth % 2 == 0 ? 1e12 : null)
             var inner = depth == 0 ? 0 : Rust.call { run.call(depth - 1) }
             var fiber = Fiber.new { Fiber.yield(before[1]) }
             return [before[0], fiber.call(), inner]
@@ -310,6 +311,17 @@ fn going_through_much_data_counts() {
         var same = text + \"a\"
         text = text + \"a\"
         var end = text + \"b\"
+        var short = \"a\" * 200
+        var same_strings = (1..5000).map {|i| short + \"a\" }.toList
+        var methods = (1..2000).map {|i| \"f%(i)() {}\" }.join(\"\n\")
+        var many_methods = \"{\n class Many {\n%(methods)\n}\n}\"
+        class A { construct new() {} }
+        var deep = A
+        for (i in 1..9000) {
+            class B is deep { construct new() {} }
+            deep = B
+        }
+        deep = deep.new()
         var twice = Fn.new {|f|
             f.call()
             f.call()
@@ -331,6 +343,14 @@ fn going_through_much_data_counts() {
         "System.write(text)",
         "Meta.compile(text)",
         "{}[text]",
+        "Num.fromString(text)",
+        "text[-1..0]",
+        "System.gc()",
+        // Each needs little.
+        "same_strings.indexOf(short + \"b\")",
+        "deep is Num",
+        "Meta.eval(many_methods)",
+        "Meta.eval(\"System.clock\n\" * 20000)",
     ] {
         let mut vm = vm();
         vm.interpret("main", setup).unwrap();
@@ -366,15 +386,42 @@ fn searching_a_map_for_long_counts() {
     let cost = |count: u64| {
         let mut vm = vm();
         vm.interpret("main", setup).unwrap();
-        vm.set_budget(Some(u64::MAX));
+        vm.set_budget(Some(1 << 40));
         let source = format!("insert.call({count})");
         vm.interpret("main", &source).unwrap();
-        u64::MAX - vm.budget().unwrap() - count
+        (1 << 40) - vm.budget().unwrap() - count
     };
-    assert!(cost(500) < 10);
-    let cost = cost(5000);
-    // Without counting them, looking at 12 million entries would be free.
-    assert!((8000..50_000).contains(&cost), "{cost}");
+    // For looking at 12 million entries, and 125 thousand.
+    let (many, few) = (cost(5000), cost(500));
+    assert!((500_000..2_000_000).contains(&many), "{many}");
+    assert!((5000..20_000).contains(&few), "{few}");
+}
+
+#[test]
+fn long_code_counts_each_time_it_runs() {
+    let cost = |statements: usize| {
+        let mut vm = vm();
+        let source = "x = System.clock\n".repeat(statements);
+        let source = format!("var x\nvar f = Fn.new {{\n{source}}}");
+        vm.interpret("main", &source).unwrap();
+        vm.set_budget(Some(1 << 40));
+        vm.interpret("main", "for (i in 1..10) f.call()").unwrap();
+        (1 << 40) - vm.budget().unwrap()
+    };
+    // Running the script, the iterations and the calls.
+    assert_eq!(cost(10), 21);
+    assert!((1000..10_000).contains(&cost(5000)), "{}", cost(5000));
+}
+
+#[test]
+fn all_work_of_many_small_steps_counts() {
+    let mut vm = vm();
+    vm.set_budget(Some(1 << 40));
+    // Each of these is less than a call.
+    let source = "List.filled(20, 0)\n".repeat(1000);
+    vm.interpret("main", &source).unwrap();
+    let cost = (1 << 40) - vm.budget().unwrap();
+    assert!((600..1000).contains(&cost), "{cost}");
 }
 
 /// Garbage is only collected when an instruction fails because of too little memory.
@@ -388,25 +435,29 @@ fn instructions_that_run_again_count_once() {
             min_heap_size: usize::MAX,
             ..Config::default()
         });
-        vm.set_budget(Some(1_000_000));
+        vm.set_budget(Some(1 << 40));
         let source = "
-            var down
-            down = Fn.new {|n| n == 0 ? [n] : down.call(n - 1) }
-            var half = \"x\" * 10000
-            for (i in 1..300) {
-                Fiber.new { down.call(i * 10) }.call()
-                var text = half + half
-                text[1..-1]
-                List.filled(3000, i)[0..-2]
+            var text = \"a\"
+            for (i in 1..20) text = text + text
+            for (i in 1..100) {
+                // With this one, the next one doesn't fit.
+                var copy = text[-1..-500000]
+                copy = text[-1..0]
+                copy = null
             }";
         vm.interpret("main", source).unwrap();
-        (vm.budget(), vm.stats().collections)
+        (vm.budget().unwrap(), vm.stats().collections as u64)
     };
     let (all, collections) = left(usize::MAX);
     assert_eq!(collections, 0);
-    for limit in [1_000_000, 1_100_000, 1_300_000] {
+    for limit in [2_500_000, 2_600_000] {
         let (budget, collections) = left(limit);
-        assert!(collections > 5, "{collections} with limit {limit}");
-        assert_eq!(budget, all, "limit {limit}");
+        assert!(collections > 10, "{collections} with limit {limit}");
+        // A copy is 36,864 calls. Marking the text and a new VM takes less.
+        let cost = (all - budget) / collections;
+        assert!(
+            (10_000..25_000).contains(&cost),
+            "{cost} with limit {limit}"
+        );
     }
 }

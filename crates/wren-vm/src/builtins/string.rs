@@ -114,6 +114,8 @@ fn substring(vm: &mut Vm, string: Id<Str>, slice: Slice) -> Result<Value, Raised
             return new_string(vm, copy);
         }
     }
+    // This goes through each character twice.
+    vm.spend_work(slice.count * 8);
     let source = bytes(vm, string);
     let len = slice
         .indices()
@@ -207,7 +209,8 @@ fn index_of_from(vm: &mut Vm, this: Value, needle: Value, start: Value) -> Resul
 /// Where `needle` first occurs.
 fn find(vm: &Vm, haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let found = search(haystack, needle);
-    vm.spend_work(found.unwrap_or(haystack.len()) + needle.len());
+    // Some take much longer than others that are as long.
+    vm.spend_work((found.unwrap_or(haystack.len()) + needle.len()) * 4);
     found
 }
 
