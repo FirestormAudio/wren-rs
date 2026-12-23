@@ -3,32 +3,47 @@
 use std::collections::HashMap;
 
 use tower_lsp::lsp_types::*;
-use wren_analyzer::index::{SymKind, Symbol, SymbolIndex};
+use wren_analyzer::index::{Receiver, SymKind, Symbol, SymbolIndex};
 use wren_syntax::ast::Severity;
 use wren_syntax::parser::parse;
 
-use crate::program::{Place, Program};
+use crate::program::{ClassName, Method, Place, Program};
 use crate::symbols::span_to_range;
 
 /// Instance methods of the classes that are built into the VM. Calls to these
 /// look the same as calls to methods of the program, so renaming would break one
 /// or the other.
-const BUILT_IN_METHODS: &str = " abs acos addAll all any arity asin atan attributes byteAt \
-    byteCount bytes call cbrt ceil clamp clear codePointAt codePoints contains containsKey cos \
-    count each endsWith error exp floor fraction from indexOf insert isDone isEmpty isInclusive \
-    isInfinity isInteger isNan iterate iterateByte iteratorValue join key keys log map max methods \
-    min name pow reduce remove removeAt replace round self sign sin skip sort split sqrt \
-    startsWith supertype swap take tan to toList toString transfer transferError trim trimEnd \
-    trimStart truncate try type value values where ";
+const BUILT_IN_METHODS: &str = " abs acos add addAll all any arity asin atan attributes \
+    byteAt byteAt_ byteCount byteCount_ bytes call cbrt ceil clamp clear codePointAt \
+    codePointAt_ codePoints contains containsKey cos count each endsWith error exp float floor \
+    fraction from indexOf insert int isDone isEmpty isInclusive isInfinity isInteger isNan \
+    iterate iterateByte_ iterate_ iteratorValue iteratorValue_ join key keyIteratorValue_ keys \
+    log log2 map max methods min name pow reduce remove removeAt replace round sample seed_ self \
+    shuffle sign sin skip sort split sqrt startsWith supertype swap take tan to toList toString \
+    transfer transferError trim trimEnd trimStart trim_ truncate try type value \
+    valueIteratorValue_ values where quicksort_ partition_ addCore_ is same ";
 
-/// The places to change to rename the symbol at `offset`, or why it cannot be
-/// renamed.
-fn renamable(program: &Program, offset: usize) -> Result<Vec<Place>, String> {
-    let index = &program.files[0].doc.index;
+/// Methods that every object has.
+const OBJECT_METHODS: [&str; 2] = ["toString", "type"];
+
+/// Methods that every class has.
+const CLASS_METHODS: [&str; 5] = ["attributes", "name", "supertype", "toString", "type"];
+
+fn is_built_in_method(name: &str) -> bool {
+    BUILT_IN_METHODS.contains(&format!(" {name} "))
+}
+
+/// The symbol at `offset` and the places to change to rename it, or why it
+/// cannot be renamed.
+fn renamable(program: &Program, offset: usize) -> Result<(Option<Method>, Vec<Place>), String> {
     let places = program.places_at(offset);
-    if let Some(Symbol::Instance { name, .. }) = index.symbol_at(offset) {
-        if BUILT_IN_METHODS.contains(&format!(" {name} ")) {
-            return Err(format!("'{name}' is also a method of a built-in class"));
+    let method = program.method_at(offset);
+    if let Some(method) = &method {
+        if method.class.is_none() && is_built_in_method(&method.name) {
+            return Err(format!(
+                "'{}' is also a method of a built-in class",
+                method.name
+            ));
         }
     }
     let Some(definition) = places.iter().find(|place| place.ref_kind.is_none()) else {
@@ -36,18 +51,185 @@ fn renamable(program: &Program, offset: usize) -> Result<Vec<Place>, String> {
     };
     let name =
         &program.files[definition.file].doc.source[definition.span.start..definition.span.end];
-    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    if !name.chars().all(is_name) || name.is_empty() {
+    if !name.chars().all(is_name_char) || name.is_empty() {
         return Err("This is not a name".to_string());
     }
-    Ok(places)
+    if let Some(method) = &method {
+        check_calls(program, method)?;
+        check_super_calls(program, method)?;
+    }
+    if method.is_some() || program.is_visible_in_other_files(*definition) {
+        check_files(program, name, &places)?;
+    }
+    Ok((method, places))
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Fail if a call may or may not be to `method`.
+fn check_calls(program: &Program, method: &Method) -> Result<(), String> {
+    let (name, shape) = (&method.name, method.shape);
+    let has_static = program.files.iter().any(|file| {
+        let index = &file.doc.index;
+        (0..index.definitions.len()).any(|id| {
+            matches!(index.symbol_of_definition(id),
+                Symbol::Static { name: n, shape: s, .. } if n == *name && s == shape)
+        })
+    });
+    for (position, file) in program.files.iter().enumerate() {
+        for reference in &file.doc.index.references {
+            let Some(member) = &reference.member else {
+                continue;
+            };
+            if reference.name != *name || member.shape != shape {
+                continue;
+            }
+            let is_uncertain = match &member.receiver {
+                Receiver::Instance(_) => false,
+                Receiver::Unknown => has_static,
+                Receiver::Class(class) => match program.class_named(position, class) {
+                    ClassName::Class(..) | ClassName::BuiltIn => false,
+                    ClassName::Variable => has_static,
+                    ClassName::Unknown => true,
+                },
+            };
+            if is_uncertain {
+                let range = span_to_range(reference.span, &file.doc.source);
+                return Err(format!(
+                    "It is not certain which method is called by '{name}' in line {} of {}",
+                    range.start.line + 1,
+                    file.uri.path()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail if `super(...)` in a method with the same name refers to `method`, or
+/// would refer to something else if `method` had another name.
+fn check_super_calls(program: &Program, method: &Method) -> Result<(), String> {
+    for (position, file) in program.files.iter().enumerate() {
+        let index = &file.doc.index;
+        for call in &index.super_calls {
+            let caller = &index.definitions[call.method];
+            if caller.name != method.name {
+                continue;
+            }
+            let caller_shape = caller.shape == Some(method.shape);
+            let class = caller.container.as_deref().unwrap_or("");
+            let is_tied = match (&method.class, index.symbol_of_definition(call.method)) {
+                // Methods with the same name and shape are renamed together.
+                (None, Symbol::Instance { .. }) => caller_shape != (call.shape == method.shape),
+                (Some(renamed), Symbol::Static { .. }) => {
+                    let class = program.class_named(position, class);
+                    let is_caller = class == *renamed && caller_shape;
+                    let is_called =
+                        call.shape == method.shape && program.is_subclass(&class, renamed);
+                    is_caller || is_called
+                }
+                _ => false,
+            };
+            if is_tied {
+                return Err(format!(
+                    "The method with this name in class '{class}' calls the one of its \
+                     superclass with 'super', which needs them to have the same name"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail if a file may use `name`, but that cannot be told for sure.
+fn check_files(program: &Program, name: &str, places: &[Place]) -> Result<(), String> {
+    for file in &program.files {
+        let mut words = file.doc.source.split(|c| !is_name_char(c));
+        if words.any(|word| word == name) && has_syntax_error(&file.doc.source) {
+            return Err(format!("There is a syntax error in {}", file.uri.path()));
+        }
+    }
+    for (uri, import) in &program.uncertain_imports {
+        let last = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+        let is_used = places.iter().any(|place| {
+            let path = program.files[place.file].uri.path().to_string();
+            last(path.trim_end_matches(".wren")) == last(import)
+        });
+        if is_used {
+            return Err(format!(
+                "It is not certain which file is meant by import \"{import}\" in {}",
+                uri.path()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_syntax_error(source: &str) -> bool {
+    let diagnostics = parse(source).diagnostics;
+    diagnostics.iter().any(|d| d.severity == Severity::Error)
+}
+
+/// Fail if a class would override a method, or stop doing so, if `method` was
+/// called `new_name`.
+fn check_overrides(program: &Program, method: &Method, new_name: &str) -> Result<(), String> {
+    let built_in = Err(format!(
+        "'{new_name}' is also a method of a built-in superclass"
+    ));
+    if method.class.is_some() {
+        return if CLASS_METHODS.contains(&new_name) {
+            built_in
+        } else {
+            Ok(())
+        };
+    }
+    if OBJECT_METHODS.contains(&new_name) {
+        return built_in;
+    }
+
+    // The classes that have an instance method with this name.
+    let classes_with = |name: &str| {
+        let symbol = Symbol::Instance {
+            name: name.to_string(),
+            shape: method.shape,
+        };
+        let mut classes = Vec::new();
+        for (position, file) in program.files.iter().enumerate() {
+            let index = &file.doc.index;
+            for (id, def) in index.definitions.iter().enumerate() {
+                if index.symbol_of_definition(id) == symbol {
+                    let class = def.container.as_deref().unwrap_or("");
+                    classes.push((program.class_named(position, class), class.to_string()));
+                }
+            }
+        }
+        classes
+    };
+    let others = classes_with(new_name);
+    for (class, _) in classes_with(&method.name) {
+        let ancestors = program.ancestors(&class);
+        if is_built_in_method(new_name) && ancestors.contains(&ClassName::BuiltIn) {
+            return built_in;
+        }
+        for (other, name) in &others {
+            if ancestors.contains(other) || program.is_subclass(other, &class) {
+                return Err(format!(
+                    "Class '{name}' already has a method '{new_name}', and one of the classes \
+                     inherits from the other"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Prepare rename — check if the symbol at `offset` can be renamed and return
 /// the range of the identifier.
 pub fn prepare_rename(program: &Program, offset: usize) -> Option<PrepareRenameResponse> {
     let source = &program.files[0].doc.source;
-    let places = renamable(program, offset).ok()?;
+    let (_, places) = renamable(program, offset).ok()?;
     places
         .iter()
         .find(|p| p.file == 0 && p.span.start <= offset && offset < p.span.end)
@@ -56,7 +238,10 @@ pub fn prepare_rename(program: &Program, offset: usize) -> Option<PrepareRenameR
 
 /// The edits that rename the symbol at `offset`, or why it cannot be renamed.
 pub fn rename(program: &Program, offset: usize, new_name: &str) -> Result<WorkspaceEdit, String> {
-    let places = renamable(program, offset)?;
+    let (method, places) = renamable(program, offset)?;
+    if let Some(method) = &method {
+        check_overrides(program, method, new_name)?;
+    }
 
     let mut by_file: HashMap<usize, Vec<(Place, String)>> = HashMap::new();
     for place in places {
@@ -251,6 +436,217 @@ class B {
                 "import \"./a\" for Baz as Bar\nBar.new()",
             ]
         );
+    }
+
+    /// Expects that renaming in the first file is refused for a reason.
+    fn refuses(files: &[(&str, &str)], at: &str, new_name: &str, reason: &str) {
+        let error = renamed(files, at, new_name).expect_err(at);
+        assert!(error.contains(reason), "{at}: {error}");
+    }
+
+    fn refuses_one(source: &str, at: &str, new_name: &str, reason: &str) {
+        refuses(&[("a.wren", source)], at, new_name, reason);
+    }
+
+    #[test]
+    fn refuses_methods_that_super_calls_by_name() {
+        let source = "class A {
+  construct new() {}
+  construct other() {}
+  f() { 1 }
+  f(x) { x }
+  g(x) { x }
+}
+class B is A {
+  construct new() { super() }
+  f() { super(1) }
+  g(x) { super(x) }
+}
+class C {
+  construct new() {}
+}";
+        refuses_one(source, "new", "make", "super");
+        refuses_one(source, "new() { super", "make", "super");
+        refuses_one(source, "f()", "h", "super");
+        refuses_one(source, "f(x)", "h", "super");
+        assert!(renamed_one(source, "other", "make").is_ok());
+        assert!(renamed_one(source, "g", "h").is_ok());
+
+        let files = [
+            ("a.wren", "class A {\n  construct new() {}\n}"),
+            (
+                "b.wren",
+                "import \"./a\" for A as X\nclass B is X {\n  construct new() { super() }\n}",
+            ),
+        ];
+        refuses(&files, "new", "make", "super");
+    }
+
+    #[test]
+    fn constructors_of_unrelated_classes_can_be_renamed() {
+        let source = "class C {\n  construct new() {}\n}
+class A {\n  construct new() {}\n}
+class B is A {\n  construct new() { super() }\n}\nC.new()";
+        let result = renamed_one(source, "new", "make").unwrap();
+        assert!(
+            result.starts_with("class C {\n  construct make() {}\n}\nclass A {\n  construct new")
+        );
+        assert!(result.ends_with("C.make()"));
+    }
+
+    #[test]
+    fn refuses_to_override_or_be_overridden() {
+        let source = "class B {
+  m { 1 }
+  n { m }
+}
+class C is B {
+  q { 2 }
+}
+class D {
+  r { 3 }
+}";
+        refuses_one(source, "m {", "q", "'C'");
+        refuses_one(source, "q {", "m", "'B'");
+        refuses_one(source, "m {", "toString", "built-in");
+        assert!(renamed_one(source, "m {", "r").is_ok());
+        assert!(renamed_one(source, "m {", "count").is_ok());
+
+        refuses_one(
+            "class S is Sequence {\n  m { 1 }\n}",
+            "m",
+            "count",
+            "built-in",
+        );
+        let files = [
+            ("a.wren", "class B {\n  m { 1 }\n}"),
+            (
+                "b.wren",
+                "import \"./a\" for B\nclass C is B {\n  q { 2 }\n}",
+            ),
+            (
+                "c.wren",
+                "import \"./b\" for C\nclass D is C {\n  s { 2 }\n}",
+            ),
+        ];
+        refuses(&files, "m", "q", "'C'");
+        refuses(&files, "m", "s", "'D'");
+    }
+
+    #[test]
+    fn imported_variables_can_hold_objects() {
+        let files = [
+            (
+                "a.wren",
+                "class C {\n  construct new() {}\n  get { 1 }\n}\nvar Config = C.new()",
+            ),
+            ("b.wren", "import \"./a\" for Config\nConfig.get"),
+        ];
+        let result = renamed(&files, "get", "load").unwrap();
+        assert!(result[1].ends_with("Config.load"));
+        let reversed = [files[1], files[0]];
+        assert_eq!(renamed(&reversed, "get", "load").unwrap()[1], result[0]);
+
+        let missing = [
+            files[0],
+            ("b.wren", "import \"./gone\" for X\nimport \"./a\"\nX.get"),
+        ];
+        refuses(&missing, "get", "load", "b.wren");
+    }
+
+    #[test]
+    fn refuses_static_methods_that_unknown_values_may_have() {
+        let class = "class B {\n  construct new() {}\n  static make { 1 }\n}\n";
+        for call in ["var K = B\nK.make", "B.new().type.make"] {
+            refuses_one(&format!("{class}{call}"), "make", "create", "'make'");
+        }
+        let both = format!("{class}class D {{\n  make {{ 2 }}\n}}\nFn.new {{|x| x.make }}");
+        refuses_one(&both, "make {", "create", "'make'");
+        refuses_one(&both, "make { 2", "create", "'make'");
+        assert!(renamed_one(&format!("{class}B.make"), "make", "create").is_ok());
+    }
+
+    #[test]
+    fn finds_the_program_of_imports() {
+        let files = [
+            ("app/util.wren", "class U {}"),
+            ("app/main.wren", "import \"lib/x\"\nimport \"util\""),
+            ("app/lib/x.wren", "import \"util\" for U\nU"),
+        ];
+        let result = renamed(&files, "U", "V").unwrap();
+        assert_eq!(result[2], "import \"util\" for V\nV");
+
+        // It is not known which program this belongs to.
+        let unknown = [files[0], ("other/y.wren", "import \"util\" for U\nU")];
+        refuses(&unknown, "U", "V", "import \"util\"");
+        // This could be either.
+        let two = [
+            files[0],
+            files[1],
+            files[2],
+            ("app/lib/util.wren", "var U = 1"),
+        ];
+        refuses(&two, "U", "V", "import \"util\"");
+        // Local variables do not matter for other files.
+        let local = [("app/util.wren", "{\n  var u = 1\n}"), unknown[1]];
+        assert!(renamed(&local, "u", "v").is_ok());
+    }
+
+    #[test]
+    fn refuses_names_that_do_not_compile() {
+        assert!(renamed_one("var aa = 1", "aa", "System").is_err());
+        assert!(renamed_one("Fn.new { Foo }\nvar Foo = 1", "Foo", "foo").is_err());
+        assert!(renamed_one("Fn.new { Foo }\nvar Foo = 1", "Foo", "Bar").is_ok());
+        assert!(renamed_one("var Foo = Fn.new { Foo }", "Foo", "foo").is_err());
+        assert!(renamed_one("var Foo = 1\nFoo", "Foo", "foo").is_ok());
+    }
+
+    #[test]
+    fn refuses_files_with_syntax_errors() {
+        let broken = "class A {\n  t { this.x = 3\n x = x + 1\n return x }\n  x=(v) {}\n}";
+        refuses_one(broken, "x=(", "y", "syntax error");
+        let files = [
+            ("a.wren", "class A {}\nclass B {}"),
+            ("b.wren", "import \"./a\" for A\nvar x = (A"),
+        ];
+        refuses(&files, "A", "C", "syntax error");
+        assert!(renamed(&files, "B", "C").is_ok());
+    }
+
+    /// Checks the list against the sources of the built-in modules.
+    #[test]
+    fn knows_all_methods_of_built_in_classes() {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ext/wren/src");
+        let read = |path: &str| std::fs::read_to_string(sources.join(path)).unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for path in [
+            "vm/wren_core.wren",
+            "optional/wren_opt_random.wren",
+            "optional/wren_opt_meta.wren",
+        ] {
+            let index = SymbolIndex::build(&parse(&read(path)).module);
+            for (id, def) in index.definitions.iter().enumerate() {
+                if let Symbol::Instance { .. } = index.symbol_of_definition(id) {
+                    names.insert(def.name.clone());
+                }
+            }
+        }
+        for line in read("vm/wren_core.c").lines() {
+            // PRIMITIVE(vm->listClass, "add(_)", list_add);
+            let line = line.trim();
+            if line.starts_with("PRIMITIVE(") && !line.contains("->obj.classObj") {
+                let signature = line.split('"').nth(1).unwrap_or("");
+                let end = signature.find(['(', '=']).unwrap_or(signature.len());
+                names.insert(signature[..end].to_string());
+            }
+        }
+        assert!(names.len() > 80, "{names:?}");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+            .filter(|name| !is_built_in_method(name))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

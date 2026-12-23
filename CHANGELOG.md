@@ -13,7 +13,8 @@ Embedding:
 
 - `WrenError` is the only error type. `CBackendError`, `vm::Result` and `WrenVmResult` are gone. Its variants contain structs with the diagnostics, or the message and stack trace
 - `WrenSlotApi` can only be implemented by this crate. Reading lists and variables returns a `WrenResult`, and methods that take a raw handle are `unsafe`
-- Reading a slot that is missing or has another type is an error, instead of returning whatever is in memory
+- Reading a slot that is missing or has another type is an error, instead of returning whatever is in memory. New slots hold null
+- `make_call_handle` returns null for more than 16 parameters, and `call` only accepts handles made by it
 - `WrenForeign` requires `'static`, and has no `finalize` and `size_of`. Implement `Drop` instead
 - `FinalizerFn` is a C function pointer, and only needed for objects made without `new_foreign`
 - `#[wren_class(name = "...", module = "...")]` is an option of `#[derive(WrenForeign)]` instead of a macro
@@ -50,16 +51,24 @@ Compiler and tools:
   - jumps over more than 64 KB of bytecode, which now are a compile error
   - deeply nested code
   - programs with an allocator other than the one of the system
+  - foreign methods that use more slots than they were called with
+  - objects of a foreign class that the host does not know
+  - private methods of `Meta`, and modules of the host named `random` or `meta`
 - Panics in foreign methods abort the fiber instead of the process
 - Foreign objects are dropped when they are collected. They used to leak
 - Wrong results:
   - constant expressions with negative numbers and bitwise operators, such as `-1 & 255`
   - `super` in static methods, setters and operators, and `super.foo()` if there also is a getter `foo`
   - `Meta.compileExpression`
+  - `return` in a function inside a constructor
+  - lists, maps, interpolation and classes where a local variable is named `List`, `Map` or `Object`
+  - more static fields than there is room for, which overwrote other variables
+  - attributes that start with `#!` on the first line
+- Block parameters can be on several lines
 - Compile errors in imported modules are reported, and have the right module and line
 - The macros work in crates that only depend on `wren`
-- Renaming a symbol in the language server no longer renames everything else with the same name
-- The analyzer reports module variables that are declared twice, and no longer reports parameters that are only assigned, or `this` in static methods
+- Renaming a symbol in the language server no longer renames everything else with the same name. It is refused if it is not certain what has to change
+- The analyzer reports module variables that are declared twice, have the name of a built-in class, or are used too early, and no longer reports parameters that are only assigned, or `this` in static methods
 - Breakpoints only apply to the file they are in, not to all files with that name
 
 ### Removed

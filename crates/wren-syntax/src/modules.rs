@@ -51,6 +51,15 @@ pub fn is_relative(name: &str) -> bool {
     name.starts_with("./") || name.starts_with("../")
 }
 
+/// Whether what an import refers to depends on which program is running.
+pub fn depends_on_program(name: &str) -> bool {
+    let name = name.replace('\\', "/");
+    !BUILT_IN.contains(&name.as_str())
+        && !is_relative(&name)
+        && !name.starts_with('/')
+        && !has_drive(&name)
+}
+
 fn has_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
 }

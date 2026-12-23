@@ -27,6 +27,33 @@ pub use wren_syntax::ast::Severity;
 use alloc::string::String;
 use wren_syntax::span::Span;
 
+/// The classes that every module can use without importing them.
+pub const CORE_CLASSES: [&str; 23] = [
+    "Bool",
+    "Class",
+    "ClassAttributes",
+    "Fiber",
+    "Fn",
+    "List",
+    "Map",
+    "MapEntry",
+    "MapKeySequence",
+    "MapSequence",
+    "MapValueSequence",
+    "Null",
+    "Num",
+    "Object",
+    "Range",
+    "Sequence",
+    "SkipSequence",
+    "String",
+    "StringByteSequence",
+    "StringCodePointSequence",
+    "System",
+    "TakeSequence",
+    "WhereSequence",
+];
+
 /// A diagnostic message from the analyzer.
 #[derive(Debug, Clone)]
 pub struct AnalyzerDiagnostic {

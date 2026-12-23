@@ -167,6 +167,16 @@ pub struct SymbolIndex {
     pub imports: Vec<ImportInfo>,
     /// Definitions of names that their scope already has, and the previous one.
     pub(crate) redeclared: Vec<(DefId, DefId)>,
+    /// Calls that do not name the method, and so are not references.
+    pub super_calls: Vec<SuperCall>,
+}
+
+/// A call to the method with the same name in the superclass, as in `super(1)`.
+#[derive(Debug, Clone)]
+pub struct SuperCall {
+    /// The method that contains the call.
+    pub method: DefId,
+    pub shape: Shape,
 }
 
 /// Information about a single import statement.
@@ -381,6 +391,8 @@ struct IndexBuilder {
     /// Fields, by the class they are in and their name.
     fields: BTreeMap<(DefId, String), DefId>,
     current_class: Option<DefId>,
+    current_method: Option<DefId>,
+    super_calls: Vec<SuperCall>,
     in_static_method: bool,
     /// Variables to look up in the module once all of it was visited.
     module_references: Vec<usize>,
@@ -411,6 +423,7 @@ impl IndexBuilder {
             references: self.references,
             imports: self.imports,
             redeclared: self.redeclared,
+            super_calls: self.super_calls,
         }
     }
 
@@ -638,9 +651,17 @@ impl IndexBuilder {
                     .iter()
                     .position(|def| def.kind == SymKind::Class && def.name == *name)
             });
-            let receiver = superclass.map_or(Receiver::Unknown, Receiver::Instance);
+            let receiver = match superclass {
+                // The superclass of all classes of classes.
+                _ if self.in_static_method => Receiver::Class("Class".to_owned()),
+                Some(superclass) => Receiver::Instance(superclass),
+                None => Receiver::Unknown,
+            };
             let receiver = PendingReceiver::Known(receiver);
             self.add_member_ref(method, *span, ref_kind, shape, receiver);
+        } else if let Some(method) = self.current_method {
+            let shape = Self::call_shape(call.args.as_ref(), call.block_arg.as_deref());
+            self.super_calls.push(SuperCall { method, shape });
         }
         wren_syntax::visitor::walk_super(self, call);
     }
@@ -846,6 +867,7 @@ impl SyntaxVisitor for IndexBuilder {
         def.is_static = method.is_static;
         def.shape = Some(Self::method_shape(signature));
 
+        let outer_method = self.current_method.replace(id);
         let outer_static = self.in_static_method;
         self.in_static_method = method.is_static;
         self.scopes.push(Scope {
@@ -874,6 +896,7 @@ impl SyntaxVisitor for IndexBuilder {
         }
         self.scopes.pop();
         self.in_static_method = outer_static;
+        self.current_method = outer_method;
     }
 
     fn visit_stmt(&mut self, stmt: &Stmt) {

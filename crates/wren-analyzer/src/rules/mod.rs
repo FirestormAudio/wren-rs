@@ -212,6 +212,33 @@ mod tests {
     }
 
     #[test]
+    fn module_variables_follow_the_rules_of_the_compiler() {
+        let errors = |source: &str| {
+            let diagnostics = analyze(source);
+            let errors = diagnostics.iter().filter(|d| d.severity == Severity::Error);
+            errors.count()
+        };
+        for source in [
+            "var System = 1\nSystem",
+            "class List {}",
+            "Fn.new { a }\nvar a = 1",
+            "var a = Fn.new { a }",
+        ] {
+            assert_eq!(errors(source), 1, "{source}");
+        }
+        for source in [
+            "{\n  var List = 1\n  List\n}",
+            "Fn.new { A }\nvar A = 1",
+            "var A = Fn.new { A }",
+            "var a = 1\nFn.new { a }",
+            "class a {\n  static b { a }\n}",
+            "class A {\n  b { c }\n  c { 1 }\n}\nvar c = 1\nc",
+        ] {
+            assert_eq!(errors(source), 0, "{source}");
+        }
+    }
+
+    #[test]
     fn redeclaring_a_module_variable_is_an_error() {
         assert_eq!(errors("var x = 1\nvar x = x").len(), 1);
         assert_eq!(errors("class A {}\nimport \"a\" for A").len(), 1);
