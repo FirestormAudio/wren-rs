@@ -412,9 +412,18 @@ impl Vm {
         let index = usize::from(symbol);
         if self.heap.class(class).methods.len() <= index {
             let mut methods = take(&mut self.heap.class_mut(class).methods);
-            let result = self.heap.reserve(&mut methods, index + 1);
+            let mut result = Ok(());
+            if methods.capacity() <= index {
+                // Not more than all methods need that have a name now.
+                let spare = (index + index / 8).min(self.symbols.len());
+                result = self.heap.reserve(&mut methods, spare.max(index + 1));
+                if result.is_err() {
+                    self.heap.take_shortage();
+                    result = self.heap.reserve(&mut methods, index + 1);
+                }
+            }
             if result.is_ok() {
-                methods.resize(methods.capacity(), Method::None);
+                methods.resize(index + 1, Method::None);
             }
             self.heap.class_mut(class).methods = methods;
             result?;
@@ -734,5 +743,46 @@ mod tests {
         assert_eq!(index(f64::INFINITY), Err("Index out of bounds.".into()));
         assert_eq!(index(0.5), Err("Index must be an integer.".into()));
         assert_eq!(index(f64::NAN), Err("Index must be an integer.".into()));
+    }
+
+    #[test]
+    fn a_table_of_methods_seldom_moves() {
+        let mut vm = Vm::bare(Config::default());
+        let name = vm.string("A");
+        let class = vm.new_class(name, vm.core.object, 0).unwrap();
+        let mut sizes = std::collections::BTreeSet::new();
+        let names: Vec<_> = (0..20_000)
+            .map(|number| std::format!("method{number}"))
+            .collect();
+        // Those of a class are known when it is compiled.
+        for name in &names {
+            vm.symbols.intern(name);
+        }
+        for signature in &names {
+            vm.install(
+                class,
+                signature,
+                Method::Primitive(|_, this, _, _| Ok(this)),
+            );
+            sizes.insert(vm.heap.class(class).methods.capacity());
+        }
+        assert!(sizes.len() < 60, "{}", sizes.len());
+    }
+
+    #[test]
+    fn a_table_of_methods_grows_by_little_if_there_is_no_more_memory() {
+        let mut vm = Vm::bare(Config::default());
+        let name = vm.string("A");
+        let class = vm.new_class(name, vm.core.object, 0).unwrap();
+        for number in 0..3000 {
+            vm.symbols.intern(&std::format!("method{number}"));
+        }
+        let method = Method::Primitive(|_, this, _, _| Ok(this));
+        vm.set_method(class, 1999, method).unwrap();
+        vm.heap
+            .set_max(vm.heap.memory() + 2100 * size_of::<Method>());
+        assert!(vm.set_method(class, 2000, method).is_ok());
+        assert!(!vm.heap.has_shortage());
+        assert!(vm.set_method(class, 2500, method).is_err());
     }
 }

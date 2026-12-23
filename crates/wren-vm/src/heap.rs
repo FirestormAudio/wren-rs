@@ -1105,7 +1105,7 @@ impl Heap {
     }
 
     /// Whether an instruction failed because of too little memory.
-    #[cfg(feature = "budget")]
+    #[cfg(any(feature = "budget", test))]
     pub(crate) fn has_shortage(&self) -> bool {
         self.shortage.is_some()
     }
