@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 
 use crate::builtins;
 use crate::heap::{Class, Heap, Instance, Limits, Method, Upvalue};
+use crate::interpreter::Frame;
+use crate::loader::{Function, Program};
 use crate::symbols::Symbols;
 use crate::value::{Id, Kind, Value};
 
@@ -66,6 +68,7 @@ pub(crate) struct FunctionId(pub(crate) u32);
 pub(crate) struct CoreClasses {
     pub(crate) object: Id<Class>,
     pub(crate) class: Id<Class>,
+    pub(crate) object_metaclass: Id<Class>,
     pub(crate) bool: Id<Class>,
     pub(crate) fiber: Id<Class>,
     pub(crate) function: Id<Class>,
@@ -84,20 +87,61 @@ pub struct Vm {
     pub(crate) heap: Heap,
     pub(crate) symbols: Symbols,
     pub(crate) core: CoreClasses,
+    pub(crate) functions: Vec<Function>,
+    pub(crate) program: Program,
+    /// The slots of all functions that are running, and some more. While the
+    /// interpreter runs, it has this and the code to itself.
+    pub(crate) stack: Vec<Value>,
+    /// The functions that are waiting for the one that runs.
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) open_upvalues: OpenUpvalues,
     /// The error that a script raised, or `null`.
     pub(crate) error: Value,
-    /// `System.gc()` was called. The interpreter collects at the next chance.
-    pub(crate) wants_collection: bool,
 }
 
 impl Vm {
     /// Create a VM whose built-in classes have their primitive methods, but not
     /// those written in Wren.
+    #[cfg(test)]
     pub(crate) fn bare(config: Config) -> Self {
+        let mut vm = Self::with_object(config);
+        for (name, slot) in CORE_CLASSES {
+            let name = vm.heap.string(name.as_bytes());
+            let class = vm.new_class(name, vm.core.object, 0);
+            *slot(&mut vm.core) = class;
+        }
+        builtins::install(&mut vm);
+        vm
+    }
+
+    /// Create a VM with all built-in classes.
+    pub(crate) fn with_core(config: Config) -> Self {
+        let mut vm = Self::with_object(config);
+        let core = vm.module(None);
+        for class in [vm.core.object, vm.core.class, vm.core.object_metaclass] {
+            let name = vm.text(vm.heap.class(class).name);
+            vm.program.define(core, &name, class.into());
+        }
+        let function = vm.load(None, include_str!("core.wren"));
+        let function = function.expect("the core module compiles");
+        vm.call(function).expect("the core module runs");
+        for (name, slot) in CORE_CLASSES {
+            let class = vm.program.variable(core, name);
+            *slot(&mut vm.core) = class
+                .and_then(Value::as_object)
+                .expect("the core module defines the class");
+        }
+        builtins::install(&mut vm);
+        vm
+    }
+
+    /// Create a VM with only `Object`, `Class`, and the metaclass of `Object`.
+    fn with_object(config: Config) -> Self {
         let mut heap = Heap::new(Limits {
             initial: config.initial_heap_size,
             min: config.min_heap_size,
             growth: config.heap_growth_percent,
+            max: config.max_heap_size,
         });
 
         // These three refer to each other.
@@ -119,22 +163,28 @@ impl Vm {
             config,
             heap,
             symbols: Symbols::new(),
+            // The core module defines the others.
             core: CoreClasses {
                 object,
                 class,
-                bool: object,
-                fiber: object,
-                function: object,
-                list: object,
-                map: object,
-                null: object,
-                num: object,
-                range: object,
-                string: object,
-                system: object,
+                object_metaclass,
+                bool: class,
+                fiber: class,
+                function: class,
+                list: class,
+                map: class,
+                null: class,
+                num: class,
+                range: class,
+                string: class,
+                system: class,
             },
+            functions: Vec::new(),
+            program: Program::default(),
+            stack: Vec::new(),
+            frames: Vec::new(),
+            open_upvalues: Vec::new(),
             error: Value::NULL,
-            wants_collection: false,
         };
         // A subclass copies the methods, so the superclass needs them first.
         builtins::object::install_object(&mut vm);
@@ -142,13 +192,6 @@ impl Vm {
         builtins::object::install_class(&mut vm);
         vm.inherit(object_metaclass, class);
         builtins::object::install_object_metaclass(&mut vm);
-
-        for (name, slot) in CORE_CLASSES {
-            let name = vm.heap.string(name.as_bytes());
-            let class = vm.new_class(name, object, 0);
-            *slot(&mut vm.core) = class;
-        }
-        builtins::install(&mut vm);
         vm
     }
 
@@ -219,14 +262,14 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn class_of(&self, value: Value) -> Id<Class> {
+        if let Some(id) = value.as_object::<Instance>() {
+            return self.heap.instance_class(id);
+        }
         if value.is_number() {
             return self.core.num;
         }
         match value.kind() {
-            Some(Kind::Instance) => match value.as_object::<Instance>() {
-                Some(id) => self.heap.instance_class(id),
-                None => self.core.object,
-            },
+            Some(Kind::Instance) => self.core.object,
             Some(Kind::Class) => match value.as_object::<Class>() {
                 Some(id) => self.heap.class(id).metaclass.unwrap_or(self.core.class),
                 None => self.core.object,
@@ -328,19 +371,25 @@ impl Vm {
         self.heap.string(text.as_bytes())
     }
 
+    /// The text of a string, for showing it to the user.
+    pub(crate) fn text(&self, string: Value) -> String {
+        String::from_utf8_lossy(self.bytes(string).unwrap_or_default()).into_owned()
+    }
+
     /// The error as text, for reporting it to the program.
     pub(crate) fn error_text(&self) -> String {
         match self.bytes(self.error) {
-            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Some(_) => self.text(self.error),
             None => String::from("[error object]"),
         }
     }
 
-    /// Placeholder for the interpreter: mark what the VM itself refers to.
+    /// Mark the built-in classes and the error.
     pub(crate) fn mark_core(heap: &mut Heap, core: &CoreClasses, error: Value) {
         for class in [
             core.object,
             core.class,
+            core.object_metaclass,
             core.bool,
             core.fiber,
             core.function,

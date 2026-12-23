@@ -62,7 +62,12 @@ pub(crate) enum Method {
     Primitive(Primitive),
     /// `Fn.call`: calls the receiver, which is a closure.
     CallFn,
-    Block(Id<Closure>),
+    /// A method written in Wren, and where its code starts.
+    Block(Id<Closure>, u32),
+    /// A method that only returns this field of the receiver.
+    GetField(u8),
+    /// A method that only sets this field to its argument, and returns that.
+    SetField(u8),
 }
 
 pub(crate) struct Class {
@@ -461,6 +466,8 @@ pub(crate) struct Limits {
     /// How much the heap may grow until the next collection, in percent of what
     /// is in use after the last one.
     pub(crate) growth: usize,
+    /// Collect at this size, no matter how much is in use after the last time.
+    pub(crate) max: usize,
 }
 
 pub(crate) struct Heap {
@@ -517,7 +524,7 @@ impl Heap {
             classes: Arena::new(),
             gray: Vec::new(),
             size: 0,
-            threshold: limits.initial,
+            threshold: limits.initial.min(limits.max),
             limits,
         }
     }
@@ -587,6 +594,11 @@ impl Heap {
         self.size >= self.threshold
     }
 
+    /// Collect at the next chance.
+    pub(crate) fn collect_soon(&mut self) {
+        self.threshold = 0;
+    }
+
     /// Collect garbage. `mark_roots` has to call [`Heap::mark`] with everything
     /// that is in use.
     pub(crate) fn collect(&mut self, mark_roots: impl FnOnce(&mut Self)) {
@@ -603,7 +615,9 @@ impl Heap {
             + self.classes.sweep();
         self.size = self.size.saturating_sub(freed);
         let growth = self.size / 100 * self.limits.growth;
-        self.threshold = (self.size + growth).max(self.limits.min);
+        self.threshold = (self.size + growth)
+            .max(self.limits.min)
+            .min(self.limits.max);
     }
 
     #[inline]
@@ -662,7 +676,7 @@ impl Heap {
                 self.mark(class.into());
             }
             for index in 0..self.class(id).methods.len() {
-                if let Method::Block(closure) = self.class(id).methods[index] {
+                if let Method::Block(closure, _) = self.class(id).methods[index] {
                     self.mark(closure.into());
                 }
             }
@@ -679,6 +693,7 @@ mod tests {
             initial: 1 << 20,
             min: 1 << 10,
             growth: 50,
+            max: usize::MAX,
         })
     }
 

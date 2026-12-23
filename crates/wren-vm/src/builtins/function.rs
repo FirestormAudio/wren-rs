@@ -2,6 +2,7 @@
 
 use alloc::format;
 
+use crate::builtins::receiver;
 use crate::heap::{Closure, Method};
 use crate::value::Value;
 use crate::vm::{Raised, Vm};
@@ -12,6 +13,7 @@ const MAX_PARAMETERS: usize = 16;
 pub(crate) fn install(vm: &mut Vm) {
     let class = vm.core.function;
     vm.static_primitive(class, "new(_)", new);
+    vm.primitive(class, "arity", arity);
     vm.primitive(class, "toString", to_string);
     for count in 0..=MAX_PARAMETERS {
         let parameters = ["_"; MAX_PARAMETERS][..count].join(",");
@@ -25,6 +27,12 @@ fn new(vm: &mut Vm, _: Value, function: Value, _: Value) -> Result<Value, Raised
         return vm.raise("Argument must be a function.");
     }
     Ok(function)
+}
+
+fn arity(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Raised> {
+    let function = vm.heap.closure(receiver(this)).function;
+    let arity = vm.functions[function.0 as usize].arity;
+    Ok(Value::number(arity.into()))
 }
 
 fn to_string(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
@@ -65,5 +73,16 @@ mod tests {
         assert!(is_call("call(_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_)"));
         assert!(!is_call("call(_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_)"));
         assert!(!is_call("call"));
+    }
+
+    #[test]
+    fn arity_is_the_number_of_parameters() {
+        let mut vm = Vm::new(Config::default());
+        let source = "var a = Fn.new { 1 }.arity\nvar b = Fn.new {|x, y| 1 }.arity";
+        vm.interpret("main", source).unwrap();
+        let module = vm.module(Some("main"));
+        let arity = |name| vm.program.variable(module, name);
+        assert_eq!(arity("a"), Some(Value::number(0.0)));
+        assert_eq!(arity("b"), Some(Value::number(2.0)));
     }
 }

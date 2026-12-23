@@ -14,9 +14,12 @@ extern crate alloc;
 extern crate std;
 
 mod builtins;
+mod bytecode;
+mod classes;
 mod error;
 mod heap;
 mod interpreter;
+mod loader;
 mod number_format;
 mod symbols;
 mod value;
