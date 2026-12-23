@@ -1252,3 +1252,76 @@ fn test_snapshot_wren_core_wren() {
         "wren_core.wren should contain at least 5 classes, got {class_count}"
     );
 }
+
+/// Everything that walks the tree recurses, so its depth has to be bounded.
+#[test]
+fn too_deeply_nested_code_is_one_error() {
+    const N: usize = 100_000;
+    let cases = [
+        ("paren", format!("{}1{}", "(".repeat(N), ")".repeat(N))),
+        ("unary", format!("{}1", "-".repeat(N))),
+        ("list", format!("{}1{}", "[".repeat(N), "]".repeat(N))),
+        (
+            "map",
+            format!("var a = {}1{}", "{1:".repeat(N), "}".repeat(N)),
+        ),
+        ("binary", format!("1{}", "+1".repeat(N))),
+        ("getter", format!("1{}", ".abs".repeat(N))),
+        ("subscript", format!("a{}", "[1]".repeat(N))),
+        ("logical", format!("1{}", " && 1".repeat(N))),
+        ("conditional", format!("{}1", "1 ? 1 : ".repeat(N))),
+        (
+            "argument",
+            format!("{}1{}", "a.b(".repeat(N), ")".repeat(N)),
+        ),
+        ("else if", format!("if (a) 1{}", " else if (a) 1".repeat(N))),
+        ("while", format!("{}1", "while (a) ".repeat(N))),
+        (
+            "block",
+            format!("{}1\n{}", "{\n".repeat(N), "}\n".repeat(N)),
+        ),
+        (
+            "closure",
+            format!("{}1{}", "Fn.new {".repeat(N), "}".repeat(N)),
+        ),
+        (
+            "class",
+            format!(
+                "{}1\n{}",
+                "class A {\nf() {\n".repeat(N),
+                "}\n}\n".repeat(N)
+            ),
+        ),
+        // Neither the inner chain nor the outer one is too deep by itself.
+        (
+            "sum of chains",
+            format!("({}){}", ["1"; 700].join("+"), "+1".repeat(700)),
+        ),
+    ];
+    for (name, source) in cases {
+        let messages: Vec<_> = parse(&source)
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(messages, ["Code is nested too deeply."], "{name}");
+    }
+}
+
+#[test]
+fn long_but_reasonable_code_is_not_too_deep() {
+    let sources = [
+        format!("var a = 1{}", " +\n 1".repeat(900)),
+        format!("var a = 1{}", ".abs".repeat(900)),
+        format!("{}1{}", "(".repeat(300), ")".repeat(300)),
+        format!("if (a) 1{}", " else if (a) 1".repeat(300)),
+        format!("{}1{}", "Fn.new {".repeat(100), "}".repeat(100)),
+        // Siblings do not add up.
+        format!("var a = [{}]", ["(1 + 2).abs"; 20_000].join(",")),
+        "a.b(1)\n".repeat(20_000),
+    ];
+    for source in sources {
+        let diagnostics = parse(&source).diagnostics;
+        assert!(diagnostics.is_empty(), "{:?}", &diagnostics[..1]);
+    }
+}

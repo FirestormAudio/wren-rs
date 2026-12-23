@@ -186,3 +186,30 @@ fn reentrant_call_is_an_error() {
         .unwrap_err();
     assert!(error.to_string().contains("foreign method"), "{error}");
 }
+
+/// Tests run on 2 MB stacks, so this also checks that the deepest code the
+/// parser accepts does not overflow the compiler.
+#[test]
+fn deeply_nested_source_is_a_compile_error_rather_than_a_crash() {
+    let shapes: [fn(usize) -> String; 5] = [
+        |n| format!("var a = {}1{}", "(".repeat(n), ")".repeat(n)),
+        |n| format!("var a = 1{}", "+1".repeat(n)),
+        |n| format!("var a = {}1{}", "1.max(".repeat(n), ")".repeat(n)),
+        |n| format!("var a = {}1{}", "Fn.new {".repeat(n), "}".repeat(n)),
+        |n| format!("{}1\n{}", "{\n".repeat(n), "}\n".repeat(n)),
+    ];
+    for shape in shapes {
+        let (mut accepted, mut rejected) = (1, 100_000);
+        while rejected - accepted > 1 {
+            let depth = usize::midpoint(accepted, rejected);
+            match run(&shape(depth)).0 {
+                Ok(()) => accepted = depth,
+                Err(error) => {
+                    assert!(error.contains("nested too deeply"), "{error}");
+                    rejected = depth;
+                }
+            }
+        }
+        assert!(accepted > 100, "only {accepted} levels: {}", shape(3));
+    }
+}

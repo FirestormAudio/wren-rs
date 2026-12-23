@@ -347,6 +347,12 @@ impl<'src> Lexer<'src> {
         true
     }
 
+    /// Skip the rest of the source, so that only `Eof` tokens follow.
+    pub(crate) fn skip_to_end(&mut self) {
+        self.current = self.bytes.len();
+        self.interpolation_parens.clear();
+    }
+
     fn make_token(&self, token_type: TokenType) -> Token {
         let lexeme = &self.source[self.token_start..self.current];
         let line = if token_type == TokenType::Line {
