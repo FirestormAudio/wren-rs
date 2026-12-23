@@ -253,7 +253,7 @@ Rust.call {
 [main line 2] in <block>
 [main line 6] in bar()
 [main line 10] in <block>
-[main line 9] in (script)"
+[main line 11] in (script)"
     );
     // Another error doesn't get the frames of one that was caught.
     let error = test.fail(
