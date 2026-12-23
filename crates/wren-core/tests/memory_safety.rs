@@ -712,3 +712,29 @@ fn creating_values_frees_the_slots_that_it_needs() {
     assert_eq!(vm.get_slot_string(2).unwrap(), "text");
     assert_eq!(Vec::<Vec<String>>::from_slot(&vm, 1).unwrap(), nested());
 }
+
+/// The core library has methods for its own use, but scripts can call them.
+#[test]
+fn private_methods_check_their_arguments() {
+    for value in ["1", "null", "[]"] {
+        let (result, output) = run(&format!("System.writeString_({value})"));
+        assert!(result
+            .unwrap_err()
+            .starts_with("Argument must be a string."));
+        assert_eq!(output, "");
+    }
+}
+
+#[test]
+fn a_fiber_that_did_not_start_can_fail() {
+    let (result, _) = run("var fiber = Fiber.new {\n  1\n}\nfiber.transferError(\"no\")");
+    assert_eq!(result.unwrap_err(), "no\n[main line 2] in <block>");
+}
+
+#[test]
+fn strings_can_be_searched_for_all_bytes() {
+    let script = "var text = \"a\\xff\\xfeb\"
+System.write([text.indexOf(\"\\xff\\xfe\"), text.indexOf(\"b\\xff\"), text.split(\"\\xff\").count])";
+    let (result, output) = run(script);
+    assert_eq!((result, output.as_str()), (Ok(()), "[1, -1, 2]"));
+}

@@ -1,7 +1,7 @@
 //! Compiles the C sources of Wren and `csrc/shim.c`.
 //!
-//! A few changes to `wren_vm.c` and `wren_core.c` are made in copies, so that the
-//! submodule with the sources stays unmodified.
+//! A few changes to these are made in copies, so that the submodule with the
+//! sources stays unmodified.
 
 use std::env;
 use std::fs;
@@ -26,14 +26,14 @@ fn main() {
     }
     let patched = [
         patched_copy(&vm.join("wren_vm.c"), &out, &vm_patches, RUN_CLOSURE),
-        patched_copy(&vm.join("wren_core.c"), &out, &[NAN_BITS], ""),
+        patched_copy(&vm.join("wren_core.c"), &out, &CORE_CHECKS, ""),
+        patched_copy(&vm.join("wren_debug.c"), &out, &[FIBER_LINES], ""),
+        patched_copy(&vm.join("wren_value.c"), &out, &FIND_BYTES, ""),
     ];
 
     let mut build = cc::Build::new();
     build
-        .files(
-            ["debug", "primitive", "utils", "value"].map(|name| vm.join(format!("wren_{name}.c"))),
-        )
+        .files(["primitive", "utils"].map(|name| vm.join(format!("wren_{name}.c"))))
         .files(patched)
         .file(optional.join("wren_opt_meta.c"))
         .file(optional.join("wren_opt_random.c"))
@@ -203,14 +203,45 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)"
     ),
 ];
 
-/// The NaNs that `strtod` makes from strings such as `nan(0x4000000000001)` have
-/// the bits of other values, or of pointers to objects.
-const NAN_BITS: Patch = (
-    "  double number = strtod(string->value, &end);\n",
-    1,
-    "  double number = strtod(string->value, &end);
+/// Changes to `wren_core.c`, for what scripts can pass to the core library.
+const CORE_CHECKS: [Patch; 2] = [
+    // The NaNs that `strtod` makes from strings such as `nan(0x4000000000001)`
+    // have the bits of other values, or of pointers to objects.
+    (
+        "  double number = strtod(string->value, &end);\n",
+        1,
+        "  double number = strtod(string->value, &end);
   if (isnan(number)) number = WREN_DOUBLE_NAN;\n",
+    ),
+    // Scripts can call private methods.
+    (
+        "DEF_PRIMITIVE(system_writeString)\n{\n",
+        1,
+        "DEF_PRIMITIVE(system_writeString)
+{
+  if (!validateString(vm, args[1], \"Argument\")) return false;\n",
+    ),
+];
+
+/// A change to `wren_debug.c`: `transferError` makes a fiber fail that has not run
+/// anything yet.
+const FIBER_LINES: Patch = (
+    "    int line = fn->debug->sourceLines.data[frame->ip - fn->code.data - 1];\n",
+    1,
+    "    int offset = (int)(frame->ip - fn->code.data);
+    int line = fn->debug->sourceLines.data[offset == 0 ? 0 : offset - 1];\n",
 );
+
+/// Changes to `wren_value.c`: the table to find a string has no room for the byte
+/// 255.
+const FIND_BYTES: [Patch; 2] = [
+    (
+        "  uint32_t shift[UINT8_MAX];\n",
+        1,
+        "  uint32_t shift[UINT8_MAX + 1];\n",
+    ),
+    ("index < UINT8_MAX;", 1, "index <= UINT8_MAX;"),
+];
 
 /// This has to be in `wren_vm.c` because `runInterpreter` is static.
 const RUN_CLOSURE: &str = "
