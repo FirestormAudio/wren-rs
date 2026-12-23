@@ -5,9 +5,9 @@ library (`no_std` with `alloc`).
 
 It is an experiment, and new. The C VM in `wren-core` is the default, and has been used
 for years. Which one is faster depends on the script: on a 390 MHz Cortex-A9, this one
-took 0.59 to 1.22 times as long as the C VM in nine
+took 0.60 to 1.26 times as long as the C VM in nine
 [benchmarks](https://github.com/FirestormAudio/wren-rs/tree/main/crates/wren-vm/benches/deluge).
-Creating a VM took 1.49 times as long, and uses more memory. `wren --vm rust` of the
+Creating a VM took 1.50 times as long, and uses more memory. `wren --vm rust` of the
 crate `wren-cli` runs scripts with this VM.
 
 ```rust
