@@ -1,6 +1,5 @@
 /// A constructor replaces `Default`, and may fail.
 use wren_core::error::WrenResult;
-use wren_core::foreign::WrenForeign as _;
 use wren_macros::{WrenForeign, wren, wren_methods};
 
 #[derive(WrenForeign)]
@@ -28,7 +27,6 @@ impl Port {
 }
 
 fn main() {
-    assert_eq!(Port::constructor_signature(), "open(number, arg1)");
     assert_eq!(
         Port::to_wren(),
         "foreign class Port {\n    construct open(number, arg1) {}\n    \

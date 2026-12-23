@@ -21,13 +21,13 @@ fn vm(modules: &[(&str, &str)], config: Config) -> (Vm, Output) {
     let (printed, errors) = (output.clone(), output.clone());
     let vm = Vm::new(Config {
         write: Box::new(move |text| printed.borrow_mut().extend_from_slice(text)),
-        resolve_module: Box::new(|_, name| {
+        resolve_module: Some(Box::new(|_, name| {
             (!name.contains('?')).then(|| name.rsplit('/').next().unwrap().into())
-        }),
-        load_module: Box::new(move |name| {
+        })),
+        load_module: Some(Box::new(move |name| {
             let found = modules.iter().find(|module| module.0 == name);
             found.map(|module| module.1.clone())
-        }),
+        })),
         compile_error: Box::new(move |error| {
             let line = error.line(&error.diagnostics[0]);
             let text = format!("{} does not compile: line {line}\n", error.module);
@@ -304,7 +304,7 @@ fn a_long_chain_of_imports_is_limited_by_the_call_depth() {
     };
     let run = move |last, max_call_depth| {
         let mut vm = Vm::new(Config {
-            load_module: Box::new(load(last)),
+            load_module: Some(Box::new(load(last))),
             max_call_depth,
             ..Config::default()
         });

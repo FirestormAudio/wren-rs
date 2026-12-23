@@ -22,10 +22,11 @@ use wren_syntax::lexer::{Lexer, TokenType};
 
 use crate::bytecode::{immediate, op, Word, NO_CONSTANT};
 use crate::heap::{Class, Heap};
+use crate::host::ForeignBody;
 use crate::modules::FindForeign;
 use crate::symbols::{Symbols, OPERATORS};
 use crate::value::{Id, Value};
-use crate::vm::{ForeignMethod, FunctionId, Raised, Vm};
+use crate::vm::{FunctionId, Raised, Vm};
 
 /// How many slots an instruction can address.
 pub(crate) const WINDOW: usize = 256;
@@ -64,7 +65,7 @@ pub(crate) struct Program {
     pub(crate) globals: Vec<Value>,
     pub(crate) modules: Vec<Module>,
     /// The foreign methods that classes have.
-    pub(crate) foreign_methods: Vec<ForeignMethod>,
+    pub(crate) foreign_methods: Vec<ForeignBody>,
 }
 
 impl Program {
@@ -143,6 +144,21 @@ impl Program {
         self.code.len() + count.max(self.code.len() / 2)
     }
 
+    /// The index of a foreign method. They are never freed, but there is only one of
+    /// each, no matter how often a script defines its class.
+    pub(crate) fn add_foreign(&mut self, heap: &mut Heap, method: ForeignBody) -> u32 {
+        let methods = &mut self.foreign_methods;
+        let known = methods.iter().position(|known| known.is_same(method));
+        index(known.unwrap_or_else(|| {
+            let before = methods.capacity();
+            methods.push(method);
+            let after = methods.capacity();
+            let size = size_of::<ForeignBody>();
+            heap.resized(before * size, after * size);
+            methods.len() - 1
+        }))
+    }
+
     /// Define a variable, or set it if it exists.
     pub(crate) fn define(&mut self, module: usize, name: &str, value: Value) {
         let variables = &mut self.modules[module].variables;
@@ -167,9 +183,13 @@ impl Program {
     }
 
     pub(crate) fn variable(&self, module: usize, name: &str) -> Option<Value> {
+        Some(self.globals[self.variable_slot(module, name)? as usize])
+    }
+
+    /// Where in [`Program::globals`] a variable is.
+    pub(crate) fn variable_slot(&self, module: usize, name: &str) -> Option<u32> {
         let variables = &self.modules[module].variables;
-        let variable = variables.find(name)?;
-        Some(self.globals[variables.slots[variable] as usize])
+        Some(variables.slots[variables.find(name)?])
     }
 }
 
@@ -187,6 +207,7 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    #[cfg(feature = "meta")]
     pub(crate) fn variable_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.variables.names.iter().map(String::as_str)
     }
@@ -568,28 +589,28 @@ impl Vm {
     /// that it is not in stack traces.
     pub(crate) fn foreign_function(
         &mut self,
-        method: ForeignMethod,
+        method: ForeignBody,
         arity: u8,
     ) -> Result<FunctionId, Raised> {
-        let code = [
-            Word::new(
-                op::FOREIGN,
-                0,
-                arity,
-                0,
-                index(self.program.foreign_methods.len()),
-            ),
-            Word::new(op::RETURN, 0, 0, 0, 0),
-        ];
+        let number = self.program.add_foreign(&mut self.heap, method);
+        let call = Word::new(op::FOREIGN, 0, arity, 0, number);
+        self.core_function(call, arity)
+    }
+
+    /// Add a function that runs an instruction, and returns the first slot.
+    pub(crate) fn core_function(
+        &mut self,
+        instruction: Word,
+        arity: u8,
+    ) -> Result<FunctionId, Raised> {
+        let code = [instruction, Word::new(op::RETURN, 0, 0, 0, 0)];
         let function = Function {
             constants: index(code.len()),
             arity,
             num_slots: u32::from(arity) + 1,
             ..Function::default()
         };
-        let function = self.add_function((&code, &[0; 2]), function)?;
-        self.program.foreign_methods.push(method);
-        Ok(function)
+        self.add_function((&code, &[0; 2]), function)
     }
 
     fn add_function(

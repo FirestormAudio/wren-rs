@@ -4,13 +4,15 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::mem::take;
 
 use wren_compiler::CompileError;
 
 use crate::builtins;
 use crate::fibers::Fiber;
-use crate::heap::{Class, Foreign, Heap, Instance, Limits, Method, Shortage, Upvalue};
+use crate::heap::{Class, Closure, Foreign, Heap, Instance, Limits, Method, Shortage, Upvalue};
+use crate::host::{Bindings, Host};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
 use crate::symbols::Symbols;
@@ -33,12 +35,17 @@ pub type CompileErrorFn = Box<dyn FnMut(&CompileError)>;
 pub struct Config {
     /// Receives what scripts print.
     pub write: WriteFn,
-    /// Finds out which module an `import` refers to. By default, a module has the
+    /// The foreign classes that scripts can declare.
+    pub bindings: Bindings,
+    /// Data of the program that foreign methods need. See [`Vm::state`].
+    pub state: Option<Box<dyn Any>>,
+    /// Finds out which module an `import` refers to. Without it, a module has the
     /// same name everywhere.
-    pub resolve_module: ResolveModuleFn,
-    /// Loads a module that is imported for the first time. By default, there are
-    /// only the modules that are part of the VM. This can replace them.
-    pub load_module: LoadModuleFn,
+    pub resolve_module: Option<ResolveModuleFn>,
+    /// Loads a module that is imported for the first time. Without it, or if it
+    /// returns `None`, there are the modules with [`Config::bindings`], and those
+    /// that are part of the VM.
+    pub load_module: Option<LoadModuleFn>,
     /// Receives the errors in code that a script imports, or compiles with the
     /// module `meta`. The script itself only learns that there were some.
     pub compile_error: CompileErrorFn,
@@ -65,7 +72,11 @@ pub struct Config {
     ///   whichever is more, and another 1/256,
     /// - compiling code with errors in most lines: up to half of what compiling it
     ///   needs, which is about 360 bytes for each token,
+    /// - values that Rust code creates, also in foreign methods: up to 1/8 of the
+    ///   limit, before that is the error "Out of memory." too,
     /// - the copy of an error in [`crate::RuntimeError`],
+    /// - handles, and memory that foreign objects refer to. Only the size of their
+    ///   type is counted,
     /// - what the allocator needs for itself, and the memory of the functions in this
     ///   configuration, which include the source code that they return.
     ///
@@ -78,6 +89,10 @@ pub struct Config {
     /// million, so that usually the memory is the limit. Every call needs 12 bytes,
     /// and 8 for each variable and temporary value.
     pub max_call_depth: usize,
+    /// How many foreign methods can wait for a call of Wren code at the same time.
+    /// On a 64-bit computer, each one needs about 2 KB of the thread's stack, but
+    /// 55 KB if this crate is compiled without optimizations.
+    pub max_nested_calls: usize,
     /// How deep the source code may nest, for the native stack that compiling takes:
     /// up to 40 KB, plus 100 KB for each 1000 on 64-bit targets, or 75 KB on 32-bit
     /// ARM. It is half as much again if panics unwind, and six times as much without
@@ -92,8 +107,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             write: Box::new(|_| ()),
-            resolve_module: Box::new(|_, name| Some(name.into())),
-            load_module: Box::new(|_| None),
+            bindings: Bindings::new(),
+            state: None,
+            resolve_module: None,
+            load_module: None,
             compile_error: Box::new(|_| ()),
             clock: || 0.0,
             initial_heap_size: 10 << 20,
@@ -101,6 +118,7 @@ impl Default for Config {
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
             max_call_depth: 1_000_000,
+            max_nested_calls: 20,
             max_code_nesting: 2000,
             time_collections: false,
         }
@@ -183,7 +201,9 @@ impl Messages {
 
 /// Runs Wren code.
 pub struct Vm {
-    pub(crate) config: Config,
+    /// This and `host` are boxes, as the interpreter is slower if the fields that it
+    /// uses are far apart.
+    pub(crate) config: Box<Config>,
     pub(crate) heap: Heap,
     pub(crate) symbols: Symbols,
     pub(crate) core: CoreClasses,
@@ -204,6 +224,7 @@ pub struct Vm {
     /// The function in which it was, while no code runs.
     pub(crate) failed: Option<Frame>,
     pub(crate) messages: Messages,
+    pub(crate) host: Box<Host>,
     /// The module that was imported last, as an index in [`Program::modules`].
     pub(crate) last_module: usize,
     /// How many random number generators got a seed from the VM.
@@ -237,7 +258,7 @@ impl Vm {
         }
         let function = vm.load(core, include_str!("core.wren"), false);
         let function = function.expect("the core module compiles");
-        vm.call(function).expect("the core module runs");
+        vm.run_function(function).expect("the core module runs");
         for (name, slot) in CORE_CLASSES {
             let class = vm.program.variable(core, name);
             *slot(&mut vm.core) = class
@@ -245,12 +266,13 @@ impl Vm {
                 .expect("the core module defines the class");
         }
         builtins::install(&mut vm);
+        vm.add_stub();
         vm.heap.set_max(vm.config.max_heap_size);
         vm
     }
 
     /// Create a VM with only `Object`, `Class`, and the metaclass of `Object`.
-    fn with_object(config: Config) -> Self {
+    fn with_object(mut config: Config) -> Self {
         let mut heap = Heap::new(Limits {
             initial: config.initial_heap_size,
             min: config.min_heap_size,
@@ -282,8 +304,10 @@ impl Vm {
             out_of_memory: heap.string(b"Out of memory."),
             stack_overflow: heap.string(b"Stack overflow."),
         };
+        let stub = heap.new_closure(Closure::default());
+        let host = Box::new(Host::new(take(&mut config.bindings), stub));
         let mut vm = Self {
-            config,
+            config: Box::new(config),
             heap,
             symbols: Symbols::new(),
             // The core module defines the others.
@@ -312,6 +336,7 @@ impl Vm {
             error: Value::NULL,
             failed: None,
             messages,
+            host,
             last_module: 0,
             #[cfg(feature = "random")]
             random_seeds: 0,

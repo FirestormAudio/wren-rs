@@ -18,6 +18,7 @@ mod classes;
 mod error;
 mod fibers;
 mod heap;
+mod host;
 mod interpreter;
 mod loader;
 mod modules;
@@ -26,6 +27,34 @@ mod symbols;
 mod value;
 mod vm;
 
-pub use error::{Error, RuntimeError, StackFrame};
+pub use core::cell::{Ref, RefMut};
+pub use error::{Error, RuntimeError, StackFrame, WrenResult};
+pub use host::{
+    Args, Bindings, Call, Class, FromWren, Function, Handle, IntoWren, Kind, List, ListMut, Map,
+    MapMut, Method, Mismatch, Out, Returned, Signature, Value, WrenForeign,
+};
 pub use vm::{CompileErrorFn, Config, LoadModuleFn, ResolveModuleFn, Stats, Vm, WriteFn};
 pub use wren_compiler::CompileError;
+#[cfg(feature = "macros")]
+pub use wren_macros::{wren, wren_methods, WrenForeign};
+
+/// The same as [`Error`], which is its name in the crate for the C VM.
+pub type WrenError = Error;
+
+#[doc(hidden)]
+pub use host::private as __private;
+
+/// What most programs need, to import with `use wren_vm::prelude::*`.
+pub mod prelude {
+    pub use crate::{
+        Bindings, Config, Error, FromWren, Function, Handle, IntoWren, List, Map, Mismatch, Out,
+        Ref, RefMut, Value, Vm, WrenError, WrenForeign, WrenResult,
+    };
+    #[cfg(feature = "macros")]
+    pub use wren_macros::{wren, wren_methods};
+}
+
+/// Compiles and runs the examples in the README.
+#[cfg(all(doctest, feature = "macros"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

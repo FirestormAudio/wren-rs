@@ -19,6 +19,7 @@
 //! chance to collect garbage is used, and the script fails if that is not enough.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::Cell;
@@ -26,9 +27,10 @@ use core::ffi::c_char;
 use core::marker::PhantomData;
 
 use crate::fibers::{Fiber, State, Switch};
+use crate::host::MethodFn;
 use crate::loader::{Function, Program};
 use crate::value::{Id, Kind, Value};
-use crate::vm::{ForeignMethod, FunctionId, Primitive, Raised, Stats};
+use crate::vm::{FunctionId, Primitive, Raised, Stats};
 
 /// Marker type for instances, which are stored as plain words.
 pub(crate) enum Instance {}
@@ -57,7 +59,7 @@ impl Str {
 
 /// FNV-1a like upstream, because scripts can see the order of maps, which depends
 /// on it. Upstream treats bytes as `char`, whose sign depends on the platform.
-fn hash_bytes(bytes: &[u8]) -> u32 {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2_166_136_261, |hash, &byte| {
         (hash ^ byte as c_char as u32).wrapping_mul(16_777_619)
     })
@@ -129,22 +131,18 @@ pub(crate) enum Method {
     GetField(u8),
     /// A method that only sets this field to its argument, and returns that.
     SetField(u8),
+    /// A foreign method that can't call Wren. The others are blocks.
+    Foreign(MethodFn),
 }
 
 /// An object of a foreign class.
+#[derive(Default)]
 pub(crate) struct Foreign {
-    /// Only `None` in free slots.
+    /// Only `None` in free slots, like the data.
     pub(crate) class: Option<Id<Class>>,
-    pub(crate) data: Box<dyn Any>,
-}
-
-impl Default for Foreign {
-    fn default() -> Self {
-        Self {
-            class: None,
-            data: Box::new(()),
-        }
-    }
+    /// A `RefCell` with the Rust object. Methods that use it while Wren code runs
+    /// share it.
+    pub(crate) data: Option<Rc<dyn Any>>,
 }
 
 pub(crate) struct Class {
@@ -158,8 +156,9 @@ pub(crate) struct Class {
     /// Indexed by symbol. Includes the inherited ones.
     pub(crate) methods: Vec<Method>,
     pub(crate) attributes: Value,
-    /// For a foreign class, what creates its objects.
-    pub(crate) allocate: Option<ForeignMethod>,
+    /// For a foreign class, what creates its objects, as an index in
+    /// [`Program::foreign_methods`](crate::loader::Program::foreign_methods).
+    pub(crate) allocate: Option<u32>,
 }
 
 impl Default for Class {
@@ -207,7 +206,9 @@ impl Extra for Closure {
 impl Extra for Upvalue {}
 impl Extra for Foreign {
     fn extra(&self) -> usize {
-        size_of_val(&*self.data)
+        // With the reference counts.
+        let data = self.data.as_deref();
+        data.map_or(0, |data| size_of_val(data) + 2 * size_of::<usize>())
     }
 }
 impl Extra for Class {
@@ -773,6 +774,8 @@ impl Instances {
 const MIN_GRAY: usize = 512;
 /// `Heap::gray` uses at most this part of the size of the heap.
 const GRAY_FRACTION: usize = 32;
+/// What Rust code creates can exceed the limit by this part of it.
+const HOST_FRACTION: usize = 8;
 /// If less than this part of the memory is free after a collection, the script fails.
 const MIN_FREE_FRACTION: usize = 64;
 /// How many items of a list or map are marked at once. If there are more, the rest
@@ -963,7 +966,7 @@ impl Heap {
         upvalues: Upvalue, #[cfg(test)] new_upvalue, try_new_upvalue, upvalue, upvalue_mut;
         classes: Class, new_class, try_new_class, class, class_mut;
         fibers: Fiber, new_fiber, try_new_fiber, fiber, fiber_mut;
-        foreigns: Foreign, #[cfg(test)] new_foreign, try_new_foreign, foreign, foreign_mut;
+        foreigns: Foreign, #[cfg(test)] new_foreign, try_new_foreign, foreign;
     }
 
     /// A string value with these bytes, which don't have to be valid UTF-8. This can
@@ -1099,6 +1102,14 @@ impl Heap {
         }
     }
 
+    /// Let `limits.max` be larger for what Rust code creates. Unlike a script, it can't
+    /// be repeated after a collection.
+    pub(crate) fn extend_max(&mut self) -> usize {
+        let max = self.limits.max;
+        self.limits.max = max.saturating_add(max / HOST_FRACTION);
+        max
+    }
+
     /// Change the limit.
     pub(crate) fn set_max(&mut self, max: usize) {
         self.limits.max = max;
@@ -1206,14 +1217,28 @@ impl Heap {
         self.instances.set_field(id, field, value);
     }
 
-    /// Append to a list. This can exceed the limit.
-    #[cfg(test)]
-    pub(crate) fn push(&mut self, list: Id<List>, value: Value) {
+    /// Append to a list.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, list: Id<List>, value: Value) -> Result<(), Raised> {
         let items = &mut self.lists.get_mut(list).items;
-        let before = items.capacity();
-        items.push(value);
-        let after = items.capacity();
-        self.resized(before * size_of::<Value>(), after * size_of::<Value>());
+        if items.len() < items.capacity() {
+            items.push(value);
+            return Ok(());
+        }
+        self.grow(list)?;
+        self.lists.get_mut(list).items.push(value);
+        Ok(())
+    }
+
+    /// Make room for more items in a full list.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow(&mut self, list: Id<List>) -> Result<(), Raised> {
+        let mut items = core::mem::take(&mut self.lists.get_mut(list).items);
+        let capacity = items.len() + items.len().max(4);
+        let result = self.reserve(&mut items, capacity);
+        self.lists.get_mut(list).items = items;
+        result
     }
 
     /// Report that something changed how much memory it uses.
@@ -1615,7 +1640,9 @@ impl Heap {
             }
             match fiber.state {
                 State::New(closure) => self.mark(closure.into()),
-                State::Suspended(frame) => self.mark(frame.closure.into()),
+                State::Suspended(frame) | State::Waiting(frame) => {
+                    self.mark(frame.closure.into());
+                }
                 State::Running | State::Finished => (),
             }
             // A fiber can wait after much deeper calls than those it is in now.
@@ -1664,7 +1691,7 @@ mod tests {
             last = instance.into();
             heap.new_instance(class, 3);
         }
-        heap.push(list, last);
+        heap.push(list, last).unwrap();
         let before = heap.size();
         heap.collect(|heap| heap.mark(list.into()));
         assert_eq!(before - heap.size(), 5000 * 4 * 8);
@@ -1684,8 +1711,6 @@ mod tests {
 
     #[test]
     fn foreign_objects_are_dropped_and_keep_their_class() {
-        use alloc::rc::Rc;
-
         let mut heap = heap();
         let size = heap.size();
         let name = heap.string(b"Foreign");
@@ -1697,7 +1722,7 @@ mod tests {
         let [kept, _] = [(); 2].map(|()| {
             heap.new_foreign(Foreign {
                 class: Some(class),
-                data: Box::new((data.clone(), [0u8; 1000])),
+                data: Some(Rc::new((data.clone(), [0u8; 1000]))),
             })
         });
         assert!(heap.size() > size + 2000);
@@ -1720,7 +1745,7 @@ mod tests {
             let node = heap.new_instance(class, 2);
             heap.set_field(node, 0, last);
             let list = heap.new_list(List::default());
-            heap.push(list, class.into());
+            heap.push(list, class.into()).unwrap();
             heap.set_field(node, 1, list.into());
             last = node.into();
         }

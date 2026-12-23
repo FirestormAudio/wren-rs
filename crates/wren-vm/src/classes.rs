@@ -9,6 +9,7 @@ use crate::bytecode::{op, Word};
 use crate::error::{StackFrame, TRACE_END};
 use crate::fibers::size_after_shrinking;
 use crate::heap::{Class, Closure, Method, Upvalue};
+use crate::host::ForeignBody;
 use crate::interpreter::Frame;
 use crate::loader::{Capture, WINDOW};
 use crate::modules::ALLOCATE;
@@ -46,15 +47,14 @@ impl Vm {
                 self.define_method(closure, class, word.b() == 1, word.d() as u16, method)?;
             }
             op::FOREIGN => {
-                let method = self.program.foreign_methods[word.d() as usize];
-                self.stack[first] = self.call_foreign(method, first, word.b())?;
+                self.stack[first] = self.call_foreign_body(word.d(), closure, base, word.b())?;
             }
             op::CONSTRUCT_FOREIGN => {
                 let class = self.stack[first].as_object::<Class>();
                 let Some(allocate) = class.and_then(|class| self.heap.class(class).allocate) else {
                     return self.raise("Only foreign classes can construct foreign objects.");
                 };
-                self.stack[first] = self.call_foreign(allocate, first, word.b())?;
+                self.stack[first] = self.call_foreign_body(allocate, closure, base, word.b())?;
             }
             op::IMPORT => {
                 let slot = base + word.d();
@@ -180,8 +180,15 @@ impl Vm {
         let superclass = self.check_superclass(name, superclass, num_fields, is_foreign)?;
         let class = self.new_class(name, superclass, num_fields)?;
         if is_foreign {
-            let allocate = self.find_foreign(outer, name, true, ALLOCATE);
-            self.heap.class_mut(class).allocate = Some(allocate.unwrap_or(no_objects));
+            let allocate = match self.find_foreign(outer, name, true, ALLOCATE) {
+                Some(allocate) => ForeignBody::BuiltIn(allocate),
+                None => match self.find_bound_class(outer, name) {
+                    Some(binding) => ForeignBody::Construct(binding),
+                    None => ForeignBody::BuiltIn(no_objects),
+                },
+            };
+            self.heap.class_mut(class).allocate =
+                Some(self.program.add_foreign(&mut self.heap, allocate));
         }
         Ok(class)
     }
@@ -196,21 +203,6 @@ impl Vm {
     ) -> Option<ForeignMethod> {
         let module = &self.program.modules[self.module_of(outer)];
         (module.find_foreign?)(&self.text(class), is_static, signature)
-    }
-
-    /// Call a foreign method. The receiver is in the stack slot `first`, followed by
-    /// the arguments.
-    fn call_foreign(
-        &mut self,
-        method: ForeignMethod,
-        first: usize,
-        args: u8,
-    ) -> Result<Value, Raised> {
-        // It can use the rest of the VM.
-        let stack = take(&mut self.stack);
-        let result = method(self, &stack[first..=first + usize::from(args)]);
-        self.stack = stack;
-        result
     }
 
     fn check_superclass(
@@ -284,7 +276,15 @@ impl Vm {
         }
         let Some(closure) = method.as_object::<Closure>() else {
             let signature = self.text(method);
-            if let Some(method) = self.find_foreign(outer, name, is_static, &signature) {
+            let built_in = self.find_foreign(outer, name, is_static, &signature);
+            let method = match built_in {
+                Some(method) => Some(ForeignBody::BuiltIn(method)),
+                None => self.find_bound_method(outer, name, is_static, &signature),
+            };
+            if let Some(ForeignBody::Plain(method)) = method {
+                return self.set_method(class, symbol, Method::Foreign(method));
+            }
+            if let Some(method) = method {
                 let function = self.foreign_function(method, arity(&signature))?;
                 let start = self.functions[function.0 as usize].start;
                 let closure = self.heap.try_new_closure(Closure {
@@ -376,6 +376,7 @@ impl Vm {
             frames,
             open_upvalues,
             fiber,
+            host,
             ..
         } = self;
         let globals = take(&mut program.globals);
@@ -385,6 +386,7 @@ impl Vm {
                 heap.mark(value);
             }
             heap.mark((*fiber).into());
+            host.mark(heap);
             let running = running.map(|(closure, _)| closure);
             for closure in running
                 .into_iter()
@@ -453,7 +455,7 @@ impl Vm {
 
 /// The number of parameters in a signature such as `[_]=(_)`. Names can have
 /// underscores as well.
-fn arity(signature: &str) -> u8 {
+pub(crate) fn arity(signature: &str) -> u8 {
     let start = signature.find(['(', '[']).unwrap_or(signature.len());
     let parameters = signature[start..].bytes().filter(|&byte| byte == b'_');
     parameters.count() as u8

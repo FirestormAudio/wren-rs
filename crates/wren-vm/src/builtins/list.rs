@@ -95,37 +95,14 @@ fn set_subscript_slowly(
 }
 
 fn add(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, Raised> {
-    push(vm, receiver(this), value)?;
+    vm.heap.push(receiver(this), value)?;
     Ok(value)
 }
 
 /// Adds an item of a list literal.
 fn add_core(vm: &mut Vm, this: Value, value: Value, _: Value) -> Result<Value, Raised> {
-    push(vm, receiver(this), value)?;
+    vm.heap.push(receiver(this), value)?;
     Ok(this)
-}
-
-#[inline(always)]
-fn push(vm: &mut Vm, list: Id<List>, value: Value) -> Result<(), Raised> {
-    let items = &mut vm.heap.list_mut(list).items;
-    if items.len() < items.capacity() {
-        items.push(value);
-        return Ok(());
-    }
-    grow(vm, list)?;
-    vm.heap.list_mut(list).items.push(value);
-    Ok(())
-}
-
-/// Make room for more items in a full list.
-#[cold]
-#[inline(never)]
-fn grow(vm: &mut Vm, list: Id<List>) -> Result<(), Raised> {
-    let mut items = core::mem::take(&mut vm.heap.list_mut(list).items);
-    let capacity = items.len() + items.len().max(4);
-    let result = vm.heap.reserve(&mut items, capacity);
-    vm.heap.list_mut(list).items = items;
-    result
 }
 
 /// The memory that items use, in bytes.
@@ -153,7 +130,7 @@ fn insert(vm: &mut Vm, this: Value, index: Value, value: Value) -> Result<Value,
     // Inserting after the last item is fine.
     let index = vm.expect_index(index, len + 1, "Index")?;
     if len == vm.heap.list(list).items.capacity() {
-        grow(vm, list)?;
+        vm.heap.grow(list)?;
     }
     vm.heap.list_mut(list).items.insert(index, value);
     Ok(value)

@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use crate::builtins::receiver;
-use crate::heap::{Class, Entry, Map, Range, Str};
+use crate::heap::{hash_bytes, Class, Entry, Map, Range, Str};
 use crate::value::{Id, Kind, Value};
 use crate::vm::{Raised, Vm};
 
@@ -126,6 +126,14 @@ fn find_string(vm: &Vm, map: Id<Map>, key: Id<Str>) -> Result<usize, usize> {
         })
     };
     probe(&vm.heap.map(map).entries, hash, is_key)
+}
+
+/// The value of a key that is a string with these bytes.
+pub(crate) fn get_string(vm: &Vm, map: Id<Map>, key: &[u8]) -> Option<Value> {
+    let entries = &vm.heap.map(map).entries;
+    let is_key = |other| vm.bytes(other) == Some(key);
+    let index = probe(entries, hash_bytes(key), is_key).ok()?;
+    Some(entries[index].value)
 }
 
 #[inline(never)]

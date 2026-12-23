@@ -40,6 +40,9 @@ pub(crate) enum State {
     New(Id<Closure>),
     Running,
     Suspended(Frame),
+    /// It called a foreign method that called Wren, and continues here afterwards.
+    /// Nothing else may resume it.
+    Waiting(Frame),
     /// The function returned, or the fiber was aborted.
     #[default]
     Finished,
@@ -65,6 +68,17 @@ pub(crate) enum Switch {
     TransferError,
     Yield,
     Suspend,
+}
+
+impl Switch {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Try => "try",
+            Self::Transfer | Self::TransferError => "transfer to",
+            Self::Yield | Self::Suspend => "return to",
+        }
+    }
 }
 
 /// Most fibers use few slots when they are suspended. Up to this number, those are
@@ -121,14 +135,23 @@ impl Fiber {
         }
     }
 
+    /// Whether another fiber can continue with this one.
+    fn can_continue(&self) -> bool {
+        !matches!(self.state, State::Waiting(_) | State::Finished)
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         matches!(self.state, State::Finished)
+    }
+
+    fn is_waiting(&self) -> bool {
+        matches!(self.state, State::Waiting(_))
     }
 
     /// Split the stack into the slots in use and the others.
     pub(crate) fn split_stack(&mut self) -> (&mut [Value], &mut [Value]) {
         let top = match self.state {
-            State::Suspended(_) => self.top,
+            State::Suspended(_) | State::Waiting(_) => self.top,
             _ => 0,
         };
         self.stack.split_at_mut(top)
@@ -137,7 +160,9 @@ impl Fiber {
     /// How large its stack should be while it is suspended.
     pub(crate) fn size_after_shrinking(&self) -> usize {
         match self.state {
-            State::Suspended(_) => size_after_shrinking(self.stack.len(), self.top),
+            State::Suspended(_) | State::Waiting(_) => {
+                size_after_shrinking(self.stack.len(), self.top)
+            }
             _ => 0,
         }
     }
@@ -229,8 +254,8 @@ impl Vm {
             // Upstream does this even if the fiber is finished.
             fiber.caller = Some(self.fiber);
         }
-        if fiber.is_done() {
-            self.cannot(action, "a finished");
+        if !fiber.can_continue() {
+            self.cannot_continue(action, id);
             return false;
         }
         if action == Switch::Try {
@@ -242,33 +267,42 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn cannot(&mut self, action: Switch, which: &str) {
-        let verb = match action {
-            Switch::Call => "call",
-            Switch::Try => "try",
-            Switch::Transfer | Switch::TransferError => "transfer to",
-            Switch::Yield | Switch::Suspend => "return to",
-        };
-        self.error = self.string(&format!("Cannot {verb} {which} fiber."));
+        self.error = self.string(&format!("Cannot {} {which} fiber.", action.verb()));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cannot_continue(&mut self, action: Switch, id: Id<Fiber>) {
+        let fiber = self.heap.fiber_mut(id);
+        if !fiber.is_waiting() {
+            let which = match fiber.error {
+                Value::NULL => "a finished",
+                _ => "an aborted",
+            };
+            return self.cannot(action, which);
+        }
+        if matches!(action, Switch::Call | Switch::Try) {
+            fiber.caller = None;
+        }
+        let verb = action.verb();
+        self.error = self.string(&format!(
+            "Cannot {verb} a fiber that waits for a foreign method."
+        ));
     }
 
     /// The caller can have ended if fibers transferred to each other. Upstream
     /// crashes then, or continues after the error. This raises an error.
     fn can_return_to(&mut self, caller: Id<Fiber>) -> bool {
-        let fiber = self.heap.fiber(caller);
-        if !fiber.is_done() {
-            return true;
+        let can = self.heap.fiber(caller).can_continue();
+        if !can {
+            self.cannot_continue(Switch::Yield, caller);
         }
-        let which = match fiber.error {
-            Value::NULL => "a finished",
-            _ => "an aborted",
-        };
-        self.cannot(Switch::Yield, which);
-        false
+        can
     }
 
     /// Store the state of the running fiber.
     #[inline(always)]
-    fn suspend(&mut self, stack: &mut Vec<Value>, here: Frame, top: usize) {
+    pub(crate) fn suspend(&mut self, stack: &mut Vec<Value>, here: Frame, top: usize) {
         let fiber = self.heap.fiber_mut(self.fiber);
         fiber.state = State::Suspended(here);
         fiber.top = top;
@@ -364,7 +398,9 @@ impl Vm {
                     base: 0,
                 };
             }
-            State::Running | State::Finished => unreachable!("only suspended fibers are resumed"),
+            State::Running | State::Waiting(_) | State::Finished => {
+                unreachable!("only suspended fibers are resumed")
+            }
         };
         if top > MAX_COPIED {
             swap(stack, &mut self.spare_stack);
@@ -396,7 +432,10 @@ impl Vm {
     ) -> Option<Frame> {
         self.end(self.fiber);
         self.free_large(stack);
-        let caller = self.heap.fiber_mut(self.fiber).caller.take()?;
+        let Some(caller) = self.heap.fiber_mut(self.fiber).caller.take() else {
+            self.host.result = value;
+            return None;
+        };
         if !self.can_return_to(caller) {
             return Some(here);
         }
@@ -404,7 +443,7 @@ impl Vm {
     }
 
     /// Mark a fiber as finished, and free what it doesn't need anymore.
-    fn end(&mut self, id: Id<Fiber>) {
+    pub(crate) fn end(&mut self, id: Id<Fiber>) {
         let fiber = self.heap.fiber_mut(id);
         fiber.state = State::Finished;
         let extra = fiber.extra();
@@ -424,7 +463,8 @@ impl Vm {
 
     /// Abort the running fiber because of [`Vm::error`], and those that called it,
     /// up to one that was called with `try`. Returns where the caller of that one
-    /// continues, or `None` if there is none.
+    /// continues, or `None` if there is none. A foreign method that waits for this
+    /// gets the error itself.
     pub(crate) fn unwind(&mut self, stack: &mut Vec<Value>) -> Option<Frame> {
         let mut id = self.fiber;
         let caller = loop {
@@ -435,11 +475,15 @@ impl Vm {
                 break fiber.caller?;
             }
             id = fiber.caller.take()?;
+            if self.heap.fiber(id).is_waiting() {
+                return None;
+            }
         };
-        if self.heap.fiber(caller).is_done() {
+        if !self.heap.fiber(caller).can_continue() {
             return None;
         }
         self.leave(stack);
+        self.host.trace = (Vec::new(), 0);
         let error = replace(&mut self.error, Value::NULL);
         Some(self.resume(stack, caller, error))
     }

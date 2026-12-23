@@ -332,7 +332,7 @@ impl Model {
                 let list = list.as_object().unwrap();
                 if choice < 900 {
                     items.push(item);
-                    heap.push(list, value);
+                    heap.push(list, value).unwrap();
                 } else {
                     let items_in_heap = &mut heap.list_mut(list).items;
                     let before = items_in_heap.capacity() * size_of::<Value>();
@@ -520,7 +520,7 @@ impl Model {
                     let fiber = heap.fiber(self.id(key));
                     let running = match fiber.state {
                         State::New(closure) => Some(closure),
-                        State::Suspended(frame) => Some(frame.closure),
+                        State::Suspended(frame) | State::Waiting(frame) => Some(frame.closure),
                         State::Running | State::Finished => None,
                     };
                     let frames = fiber.frames.iter().map(|frame| frame.closure);
