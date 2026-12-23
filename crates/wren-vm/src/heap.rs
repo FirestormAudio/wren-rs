@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::Cell;
 use core::ffi::c_char;
+use core::hint::black_box;
 use core::marker::PhantomData;
 
 use crate::fibers::{Fiber, State, Switch};
@@ -787,17 +788,29 @@ const MIN_FREE_FRACTION: usize = 64;
 /// follows after what these refer to, so that `Heap::gray` stays small.
 const PART: usize = 256;
 
-/// Whether the allocator can provide this many bytes in small blocks.
-fn is_available(bytes: usize) -> bool {
-    const BLOCK: usize = 1 << 14;
-    let mut blocks: Vec<Vec<u64>> = Vec::new();
-    let count = bytes.div_ceil(BLOCK);
-    blocks.try_reserve_exact(count).is_ok()
+/// Whether the allocator can provide this many bytes, as one block or `in_parts`.
+fn is_available(bytes: usize, in_parts: bool) -> bool {
+    const PART: usize = 1 << 14;
+    /// Trying small blocks uses their memory, unlike a large one. So with more than
+    /// this, only one block counts.
+    const MAX_IN_PARTS: usize = 1 << 26;
+    let allocate = |bytes| {
+        let mut block = Vec::<u8>::new();
+        let result = block.try_reserve_exact(bytes);
+        // Otherwise the compiler may remove the allocation.
+        result.is_ok().then(|| black_box(block))
+    };
+    if allocate(bytes).is_some() {
+        return true;
+    }
+    let count = bytes.div_ceil(PART);
+    let mut parts = Vec::new();
+    in_parts
+        && bytes <= MAX_IN_PARTS
+        && parts.try_reserve_exact(count).is_ok()
         && (0..count).all(|_| {
-            let mut block = Vec::new();
-            let is_available = block.try_reserve_exact(BLOCK / size_of::<u64>()).is_ok();
-            blocks.push(block);
-            is_available
+            parts.push(allocate(PART));
+            parts.last().is_some_and(Option::is_some)
         })
 }
 
@@ -820,6 +833,8 @@ pub(crate) struct Limits {
 pub(crate) struct Shortage {
     /// How much it needs, in bytes.
     bytes: usize,
+    /// Whether small blocks are enough.
+    in_parts: bool,
     /// Whether it is for the stack.
     pub(crate) is_stack: bool,
     /// If a slot is missing, how many bytes of slots are free that can be used.
@@ -1039,6 +1054,7 @@ impl Heap {
         }
         self.shortage = Some(Shortage {
             bytes: needed,
+            in_parts: false,
             is_stack: false,
             free_slots: Some(free_slots),
             stride,
@@ -1068,6 +1084,7 @@ impl Heap {
     fn short_of<T>(&mut self, bytes: usize) -> Result<T, Raised> {
         self.shortage = Some(Shortage {
             bytes,
+            in_parts: false,
             is_stack: false,
             free_slots: None,
             stride: 0,
@@ -1096,21 +1113,27 @@ impl Heap {
     /// Whether what failed can work now, after a collection. And not only that, but
     /// also what follows, as it would take forever to collect again and again.
     pub(crate) fn is_over(&self, shortage: Shortage) -> bool {
-        let bytes = shortage.bytes.max(self.size / MIN_FREE_FRACTION);
+        let min_free = self.size / MIN_FREE_FRACTION;
+        let bytes = shortage.bytes.max(min_free);
         let free_slots = shortage.free_slots;
         free_slots.is_some_and(|count| count(self, shortage.stride) >= bytes)
-            || self.has_room(bytes) && is_available(bytes)
+            || self.has_room(bytes)
+                && is_available(shortage.bytes, shortage.in_parts)
+                && is_available(min_free, true)
     }
 
     /// Check that this many bytes may be used, and that there is as much memory. This
     /// is for what then allocates it in small parts without checking that.
     pub(crate) fn check_available(&mut self, bytes: usize) -> Result<(), Raised> {
         self.check(bytes)?;
-        if is_available(bytes) {
-            Ok(())
-        } else {
-            self.short_of(bytes)
+        if is_available(bytes, true) {
+            return Ok(());
         }
+        let result = self.short_of(bytes);
+        if let Some(shortage) = &mut self.shortage {
+            shortage.in_parts = true;
+        }
+        result
     }
 
     /// Let `limits.max` be larger for what Rust code creates. Unlike a script, it can't

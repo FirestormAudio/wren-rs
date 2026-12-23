@@ -819,3 +819,24 @@ fn methods_are_limited_for_large_values() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+#[test]
+fn a_huge_request_fails_without_using_the_memory_there_is() {
+    let script = "
+        System.print(Fiber.new { List.filled(4000000000, 0) }.try())
+        System.print(\"ab\" * 2)";
+    AVAILABLE.set(LIVE.get() + (100 << 20));
+    let (outcomes, peak) = run(config(usize::MAX), [script, STILL_WORKS]);
+    AVAILABLE.set(isize::MAX as usize);
+    assert_eq!(outcomes, ["Out of memory. abab", "1000"]);
+    assert!(peak < 10 << 20, "{peak}");
+}
+
+#[test]
+fn memory_in_small_parts_is_an_error() {
+    LARGEST.set(200_000);
+    let grow = "{\n var l = []\n while (true) l.add(1)\n}";
+    let (outcomes, _) = run(config(usize::MAX), [grow, STILL_WORKS]);
+    LARGEST.set(usize::MAX);
+    assert_eq!(outcomes, [NO_MEMORY, "1000"]);
+}
