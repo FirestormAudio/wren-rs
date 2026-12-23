@@ -654,7 +654,9 @@ impl Instances {
             let Some(generations) = boxed_array(|| 0) else {
                 return false;
             };
-            append(&mut self.generations, generations);
+            if !append(&mut self.generations, generations) {
+                return false;
+            }
         }
         let Some(words) = boxed_array(|| 0) else {
             return false;
