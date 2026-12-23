@@ -408,6 +408,23 @@ fn at(tokens: &Tokens, span: Span) -> Tokens {
         .collect()
 }
 
+/// Whether a Rust parameter can have the same name in Wren.
+fn is_wren_parameter(name: &str) -> bool {
+    // The other keywords of Wren are also those of Rust, which start with `r#`.
+    const KEYWORDS: [&str; 8] = [
+        "class",
+        "construct",
+        "foreign",
+        "import",
+        "is",
+        "null",
+        "this",
+        "var",
+    ];
+    // `_` alone would be a pattern, but `_name` is a field.
+    !name.starts_with('_') && !name.starts_with("r#") && !KEYWORDS.contains(&name)
+}
+
 /// Whether the type is `str`.
 fn is_str(ty: &Type) -> bool {
     matches!(ty, Type::Path(path) if path.path.is_ident("str"))
@@ -490,13 +507,11 @@ impl<'a> Binding<'a> {
             .enumerate()
             .map(|(index, param)| {
                 let name = match &*param.pat {
-                    // `_` alone would be a pattern, but `_name` is a field in Wren.
-                    Pat::Ident(pat) if !pat.ident.to_string().starts_with('_') => {
-                        pat.ident.to_string()
-                    }
-                    _ => format!("arg{index}"),
+                    Pat::Ident(pat) => Some(pat.ident.to_string()),
+                    _ => None,
                 };
-                (name, &*param.ty)
+                let name = name.filter(|name| is_wren_parameter(name));
+                (name.unwrap_or_else(|| format!("arg{index}")), &*param.ty)
             })
             .collect();
         if matches!(kind, Kind::Getter | Kind::StaticGetter) && !params.is_empty() {
