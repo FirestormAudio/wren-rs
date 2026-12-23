@@ -383,7 +383,7 @@ fn simple_random_programs_behave_the_same_in_wren_core() {
     // wren-core doesn't print text that is not valid UTF-8, such as half of a
     // character.
     compare_simple_programs(wren_core, |part| {
-        let part = part.replace("\\xff", "z").replace("\\u20ac", "z");
+        let part = part.replace("\\u20ac", "z");
         part.replace(|c: char| !c.is_ascii(), "z")
     });
 }

@@ -392,7 +392,9 @@ impl Programs {
                     "\"ab\"",
                     "\" 12.5 \"",
                     "\"\u{e9}\\0x\"",
-                    "\"\\xff\\u20ac\"",
+                    // No bytes that are never valid in UTF-8, because upstream
+                    // replaces them by uninitialized memory when it copies a range.
+                    "\"\\u20ac\"",
                     "\"a,b,,c\"",
                     "s",
                     "s",

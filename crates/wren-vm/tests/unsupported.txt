@@ -94,17 +94,13 @@ test/core/map/value_iterate.wren: maps
 test/core/map/value_iterate_iterator_not_int.wren: maps
 test/core/map/value_iterate_iterator_not_num.wren: maps
 test/language/class/attributes/attributes.wren: attributes
-test/language/class/attributes/compile_only.wren: attributes
 test/language/class/attributes/duplicate_keys.wren: attributes
 test/language/class/attributes/groups.wren: attributes
 test/language/class/attributes/literals.wren: attributes
 test/language/class/attributes/methods.wren: attributes
-test/language/class/attributes/without.wren: attributes
 test/language/class/foreign_class_inherit_fields.wren: foreign classes
 test/language/deeply_nested_gc.wren: maps
 test/language/fiber/closure.wren: fibers
-test/language/foreign/unknown_method.wren: foreign methods
-test/language/inheritance/inherit_from_map.wren: maps
 test/language/interpolation/switch_fiber.wren: fibers
 test/language/many_reallocations.wren: maps
 test/language/map/grow_and_shrink.wren: maps
