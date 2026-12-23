@@ -35,7 +35,8 @@ pub struct ObjFunction {
     /// Name shown in stack traces.
     pub name: String,
 
-    /// The source of each instruction.
+    /// Where the source of each instruction ends, which decides its line. As in
+    /// upstream, that is the last line of a call that spans several.
     pub source_spans: Vec<Span>,
 
     /// Per-local debug info (empty unless compiled under an attached debugger).

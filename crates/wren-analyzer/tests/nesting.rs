@@ -6,10 +6,11 @@ use wren_syntax::parser::parse;
 
 #[test]
 fn deepest_accepted_code_can_be_analyzed() {
-    let shapes: [fn(usize) -> String; 4] = [
+    let shapes: [fn(usize) -> String; 5] = [
         |n| format!("var a = {}1{}", "(".repeat(n), ")".repeat(n)),
         |n| format!("var a = 1{}", "+1".repeat(n)),
         |n| format!("var a = {}1{}", "Fn.new {".repeat(n), "}".repeat(n)),
+        |n| format!("if (1) 1{}", " else if (1) 1".repeat(n)),
         |n| format!("{}1\n{}", "{\n".repeat(n), "}\n".repeat(n)),
     ];
     for shape in shapes {

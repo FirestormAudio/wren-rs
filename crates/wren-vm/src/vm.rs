@@ -78,6 +78,11 @@ pub struct Config {
     /// million, so that usually the memory is the limit. Every call needs 12 bytes,
     /// and 8 for each variable and temporary value.
     pub max_call_depth: usize,
+    /// How deep the source code may nest, for the native stack that compiling takes:
+    /// up to 40 KB, plus 100 KB for each 1000 on 64-bit targets, or 75 KB on 32-bit
+    /// ARM. It is half as much again if panics unwind, and six times as much without
+    /// optimization. A pair of parentheses counts as 7, and a function as up to 25.
+    pub max_code_nesting: usize,
     /// Measure with `clock` how long garbage collection takes, for
     /// [`Vm::stats`].
     pub time_collections: bool,
@@ -96,6 +101,7 @@ impl Default for Config {
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
             max_call_depth: 1_000_000,
+            max_code_nesting: 2000,
             time_collections: false,
         }
     }

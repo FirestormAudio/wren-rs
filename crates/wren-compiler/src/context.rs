@@ -7,6 +7,7 @@
 use crate::value::Value;
 use alloc::string::String;
 use alloc::vec::Vec;
+use wren_syntax::parser::Limits;
 
 /// The interface the compiler requires from the host environment.
 ///
@@ -49,5 +50,11 @@ pub trait CompilationContext {
     /// Whether to describe local variables and fields for a debugger.
     fn records_debug_info(&self) -> bool {
         false
+    }
+
+    /// How deep the source code may nest, in the unit of [`Limits::nesting`], which
+    /// also says how much stack that takes.
+    fn max_nesting(&self) -> usize {
+        Limits::default().nesting
     }
 }

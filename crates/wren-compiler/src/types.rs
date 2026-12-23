@@ -10,15 +10,23 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use hashbrown::HashSet;
+
 use super::code::{Code, Jump, Label};
+use crate::function::UpvalueCapture;
 use crate::value::Value;
 use wren_syntax::ast::Diagnostic;
+use wren_syntax::span::Span;
 
 // ─── Variable slots ───────────────────────────────────────────────────────
 
 /// How many locals a function can have. The first is the receiver.
 pub(crate) const MAX_LOCALS: usize = 256;
 pub(crate) const TOO_MANY_LOCALS: &str = "Cannot have more than 255 local variables in scope";
+
+/// The most variables a module can have, as their indices are 16 bits wide.
+pub(crate) const MAX_MODULE_VARIABLES: usize = 0x10000;
+pub(crate) const TOO_MANY_MODULE_VARIABLES: &str = "Too many module variables defined.";
 
 /// Index into the compiler's locals array (compile-time)
 #[derive(Debug, Clone, Copy)]
@@ -136,7 +144,7 @@ impl MethodSignature {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Variable {
     Local(LocalIndex),
-    Upvalue(usize),
+    Upvalue(u8),
     Module,
 }
 
@@ -148,15 +156,6 @@ pub(crate) struct Local {
     pub(crate) is_upvalue: bool,
 }
 
-/// Upvalue captured from enclosing function
-#[derive(Clone, Copy)]
-pub(crate) struct CompilerUpvalue {
-    pub(crate) is_local: bool,
-    pub(crate) index: usize,
-}
-
-pub(crate) const MAX_UPVALUES: usize = 256;
-
 /// The most arguments a method can take: the C VM has opcodes for 0 to 16.
 pub(crate) const MAX_ARGUMENTS: u8 = 16;
 
@@ -164,7 +163,7 @@ pub(crate) const MAX_ARGUMENTS: u8 = 16;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ClassVariable {
     Local(usize),
-    Module(usize),
+    Module(u16),
 }
 
 /// Debug info for one local variable: its name, stack slot, and live range.
@@ -261,7 +260,8 @@ pub(crate) struct ClassInfo {
     pub(crate) class_attributes: Option<AttributeMap>,
     /// Per-method attribute storage: (signature_key, attributes_for_that_method).
     pub(crate) method_attr_list: Vec<(Value, AttributeMap)>,
-    pub(crate) methods: Vec<(String, bool)>,
+    /// The signature of each method, and whether it is static.
+    pub(crate) methods: HashSet<(String, bool)>,
 }
 
 impl ClassInfo {
@@ -275,7 +275,7 @@ impl ClassInfo {
             current_signature: None,
             class_attributes: None,
             method_attr_list: Vec::new(),
-            methods: Vec::new(),
+            methods: HashSet::new(),
         }
     }
 
@@ -289,7 +289,7 @@ impl ClassInfo {
             current_signature: None,
             class_attributes: None,
             method_attr_list: Vec::new(),
-            methods: Vec::new(),
+            methods: HashSet::new(),
         }
     }
 
@@ -338,14 +338,12 @@ pub(crate) struct Loop {
     pub(crate) enclosing: Option<Box<Loop>>,
 }
 
-/// Module-level variable tracking
-#[derive(Clone)]
+/// A module variable that this source code declares.
 pub(crate) struct ModuleVariable {
     pub(crate) name: String,
-    pub(crate) value: Option<Value>,
-    pub(crate) index: usize,
-    /// Span of the first use of this variable (for error reporting on undefined forward refs)
-    pub(crate) first_use_span: Option<wren_syntax::span::Span>,
+    pub(crate) index: u16,
+    /// Where it was first used, as long as it is not defined.
+    pub(crate) first_use: Option<Span>,
 }
 
 /// Saved compiler state for an ancestor scope.
@@ -359,13 +357,11 @@ pub(crate) struct CompilerState<'src> {
     pub(crate) code: Code,
     pub(crate) locals: Vec<Local>,
     pub(crate) scope_depth: i32,
-    pub(crate) upvalues: [CompilerUpvalue; MAX_UPVALUES],
-    pub(crate) num_upvalues: usize,
+    pub(crate) upvalues: Vec<UpvalueCapture>,
     pub(crate) enclosing_class: Option<Rc<RefCell<ClassInfo>>>,
     pub(crate) current_loop: Option<Box<Loop>>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) had_error: bool,
-    pub(crate) first_error_line: usize,
     pub(crate) in_function: bool,
     pub(crate) num_attributes: usize,
     pub(crate) attributes: Option<AttributeMap>,
@@ -382,25 +378,5 @@ impl CompilerState<'_> {
             }
         }
         None
-    }
-
-    /// Add an upvalue to this saved scope's function, returning the upvalue index.
-    /// Deduplicates existing upvalues with the same properties.
-    pub(crate) fn add_upvalue(&mut self, is_local: bool, index: usize) -> usize {
-        for i in 0..self.num_upvalues {
-            let upvalue = &self.upvalues[i];
-            if upvalue.index == index && upvalue.is_local == is_local {
-                return i;
-            }
-        }
-
-        if self.num_upvalues >= MAX_UPVALUES {
-            // Can't report error here; caller will handle
-            return 0;
-        }
-
-        self.upvalues[self.num_upvalues] = CompilerUpvalue { is_local, index };
-        self.num_upvalues += 1;
-        self.num_upvalues - 1
     }
 }

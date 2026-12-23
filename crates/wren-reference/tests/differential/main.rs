@@ -22,8 +22,7 @@ struct Outcome {
     /// Printed text, followed by the message of an uncaught runtime error.
     output: String,
     compiles: bool,
-    /// The module and function of each call that led to a runtime error. The lines are left
-    /// out, because our compiler chooses another one for a call with several.
+    /// The module, line and function of each call that led to a runtime error.
     trace: Vec<String>,
 }
 
@@ -73,7 +72,7 @@ fn upstream(source: &str) -> Option<Outcome> {
     let mut initializer = "";
     let calls = errors.lines().filter_map(|line| {
         let (place, function) = line.strip_prefix('[')?.split_once("] ")?;
-        let (module, _) = place.split_once(" line ")?;
+        let (module, line) = place.split_once(" line ")?;
         if module == "?" || function.starts_with("Error") {
             return None;
         }
@@ -86,7 +85,7 @@ fn upstream(source: &str) -> Option<Outcome> {
             _ => function,
         };
         initializer = function.strip_prefix("init ").unwrap_or_default();
-        Some(format!("{module} {function}"))
+        Some(format!("{module}:{line} {function}"))
     });
     Some(Outcome {
         output,
@@ -107,7 +106,9 @@ fn wren_core(source: &str) -> Outcome {
         Err(WrenError::Runtime(error)) => {
             writeln!(output, "runtime error: {}", error.message).unwrap();
             let calls = error.trace.iter();
-            trace.extend(calls.map(|call| format!("{} {}", call.module, call.function)));
+            trace.extend(
+                calls.map(|call| format!("{}:{} {}", call.module, call.line, call.function)),
+            );
         }
         Err(_) => return Outcome::compile_error(),
     }
@@ -169,7 +170,9 @@ fn run_wren_vm(source: &str, max_heap_size: usize, repeat: usize) -> Outcome {
         Err(wren_vm::Error::Runtime(error)) => {
             writeln!(output, "runtime error: {}", error.message).unwrap();
             let calls = error.trace.iter();
-            trace.extend(calls.map(|call| format!("{} {}", call.module, call.function)));
+            trace.extend(
+                calls.map(|call| format!("{}:{} {}", call.module, call.line, call.function)),
+            );
         }
         Err(wren_vm::Error::Compile(_)) => return Outcome::compile_error(),
     }
@@ -185,6 +188,8 @@ type Run = fn(&str) -> Outcome;
 
 /// Describes the difference between upstream and `run`, if there is one.
 fn compare(run: Run, source: &str) -> Option<String> {
+    // Upstream counts a line too many after a hexadecimal number at the end of one.
+    let source = &source.replace("0x7f\n", "0x7f \n");
     let expected = upstream(source)?;
     let actual = run(source);
     if expected == actual {
@@ -359,6 +364,33 @@ impl Generator {
         }
     }
 
+    /// Spreads expressions over several lines, which decides the lines of errors.
+    fn break_lines(&mut self, source: &str) -> String {
+        let mut result = String::new();
+        for word in source.split_inclusive(' ') {
+            result.push_str(word);
+            let can_break = matches!(
+                word,
+                "+ " | "- "
+                    | "* "
+                    | "/ "
+                    | "% "
+                    | "< "
+                    | "== "
+                    | "&& "
+                    | "|| "
+                    | "is "
+                    | "? "
+                    | ".. "
+            ) || word.ends_with(", ");
+            // Classes can't break after `is`.
+            if can_break && !source.contains("class") && self.below(3) == 0 {
+                result.push('\n');
+            }
+        }
+        result
+    }
+
     fn program(&mut self) -> String {
         let mut program = String::from(
             "
@@ -384,6 +416,7 @@ var c = [1, 2, 3]
         for _ in 0..40 {
             // An error only ends its own part.
             let block = self.block(2);
+            let block = self.break_lines(&block);
             writeln!(program, "System.print(Fiber.new {block}.try())").unwrap();
         }
         program
@@ -425,7 +458,10 @@ fn compare_programs(run: Run, generate: impl Fn(u64) -> Vec<String>) {
         if start.elapsed() > Duration::from_secs(seconds) || differences.len() == 5 {
             break;
         }
-        let difference = compare_parts(run, generate(seed));
+        let mut lines = Generator { state: seed };
+        let parts = generate(seed).into_iter();
+        let parts = parts.map(|part| lines.break_lines(&part)).collect();
+        let difference = compare_parts(run, parts);
         differences.extend(difference.map(|difference| format!("seed {seed}\n{difference}")));
         compared += 1;
     }
@@ -612,6 +648,48 @@ fn edge_cases_behave_the_same_in_wren_vm() {
 }
 
 const EDGE_CASES: &[&str] = &[
+        "class A {\nconstruct new() {}\n}\nA.new()._x",
+        "null.__x",
+        "null._x = 1",
+        "class A {\nconstruct new() { this._x = 1 }\n}\nA.new()",
+        // Which line of these fails?
+        "null.foo(\n1,\n2\n)",
+        "null\n.foo",
+        "var a = null\na\n.foo\n.bar",
+        "var a = \"a\"\na\n.trim()\n.foo {|x|\nx\n}\n.bar",
+        "var a = [1]\na[\n\"b\"\n]\n.c",
+        "var a = [1]\na[\n\"b\"\n] = \n2",
+        "var a = [1]\na\n.b\n= 2",
+        "var a = 1\na.b =\n\n2",
+        "var a = 1 +\n\n2 +\nnull +\n3",
+        "-\"\"\"\na\nb\"\"\"",
+        "var a = \"\"\"\na\nb\"\"\" + 1 +\n2",
+        "System.print(\"a\nb%(\n1.foo\n)\nc\")",
+        "class A {\ntoString { 1 }\nconstruct new() {}\n}\nSystem.print(\"a\nb%(\nA.new()\n)\nc\")",
+        "for (a in\n1 +\n2) {\n1\n}",
+        "for (a in 1..\n2) {\n1\n}\nfoo.bar\nvar foo",
+        "if (1.foo ||\n2) {\n}",
+        "while (1 &&\n2.foo) {\n}",
+        "class A is Object {\nconstruct new() {\nfoo(\n1\n)\n}\n}\nA\n.new(\n)",
+        "class A is Num {\n}",
+        "var N = Num\nclass A is\nN {\n}",
+        "class A {\nfoo {\nsuper.bar(\n1,\n2\n)\n}\nconstruct new() {}\n}\nA.new().foo",
+        "class A {\nfoo {\nbar =\n1\n}\nconstruct new() {}\n}\nA.new().foo",
+        "class A {\nstatic foo {\nreturn bar {\n1\n}\n}\n}\nA.foo",
+        "class A {\nforeign foo(\na,\nb)\n}",
+        "foreign class A {\n}",
+        "import \"nope\" for\nA,\nB",
+        "import \"random\" for Random,\nNope,\nOther",
+        "import \"random\" for Random as\nA, Nope as\nB,\nOther",
+        "var a = true ?\n1.foo :\n2",
+        "var a = false ?\n1 :\n2.foo +\n1",
+        "var a = [\n1,\n2.foo,\n3]",
+        "var a = {\n1: 2,\n[\n]:\n3,\n4: 5}",
+        "var a = {1:\n2.foo\n}",
+        "Fn.new {\n1.foo\n}.call(\n)",
+        "Fn.new {|a,\nb|\na +\nb }.call(\nnull,\n1\n)",
+        "Fiber.new {\nFiber.abort(\n1\n)\n}\n.call(\n)",
+        "System.print(\"%(1 +\n2\n)\")",
         "",
         "\u{feff}System.print(1)",
         "System.print(1) // no newline",
@@ -717,6 +795,39 @@ fn many_static_fields_behave_the_same() {
         source.push('}');
         if let Some(difference) = compare(wren_core, &source) {
             panic!("{locals} locals, {fields} fields\n{difference}");
+        }
+    }
+}
+
+/// Operators in a row nest in the syntax tree, but not in the code.
+#[test]
+fn long_chains_behave_the_same() {
+    let mut sources = vec![
+        format!("System.print(0{})", " + 1".repeat(20_000)),
+        format!("System.print(-1{})", ".abs".repeat(20_000)),
+        format!("System.print([1]{})", ".toList".repeat(5000)),
+        format!("System.print(0{}.foo)", " + 1".repeat(20_000)),
+    ];
+    for last in ["true", "false"] {
+        sources.push(format!("System.print({}{last})", "1 && ".repeat(5000)));
+        sources.push(format!("System.print({}{last})", "null || ".repeat(5000)));
+        sources.push(format!(
+            "System.print({}{last})",
+            "1 && null || ".repeat(3000)
+        ));
+    }
+    let mut branches = String::new();
+    for i in 0..3000 {
+        write!(branches, "if (x == {i}) System.print(\"{i}\") else ").unwrap();
+    }
+    for x in [0, 1, 2999, 3000] {
+        sources.push(format!("var x = {x}\n{branches}System.print(\"none\")"));
+    }
+    for run in [wren_core, wren_vm] {
+        for source in &sources {
+            if let Some(difference) = compare(run, source) {
+                panic!("{}", &difference[difference.find("\n==>").unwrap()..]);
+            }
         }
     }
 }

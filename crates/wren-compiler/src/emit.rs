@@ -4,6 +4,7 @@
 //! instructions, managing scopes, and resolving variables.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -31,20 +32,7 @@ impl Compiler<'_> {
     pub(crate) fn error_at_span(&mut self, span: Span, message: &str) {
         self.had_error = true;
 
-        let line = self.line_for_span(span);
-        if self.first_error_line == 0 {
-            self.first_error_line = line;
-        }
-
         self.diagnostics.push(Diagnostic::error(message, span));
-    }
-
-    /// Convert a source span to a 1-based line number.
-    pub(crate) fn line_for_span(&self, span: Span) -> usize {
-        if self.source.is_empty() {
-            return 0;
-        }
-        span.start_line_col(self.source).0
     }
 
     // ─── Bytecode emission ────────────────────────────────────────
@@ -66,7 +54,7 @@ impl Compiler<'_> {
     pub(crate) fn method_symbol(&mut self, signature: &str) -> u16 {
         let symbol = self.vm.intern_method(signature);
         u16::try_from(symbol).unwrap_or_else(|_| {
-            self.error("Too many different method names.");
+            self.error("Method limit of 65535 reached.");
             0
         })
     }
@@ -177,12 +165,8 @@ impl Compiler<'_> {
     /// Load a class that is built into every module, such as `List`. The code
     /// that uses it does not name it, so local variables do not matter.
     pub(crate) fn load_core_variable(&mut self, name: &str) {
-        let mut index = self.find_module_variable(name);
-        if index == -1 {
-            let line = self.line_for_span(self.current_span);
-            index = self.declare_module_variable(name, line, self.current_span);
-        }
-        self.emit_instruction(Instruction::LoadModuleVar(index as u16));
+        let index = self.module_variable(name, self.current_span);
+        self.emit_instruction(Instruction::LoadModuleVar(index));
     }
 
     /// Add local variable
@@ -234,33 +218,12 @@ impl Compiler<'_> {
         None
     }
 
-    /// Add an upvalue to this compiler's function
-    pub(crate) fn add_upvalue(&mut self, is_local: bool, index: usize) -> usize {
-        // Look for an existing upvalue with the same properties
-        for i in 0..self.num_upvalues {
-            let upvalue = &self.upvalues[i];
-            if upvalue.index == index && upvalue.is_local == is_local {
-                return i;
-            }
-        }
-
-        // Create a new upvalue
-        if self.num_upvalues >= MAX_UPVALUES {
-            self.error("Too many closure variables in function");
-            return 0;
-        }
-
-        self.upvalues[self.num_upvalues] = CompilerUpvalue { is_local, index };
-        self.num_upvalues += 1;
-        self.num_upvalues - 1
-    }
-
     /// Find an upvalue by walking the ancestors stack.
     ///
     /// Searches from innermost ancestor to outermost for a local variable
     /// matching `name`. When found, marks it as an upvalue and threads
     /// upvalue entries through each intermediate scope back to `self`.
-    pub(crate) fn find_upvalue(&mut self, name: &str) -> Option<usize> {
+    pub(crate) fn find_upvalue(&mut self, name: &str) -> Option<u8> {
         if self.ancestors.is_empty() {
             return None;
         }
@@ -297,16 +260,26 @@ impl Compiler<'_> {
 
         // Thread upvalues through each intermediate ancestor scope
         // between `found_level + 1` and the current (self) scope.
-        let mut current_is_local = true;
-        let mut current_index = local_index;
-
-        for level in (found_level + 1)..num_ancestors {
-            current_index = self.ancestors[level].add_upvalue(current_is_local, current_index);
-            current_is_local = false;
+        let mut capture = UpvalueCapture::Local(local_index as u8);
+        for level in found_level + 1..=num_ancestors {
+            let upvalues = match self.ancestors.get_mut(level) {
+                Some(ancestor) => &mut ancestor.upvalues,
+                None => &mut self.upvalues,
+            };
+            let index = upvalues.iter().position(|&known| known == capture);
+            let index = index.unwrap_or_else(|| {
+                upvalues.push(capture);
+                upvalues.len() - 1
+            });
+            let Ok(index) = u8::try_from(index) else {
+                self.error("Too many closure variables in function");
+                return Some(0);
+            };
+            capture = UpvalueCapture::Upvalue(index);
         }
-
-        // Finally, add the upvalue to the current (innermost) compiler
-        Some(self.add_upvalue(current_is_local, current_index))
+        match capture {
+            UpvalueCapture::Local(index) | UpvalueCapture::Upvalue(index) => Some(index),
+        }
     }
 
     /// Resolve a non-module variable (local or upvalue)
@@ -325,100 +298,82 @@ impl Compiler<'_> {
         Variable::Module
     }
 
-    /// Find a module variable by name, returns its index or -1 if not found
-    /// First checks the VM for already-defined variables, then checks the current compilation
-    pub(crate) fn find_module_variable(&self, name: &str) -> isize {
-        // First check the VM for existing module variables (from previous compilations like core.wren)
+    /// The index of a module variable that is used at `span`. If it does not exist,
+    /// it is declared, in the hope that the code defines it later.
+    pub(crate) fn module_variable(&mut self, name: &str, span: Span) -> u16 {
+        // Variables of earlier compilations in this module, and built-in ones.
         if let Some(index) = self.vm.find_module_variable(name) {
-            return index as isize;
+            return self.module_variable_index(index, span);
         }
-
-        // Then check the compiler's module variables for this compilation
-        // module_variables stays on the Compiler (never saved/restored in push_scope)
-        let vm_count = self.vm.module_variable_count();
-        for (local_index, var) in self.module_variables.iter().enumerate() {
-            if var.name == name {
-                // Return index adjusted by VM's existing count
-                return (vm_count + local_index) as isize;
-            }
+        if let Some(&position) = self.module_variable_positions.get(name) {
+            return self.module_variables[position].index;
         }
-        -1
+        self.add_module_variable(name, span, Some(span))
+            .unwrap_or(0)
     }
 
-    /// Declare a module variable (implicitly, for forward references)
-    /// Returns the index of the variable
-    pub(crate) fn declare_module_variable(
+    /// Define a module variable, and return its index. Reports an error if that is
+    /// not possible.
+    pub(crate) fn define_module_variable(&mut self, name: &str, span: Span) -> Option<u16> {
+        if self.module_variable_count() >= MAX_MODULE_VARIABLES {
+            self.error_at_span(span, TOO_MANY_MODULE_VARIABLES);
+            return None;
+        }
+        if self.vm.find_module_variable(name).is_some() {
+            self.error_at_span(span, "Module variable is already defined.");
+            return None;
+        }
+        let Some(&position) = self.module_variable_positions.get(name) else {
+            return self.add_module_variable(name, span, None);
+        };
+
+        let variable = &mut self.module_variables[position];
+        let index = variable.index;
+        if variable.first_use.take().is_none() {
+            self.error_at_span(span, "Module variable is already defined.");
+            return None;
+        }
+        // Classes can be used before their definition, but other variables would
+        // still be null.
+        if name.starts_with(|c: char| c.is_ascii_lowercase()) {
+            let message = format!("Variable '{name}' referenced before this definition");
+            self.error_at_span(span, &message);
+            return None;
+        }
+        Some(index)
+    }
+
+    fn module_variable_count(&self) -> usize {
+        self.vm.module_variable_count() + self.module_variables.len()
+    }
+
+    fn module_variable_index(&mut self, index: usize, span: Span) -> u16 {
+        u16::try_from(index).unwrap_or_else(|_| {
+            self.error_at_span(span, TOO_MANY_MODULE_VARIABLES);
+            0
+        })
+    }
+
+    fn add_module_variable(
         &mut self,
         name: &str,
-        _line: usize,
-        use_span: Span,
-    ) -> isize {
-        // First check VM for existing definition
-        if let Some(index) = self.vm.find_module_variable(name) {
-            return index as isize;
+        span: Span,
+        first_use: Option<Span>,
+    ) -> Option<u16> {
+        let count = self.module_variable_count();
+        if count >= MAX_MODULE_VARIABLES {
+            self.error_at_span(span, TOO_MANY_MODULE_VARIABLES);
+            return None;
         }
-
-        let vm_count = self.vm.module_variable_count();
-
-        // Check if already declared in this compilation
-        for var in &self.module_variables {
-            if var.name == name {
-                return var.index as isize;
-            }
-        }
-
-        // Not found, implicitly declare it
-        let local_index = self.module_variables.len();
-        let actual_index = vm_count + local_index;
+        let index = count as u16;
+        self.module_variable_positions
+            .insert(name.to_string(), self.module_variables.len());
         self.module_variables.push(ModuleVariable {
             name: name.to_string(),
-            value: None, // None = implicitly declared, not yet defined
-            index: actual_index,
-            first_use_span: Some(use_span),
+            index,
+            first_use,
         });
-        actual_index as isize
-    }
-
-    pub(crate) fn define_module_variable(&mut self, name: &str, _line: usize) -> isize {
-        // Check if VM already has this variable (from core.wren)
-        if let Some(_index) = self.vm.find_module_variable(name) {
-            // Already defined in VM - this is an error (redefinition)
-            return -1;
-        }
-
-        let vm_count = self.vm.module_variable_count();
-
-        // Check if already declared in this compilation
-        for var in &mut self.module_variables {
-            if var.name == name {
-                if var.value.is_some() {
-                    // Already explicitly defined - error
-                    return -1;
-                }
-                // Was implicitly declared (value is None), now explicitly defining
-                // Check if it's a "localname" (starts with lowercase) that was referenced
-                // during initialization (C wren returns -3 for this case)
-                let first_char = name.chars().next().unwrap_or('A');
-                if first_char.is_ascii_lowercase() {
-                    // This was implicitly declared during init and is a localname
-                    // Return -3 to signal "referenced before definition"
-                    return -3;
-                }
-                var.value = Some(Value::Null); // Placeholder, actual value set at runtime
-                return var.index as isize;
-            }
-        }
-
-        // Not found, create new definition
-        let local_index = self.module_variables.len();
-        let actual_index = vm_count + local_index;
-        self.module_variables.push(ModuleVariable {
-            name: name.to_string(),
-            value: Some(Value::Null), // Placeholder
-            index: actual_index,
-            first_use_span: None,
-        });
-        actual_index as isize
+        Some(index)
     }
 
     // ── Loop management ──────────────────────────────────────────────
