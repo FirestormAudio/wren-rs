@@ -221,13 +221,13 @@ Nested calls are slower than in the prototype, where they took 16-26 ns: each ha
 
 Budget and debugger are in a second instance of the interpreter loop, made from the same generic function. It only runs while there is one
 of them. Without the features, the normal loop executes the same instructions as before. With them, but without a budget or debugger, the
-benchmarks execute up to 6% more, because the compiler makes other choices. A budget costs 14-21% more instructions, and a debugger
-that does nothing 2.6-2.9 times as many. Code size for `thumbv7em-none-eabihf`, with LTO, in KB (1000 bytes):
+benchmarks execute up to 3% more, because the compiler makes other choices. A budget costs 16-25% more instructions, and a debugger
+that does nothing 2.7-2.9 times as many. Code size for `thumbv7em-none-eabihf`, with LTO, in KB (1000 bytes):
 
 | `opt-level` | neither | `budget` | `debugger` | both |
 |---|---|---|---|---|
-| 3 | 369 | +25 | +29 | +33 |
-| `s` | 272 | +20 | +27 | +29 |
+| 3 | 416 | +22 | +29 | +33 |
+| `s` | 295 | +19 | +24 | +27 |
 
 ## One set of bindings for both VMs
 
