@@ -1,17 +1,722 @@
-//! Runs bytecode.
+//! Runs the instructions.
 
-use crate::error::Error;
-use crate::vm::{Config, Vm};
+use alloc::vec::Vec;
+use core::mem::take;
+
+use crate::bytecode::{op, Word, NO_CONSTANT, UNSUPPORTED};
+use crate::error::{Error, RuntimeError};
+use crate::heap::{Class, Closure, Instance, List, Method, Range, Upvalue};
+use crate::loader::WINDOW;
+use crate::symbols::operator;
+use crate::value::{Id, Kind, Value};
+use crate::vm::{Config, FunctionId, Raised, Vm};
+
+/// A function that is waiting for the one it called.
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    pub(crate) closure: Id<Closure>,
+    /// The next instruction.
+    pub(crate) ip: u32,
+    /// Where its stack slots start.
+    pub(crate) base: u32,
+}
+
+/// The stack slots that instructions of the current function can address. With
+/// this size, any operand of 8 bits is a valid index.
+type Window = [Value; WINDOW];
+
+#[inline(always)]
+fn window(stack: &mut [Value], base: usize) -> &mut Window {
+    let slots = stack.get_mut(base..base + WINDOW);
+    let window = slots.and_then(|slots| slots.try_into().ok());
+    window.expect("every call makes room for a window")
+}
 
 impl Vm {
     /// Create a VM.
     pub fn new(config: Config) -> Self {
-        Self::bare(config)
+        Self::with_core(config)
     }
 
     /// Compile and run source code in a module, which is created if it does not
     /// exist yet.
-    pub fn interpret(&mut self, _module: &str, _source: &str) -> Result<(), Error> {
-        unimplemented!("the interpreter")
+    pub fn interpret(&mut self, module: &str, source: &str) -> Result<(), Error> {
+        let function = self.load(Some(module), source).map_err(Error::Compile)?;
+        self.call(function).map_err(Error::Runtime)
     }
+
+    /// Run a function without parameters.
+    pub(crate) fn call(&mut self, function: FunctionId) -> Result<(), RuntimeError> {
+        let closure = self.heap.new_closure(Closure {
+            function,
+            ..Closure::default()
+        });
+        let result = run(self, closure);
+        result.map(|_| ()).map_err(|Raised| self.take_error())
+    }
+
+    /// The error that stopped the interpreter. Leaves the VM ready to run again.
+    fn take_error(&mut self) -> RuntimeError {
+        let error = RuntimeError {
+            message: self.error_text(),
+            trace: self.stack_trace(),
+        };
+        // Closures can outlive the variables they refer to.
+        let stack = take(&mut self.stack);
+        self.close_upvalues(&stack, 0);
+        self.stack = stack;
+        self.frames.clear();
+        self.error = Value::NULL;
+        error
+    }
+
+    #[inline(always)]
+    fn method(&self, class: Id<Class>, symbol: u16) -> Method {
+        let methods = &self.heap.class(class).methods;
+        methods
+            .get(usize::from(symbol))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn method_not_found(&mut self, class: Id<Class>, symbol: u16) {
+        let class = self.heap.class(class).name;
+        let class = self.bytes(class).unwrap_or_default();
+        let method = self.symbols.name(symbol).as_bytes();
+        let message = [class, b" does not implement '", method, b"'."].concat();
+        self.error = self.heap.string(&message);
+    }
+
+    /// `==` for values whose class can't define it differently, unless both are
+    /// numbers.
+    #[inline(always)]
+    fn equal(&self, a: Value, b: Value) -> Option<bool> {
+        if matches!(a.kind(), Some(Kind::Instance | Kind::Class)) {
+            return None;
+        }
+        Some(self.same(a, b))
+    }
+
+    /// `iterate` for ranges and lists, except if it raises an error.
+    #[inline(always)]
+    fn iterate(&self, sequence: Value, iterator: Value) -> Option<Value> {
+        if let Some(range) = sequence.as_object::<Range>() {
+            let range = self.heap.range(range);
+            let (from, to) = (range.from, range.to);
+            if from == to && !range.inclusive {
+                return Some(Value::FALSE);
+            }
+            let Some(last) = iterator.as_number() else {
+                return (iterator == Value::NULL).then(|| Value::number(from));
+            };
+            let (next, is_past) = if from < to {
+                (last + 1.0, last + 1.0 > to)
+            } else {
+                (last - 1.0, last - 1.0 < to)
+            };
+            if is_past || next == to && !range.inclusive {
+                return Some(Value::FALSE);
+            }
+            Some(Value::number(next))
+        } else {
+            let count = self.heap.list(sequence.as_object::<List>()?).items.len();
+            let next = if iterator == Value::NULL {
+                0
+            } else {
+                iterator.as_index()? + 1
+            };
+            Some(if next < count {
+                Value::number(next as f64)
+            } else {
+                Value::FALSE
+            })
+        }
+    }
+
+    /// `iteratorValue` for ranges and lists, except if it raises an error.
+    #[inline(always)]
+    fn iterator_value(&self, sequence: Value, iterator: Value) -> Option<Value> {
+        if sequence.as_object::<Range>().is_some() {
+            return Some(iterator);
+        }
+        self.element(sequence, iterator)
+    }
+
+    /// The element of a list, if both are what they should be.
+    #[inline(always)]
+    fn element(&self, list: Value, index: Value) -> Option<Value> {
+        let items = &self.heap.list(list.as_object::<List>()?).items;
+        items.get(index.as_index()?).copied()
+    }
+
+    #[inline(always)]
+    fn set_element(&mut self, list: Value, index: Value, value: Value) -> Option<()> {
+        let items = &mut self.heap.list_mut(list.as_object::<List>()?).items;
+        *items.get_mut(index.as_index()?)? = value;
+        Some(())
+    }
+
+    #[inline(always)]
+    fn wants_to_collect(&self) -> bool {
+        self.heap.should_collect() || self.wants_collection
+    }
+}
+
+/// The right operand of an operator.
+trait Operand {
+    fn number(self) -> Option<f64>;
+    fn value(self) -> Value;
+}
+
+impl Operand for Value {
+    #[inline(always)]
+    fn number(self) -> Option<f64> {
+        self.as_number()
+    }
+
+    #[inline(always)]
+    fn value(self) -> Value {
+        self
+    }
+}
+
+impl Operand for f64 {
+    #[inline(always)]
+    fn number(self) -> Option<f64> {
+        Some(self)
+    }
+
+    #[inline(always)]
+    fn value(self) -> Value {
+        Value::number(self)
+    }
+}
+
+/// `a % b` if that is easy to calculate.
+#[inline(always)]
+fn remainder(a: Value, b: Value) -> Option<Value> {
+    let (a, b) = (a.as_index()?, b.as_index()?);
+    // The result has the sign of `a`, which could be `-0`.
+    (a != 0 && b != 0).then(|| Value::number((a % b) as f64))
+}
+
+/// Run a closure, which must not expect arguments. If it raises an error,
+/// [`Vm::frames`] are left as they were at that time.
+fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
+    // Being local variables lets the compiler keep them in registers.
+    let mut code = take(&mut vm.program.code);
+    let mut stack = take(&mut vm.stack);
+    let mut closure = closure;
+    let function = vm.heap.closure(closure).function;
+    let mut ip = vm.functions[function.0 as usize].start as usize;
+    let mut base = 0;
+    if stack.len() < WINDOW {
+        stack.resize(WINDOW, Value::NULL);
+    }
+    let mut frame = window(&mut stack, base);
+    frame[0] = closure.into();
+
+    let result = 'run: loop {
+        /// Stop because of the error in `vm.error`.
+        macro_rules! fail {
+            () => {
+                break 'run Err(Raised)
+            };
+        }
+        macro_rules! raise {
+            ($message:expr) => {{
+                let _ = vm.raise::<()>($message);
+                fail!()
+            }};
+        }
+        /// Do something that needs the whole VM. Then `frame` has to be set again.
+        macro_rules! outside {
+            ($action:expr) => {{
+                vm.program.code = code;
+                vm.stack = stack;
+                let result = $action;
+                code = take(&mut vm.program.code);
+                stack = take(&mut vm.stack);
+                if result.is_err() {
+                    fail!();
+                }
+            }};
+        }
+        macro_rules! collect {
+            () => {
+                outside!(vm.collect_garbage(closure, base))
+            };
+        }
+
+        let word: Word = code[ip];
+        ip += 1;
+        let (a, b, c) = (
+            usize::from(word.a()),
+            usize::from(word.b()),
+            usize::from(word.c()),
+        );
+
+        /// Call the method of an operator, after its fast path didn't apply.
+        macro_rules! operator {
+            ($name:literal, $receiver:expr, $($argument:expr),*) => {{
+                let values = [$receiver, $($argument),*];
+                let mut slot = word.a();
+                for value in values {
+                    frame[usize::from(slot)] = value;
+                    slot = slot.wrapping_add(1);
+                }
+                (word.a(), values.len() as u8 - 1, const { operator($name) })
+            }};
+        }
+        macro_rules! arithmetic {
+            ($name:literal, $calculate:expr, $right:expr, $result:expr) => {{
+                let (left, right) = (frame[b], $right);
+                if let (Some(left), Some(right)) = (left.as_number(), right.number()) {
+                    let result: u8 = $result;
+                    frame[usize::from(result)] = Value::number($calculate(left, right));
+                    // Skip the move for the other case.
+                    ip += usize::from(result != word.a());
+                    continue 'run;
+                }
+                operator!($name, left, right.value())
+            }};
+        }
+        macro_rules! compare {
+            ($name:literal, $compare:expr, $right:expr, $then:ident) => {{
+                let (left, right) = (frame[b], $right);
+                if let (Some(left), Some(right)) = (left.as_number(), right.number()) {
+                    $then!($compare(&left, &right));
+                }
+                operator!($name, left, right.value())
+            }};
+        }
+        macro_rules! equal {
+            ($name:literal, $expected:literal, $right:expr, $then:ident) => {{
+                let (left, right) = (frame[b], $right);
+                if let (Some(left), Some(right)) = (left.as_number(), right.number()) {
+                    $then!((left == right) == $expected);
+                }
+                if let Some(equal) = vm.equal(left, right.value()) {
+                    $then!(equal == $expected);
+                }
+                operator!($name, left, right.value())
+            }};
+        }
+        // What to do with the result of a comparison.
+        macro_rules! set {
+            ($condition:expr) => {{
+                frame[a] = Value::bool($condition);
+                continue 'run;
+            }};
+        }
+        macro_rules! jump {
+            ($condition:expr) => {{
+                let is_true = $condition;
+                let jump = code[ip];
+                ip += 1;
+                if !is_true {
+                    ip = jump.target(ip);
+                }
+                continue 'run;
+            }};
+        }
+
+        // The closure to call, where its code starts, and the slot of its receiver.
+        let (callee, start, callee_base) = 'enter: {
+            let (at, args, method) = 'method: {
+                let (at, args, symbol) = match word.op() {
+                    op::MOVE => {
+                        frame[a] = frame[b];
+                        continue 'run;
+                    }
+                    op::CONSTANT => {
+                        frame[a] = vm.program.constants[word.d() as usize];
+                        continue 'run;
+                    }
+                    op::GLOBAL => {
+                        frame[a] = vm.program.globals[word.d() as usize];
+                        continue 'run;
+                    }
+                    op::SET_GLOBAL => {
+                        vm.program.globals[word.d() as usize] = frame[a];
+                        continue 'run;
+                    }
+                    op::UPVALUE => {
+                        let upvalue = vm.heap.closure(closure).upvalues[b];
+                        let value = match *vm.heap.upvalue(upvalue) {
+                            Upvalue::Closed(value) => value,
+                            Upvalue::Open(slot) => {
+                                let value = stack[slot as usize];
+                                frame = window(&mut stack, base);
+                                value
+                            }
+                        };
+                        frame[a] = value;
+                        continue 'run;
+                    }
+                    op::SET_UPVALUE => {
+                        let value = frame[a];
+                        let upvalue = vm.heap.closure(closure).upvalues[b];
+                        match vm.heap.upvalue_mut(upvalue) {
+                            Upvalue::Closed(closed) => *closed = value,
+                            Upvalue::Open(slot) => {
+                                stack[*slot as usize] = value;
+                                frame = window(&mut stack, base);
+                            }
+                        }
+                        continue 'run;
+                    }
+                    op::FIELD => {
+                        let Some(instance) = frame[b].as_object::<Instance>() else {
+                            raise!("Only instances have fields.");
+                        };
+                        frame[a] = vm.heap.field(instance, word.c());
+                        continue 'run;
+                    }
+                    op::SET_FIELD => {
+                        let Some(instance) = frame[a].as_object::<Instance>() else {
+                            raise!("Only instances have fields.");
+                        };
+                        vm.heap.set_field(instance, word.c(), frame[b]);
+                        continue 'run;
+                    }
+                    op::LOAD_FAR => {
+                        let value = stack[base + word.d() as usize];
+                        frame = window(&mut stack, base);
+                        frame[a] = value;
+                        continue 'run;
+                    }
+                    op::STORE_FAR => {
+                        let value = frame[a];
+                        stack[base + word.d() as usize] = value;
+                        frame = window(&mut stack, base);
+                        continue 'run;
+                    }
+                    op::RESERVE => {
+                        // Calls check that there is room for a window after their
+                        // receiver, but not the instructions above.
+                        let size = base + word.d() as usize + WINDOW;
+                        if stack.len() < size {
+                            stack.resize(size, Value::NULL);
+                        }
+                        frame = window(&mut stack, base);
+                        continue 'run;
+                    }
+
+                    op::JUMP => {
+                        ip = word.target(ip);
+                        continue 'run;
+                    }
+                    op::LOOP => {
+                        if vm.wants_to_collect() {
+                            collect!();
+                            frame = window(&mut stack, base);
+                        }
+                        ip = word.target(ip);
+                        continue 'run;
+                    }
+                    op::JUMP_IF_FALSE => {
+                        if frame[a].is_falsy() {
+                            ip = word.target(ip);
+                        }
+                        continue 'run;
+                    }
+                    op::JUMP_IF_TRUE => {
+                        if !frame[a].is_falsy() {
+                            ip = word.target(ip);
+                        }
+                        continue 'run;
+                    }
+
+                    op::ADD => arithmetic!("+(_)", |a, b| a + b, frame[c], word.d() as u8),
+                    op::SUBTRACT => arithmetic!("-(_)", |a, b| a - b, frame[c], word.d() as u8),
+                    op::MULTIPLY => arithmetic!("*(_)", |a, b| a * b, frame[c], word.d() as u8),
+                    op::DIVIDE => arithmetic!("/(_)", |a, b| a / b, frame[c], word.d() as u8),
+                    op::ADD_NUMBER => {
+                        arithmetic!("+(_)", |a, b| a + b, word.number(), word.c())
+                    }
+                    op::SUBTRACT_NUMBER => {
+                        arithmetic!("-(_)", |a, b| a - b, word.number(), word.c())
+                    }
+                    op::MULTIPLY_NUMBER => {
+                        arithmetic!("*(_)", |a, b| a * b, word.number(), word.c())
+                    }
+                    op::DIVIDE_NUMBER => {
+                        arithmetic!("/(_)", |a, b| a / b, word.number(), word.c())
+                    }
+                    op::REMAINDER => {
+                        if let Some(result) = remainder(frame[b], frame[c]) {
+                            frame[a] = result;
+                            continue 'run;
+                        }
+                        operator!("%(_)", frame[b], frame[c])
+                    }
+                    op::LESS => compare!("<(_)", f64::lt, frame[c], set),
+                    op::GREATER => compare!(">(_)", f64::gt, frame[c], set),
+                    op::LESS_EQUAL => compare!("<=(_)", f64::le, frame[c], set),
+                    op::GREATER_EQUAL => compare!(">=(_)", f64::ge, frame[c], set),
+                    op::EQUAL => equal!("==(_)", true, frame[c], set),
+                    op::NOT_EQUAL => equal!("!=(_)", false, frame[c], set),
+                    op::LESS_NUMBER => compare!("<(_)", f64::lt, word.number(), set),
+                    op::GREATER_NUMBER => compare!(">(_)", f64::gt, word.number(), set),
+                    op::LESS_EQUAL_NUMBER => compare!("<=(_)", f64::le, word.number(), set),
+                    op::GREATER_EQUAL_NUMBER => compare!(">=(_)", f64::ge, word.number(), set),
+                    op::EQUAL_NUMBER => equal!("==(_)", true, word.number(), set),
+                    op::NOT_EQUAL_NUMBER => equal!("!=(_)", false, word.number(), set),
+                    op::JUMP_LESS => compare!("<(_)", f64::lt, frame[c], jump),
+                    op::JUMP_GREATER => compare!(">(_)", f64::gt, frame[c], jump),
+                    op::JUMP_LESS_EQUAL => compare!("<=(_)", f64::le, frame[c], jump),
+                    op::JUMP_GREATER_EQUAL => compare!(">=(_)", f64::ge, frame[c], jump),
+                    op::JUMP_EQUAL => equal!("==(_)", true, frame[c], jump),
+                    op::JUMP_NOT_EQUAL => equal!("!=(_)", false, frame[c], jump),
+                    op::JUMP_LESS_NUMBER => compare!("<(_)", f64::lt, word.number(), jump),
+                    op::JUMP_GREATER_NUMBER => compare!(">(_)", f64::gt, word.number(), jump),
+                    op::JUMP_LESS_EQUAL_NUMBER => {
+                        compare!("<=(_)", f64::le, word.number(), jump)
+                    }
+                    op::JUMP_GREATER_EQUAL_NUMBER => {
+                        compare!(">=(_)", f64::ge, word.number(), jump)
+                    }
+                    op::JUMP_EQUAL_NUMBER => equal!("==(_)", true, word.number(), jump),
+                    op::JUMP_NOT_EQUAL_NUMBER => equal!("!=(_)", false, word.number(), jump),
+                    op::NOT => {
+                        let value = frame[b];
+                        if value == Value::TRUE || value.is_falsy() {
+                            set!(value.is_falsy());
+                        }
+                        operator!("!", value,)
+                    }
+                    op::NEGATE => {
+                        let value = frame[b];
+                        if let Some(number) = value.as_number() {
+                            frame[a] = Value::number(-number);
+                            continue 'run;
+                        }
+                        operator!("-", value,)
+                    }
+                    op::SUBSCRIPT => {
+                        if let Some(value) = vm.element(frame[b], frame[c]) {
+                            frame[a] = value;
+                            continue 'run;
+                        }
+                        operator!("[_]", frame[b], frame[c])
+                    }
+                    op::SET_SUBSCRIPT => {
+                        let value = frame[usize::from(word.d() as u8)];
+                        if vm.set_element(frame[b], frame[c], value).is_some() {
+                            frame[a] = value;
+                            continue 'run;
+                        }
+                        operator!("[_]=(_)", frame[b], frame[c], value)
+                    }
+                    op::ITERATE => {
+                        match vm.iterate(frame[b], frame[c]) {
+                            Some(Value::FALSE) => {
+                                frame[a] = Value::FALSE;
+                                continue 'run;
+                            }
+                            Some(next) => {
+                                frame[c] = next;
+                                ip += 2;
+                                continue 'run;
+                            }
+                            None => {}
+                        }
+                        operator!("iterate(_)", frame[b], frame[c])
+                    }
+                    op::ITERATOR_VALUE => {
+                        if let Some(value) = vm.iterator_value(frame[b], frame[c]) {
+                            frame[a] = value;
+                            continue 'run;
+                        }
+                        operator!("iteratorValue(_)", frame[b], frame[c])
+                    }
+
+                    op::CALL => (word.a(), word.b(), word.d() as u16),
+                    op::SUPER => {
+                        let superclass = vm.program.constants[code[ip].d() as usize];
+                        ip += 1;
+                        let symbol = word.d() as u16;
+                        let Some(superclass) = superclass.as_object::<Class>() else {
+                            unreachable!("methods are bound before they are called");
+                        };
+                        let method = vm.method(superclass, symbol);
+                        if let Method::None = method {
+                            vm.method_not_found(superclass, symbol);
+                            fail!();
+                        }
+                        break 'method (word.a(), word.b(), method);
+                    }
+                    op::CALL_FAR => {
+                        let next = code[ip];
+                        ip += 1;
+                        let at = base + word.d() as usize;
+                        let mut values = [Value::NULL; 3];
+                        let count = values.len().min(b + 1);
+                        values[..count].copy_from_slice(&stack[at..at + count]);
+                        let superclass = match next.d() {
+                            NO_CONSTANT => None,
+                            constant => vm.program.constants[constant as usize].as_object(),
+                        };
+                        let class = superclass.unwrap_or_else(|| vm.class_of(values[0]));
+                        let symbol = u16::from_le_bytes([next.b(), next.c()]);
+                        match vm.method(class, symbol) {
+                            Method::Primitive(method) => {
+                                let Ok(result) = method(vm, values[0], values[1], values[2]) else {
+                                    fail!();
+                                };
+                                stack[at] = result;
+                                frame = window(&mut stack, base);
+                                continue 'run;
+                            }
+                            Method::Block(closure, start) => {
+                                break 'enter (closure, start, at);
+                            }
+                            Method::CallFn => {
+                                let Ok((closure, start)) = vm.callee(values[0], word.b()) else {
+                                    fail!();
+                                };
+                                break 'enter (closure, start, at);
+                            }
+                            Method::None => {
+                                vm.method_not_found(class, symbol);
+                                fail!();
+                            }
+                        }
+                    }
+                    op::RETURN => {
+                        let value = frame[a];
+                        if !vm.open_upvalues.is_empty() {
+                            vm.close_upvalues(&stack, base);
+                            frame = window(&mut stack, base);
+                        }
+                        let Some(caller) = vm.frames.pop() else {
+                            break 'run Ok(value);
+                        };
+                        frame[0] = value;
+                        closure = caller.closure;
+                        ip = caller.ip as usize;
+                        base = caller.base as usize;
+                        frame = window(&mut stack, base);
+                        continue 'run;
+                    }
+
+                    op::CLOSURE | op::METHOD_CLOSURE => {
+                        let function = FunctionId(word.d());
+                        frame[a] = vm.new_closure(function, closure, base).into();
+                        continue 'run;
+                    }
+                    op::CLOSE_UPVALUES => {
+                        vm.close_upvalues(&stack, base + word.d() as usize);
+                        frame = window(&mut stack, base);
+                        continue 'run;
+                    }
+                    op::CLASS => {
+                        let superclass = frame[usize::from(word.a().wrapping_add(1))];
+                        let Ok(class) = vm.define_class(frame[a], superclass, word.b()) else {
+                            fail!();
+                        };
+                        frame[a] = class.into();
+                        continue 'run;
+                    }
+                    op::METHOD => {
+                        let method = frame[a];
+                        let class = frame[usize::from(word.a().wrapping_add(1))];
+                        outside!(vm.define_method(closure, class, b == 1, word.d() as u16, method));
+                        frame = window(&mut stack, base);
+                        continue 'run;
+                    }
+                    op::ATTRIBUTES => {
+                        let class = frame[usize::from(word.a().wrapping_add(1))];
+                        if let Some(class) = class.as_object() {
+                            vm.heap.class_mut(class).attributes = frame[a];
+                        }
+                        continue 'run;
+                    }
+                    op::CONSTRUCT => {
+                        let Some(class) = frame[0].as_object::<Class>() else {
+                            raise!("Only classes can be constructed.");
+                        };
+                        let num_fields = vm.heap.class(class).num_fields;
+                        frame[0] = vm.heap.new_instance(class, num_fields).into();
+                        continue 'run;
+                    }
+                    op::FAIL => raise!(UNSUPPORTED[word.d() as usize]),
+                    _ => unreachable!("there is no such instruction"),
+                };
+
+                let class = vm.class_of(frame[usize::from(at)]);
+                let method = vm.method(class, symbol);
+                if let Method::None = method {
+                    vm.method_not_found(class, symbol);
+                    fail!();
+                }
+                (at, args, method)
+            };
+
+            let receiver = frame[usize::from(at)];
+            match method {
+                Method::Block(closure, start) => (closure, start, base + usize::from(at)),
+                Method::Primitive(method) => {
+                    let argument = |number| {
+                        if number <= args {
+                            frame[usize::from(at.wrapping_add(number))]
+                        } else {
+                            Value::NULL
+                        }
+                    };
+                    let Ok(result) = method(vm, receiver, argument(1), argument(2)) else {
+                        fail!();
+                    };
+                    frame[usize::from(at)] = result;
+                    continue 'run;
+                }
+                Method::CallFn => {
+                    let Ok((closure, start)) = vm.callee(receiver, args) else {
+                        fail!();
+                    };
+                    (closure, start, base + usize::from(at))
+                }
+                Method::None => unreachable!("already checked"),
+            }
+        };
+
+        if vm.wants_to_collect() {
+            collect!();
+        }
+        if vm.frames.len() >= vm.config.max_call_depth {
+            raise!("Stack overflow.");
+        }
+        vm.frames.push(Frame {
+            closure,
+            ip: ip as u32,
+            base: base as u32,
+        });
+        closure = callee;
+        ip = start as usize;
+        base = callee_base;
+        if stack.len() < base + WINDOW {
+            grow(&mut stack, base + WINDOW);
+        }
+        frame = window(&mut stack, base);
+    };
+
+    if result.is_err() {
+        vm.frames.push(Frame {
+            closure,
+            ip: ip as u32,
+            base: base as u32,
+        });
+    }
+    vm.program.code = code;
+    vm.stack = stack;
+    result
+}
+
+#[cold]
+#[inline(never)]
+fn grow(stack: &mut Vec<Value>, size: usize) {
+    stack.resize(size.max(stack.len() * 2), Value::NULL);
 }

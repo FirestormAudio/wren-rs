@@ -26,6 +26,23 @@ pub(crate) const OPERATORS: [&str; 17] = [
     "iteratorValue(_)",
 ];
 
+/// The number of an operator.
+pub(crate) const fn operator(name: &str) -> u16 {
+    let mut number = 0;
+    while number < OPERATORS.len() {
+        let (operator, name) = (OPERATORS[number].as_bytes(), name.as_bytes());
+        let mut same = 0;
+        while same < name.len() && same < operator.len() && name[same] == operator[same] {
+            same += 1;
+        }
+        if same == name.len() && same == operator.len() {
+            return number as u16;
+        }
+        number += 1;
+    }
+    panic!("not an operator")
+}
+
 /// Numbers the signatures of all methods. A class has an array of methods, in
 /// which this is the index.
 pub(crate) struct Symbols {
@@ -47,13 +64,18 @@ impl Symbols {
 
     /// The number of a signature such as `add(_)`.
     pub(crate) fn intern(&mut self, name: &str) -> u16 {
+        self.try_intern(name).expect("too many different methods")
+    }
+
+    /// Returns `None` if there are too many different signatures.
+    pub(crate) fn try_intern(&mut self, name: &str) -> Option<u16> {
         if let Some(&number) = self.numbers.get(name) {
-            return number;
+            return Some(number);
         }
-        let number = u16::try_from(self.names.len()).expect("too many different methods");
+        let number = u16::try_from(self.names.len()).ok()?;
         self.names.push(name.into());
         self.numbers.insert(name.into(), number);
-        number
+        Some(number)
     }
 
     pub(crate) fn name(&self, number: u16) -> &str {
@@ -73,5 +95,8 @@ mod tests {
         assert_eq!(usize::from(add), OPERATORS.len());
         assert_eq!(symbols.intern("add(_)"), add);
         assert_eq!(symbols.name(add), "add(_)");
+        for name in OPERATORS {
+            assert_eq!(symbols.intern(name), operator(name));
+        }
     }
 }
