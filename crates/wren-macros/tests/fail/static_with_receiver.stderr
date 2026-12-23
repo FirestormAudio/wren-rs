@@ -1,0 +1,5 @@
+error: static methods and constructors have no `self` parameter
+ --> tests/fail/static_with_receiver.rs:9:10
+  |
+9 |     fn a(&self) {}
+  |          ^

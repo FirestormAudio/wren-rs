@@ -405,6 +405,22 @@ pub trait WrenSlotApi: RawVm {
     }
 }
 
+/// How `#[derive(WrenForeign)]` creates objects of a type that has no method
+/// marked `#[wren(constructor)]`.
+///
+/// `#[wren_methods]` defines inherent items with the same names for a
+/// constructor, and Rust prefers those over the ones from a trait.
+#[doc(hidden)]
+pub trait DefaultConstructor: Default {
+    const __WREN_CONSTRUCTOR: &'static str = "new()";
+
+    fn __wren_construct(_vm: &dyn WrenSlotApi) -> WrenResult<Self> {
+        Ok(Self::default())
+    }
+}
+
+impl<T: Default> DefaultConstructor for T {}
+
 // ── Typed foreign objects ──────────────────────────────────────────────
 
 /// Start of the data of every object made by [`new_foreign`]. The value follows
@@ -493,7 +509,7 @@ pub fn foreign_ptr<T: WrenForeign>(vm: &dyn WrenSlotApi, slot: usize) -> WrenRes
 /// Trait for types that can be used as foreign classes in Wren
 ///
 /// Implement this trait to allow a Rust type to be allocated and managed by Wren.
-/// Use `#[derive(WrenForeign)]` or `#[wren_class]` for automatic implementation.
+/// Use `#[derive(WrenForeign)]` for automatic implementation.
 pub trait WrenForeign: Sized + 'static {
     /// Allocate a new instance from Wren
     ///

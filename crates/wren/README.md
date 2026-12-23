@@ -79,50 +79,38 @@ fn main() {
 
 ```rust
 use wren::prelude::*;
-use wren_macros::{WrenForeign, wren, wren_methods};
 
-#[derive(Default, WrenForeign)]
-struct Counter {
-    #[wren(getter)]
-    value: f64,
-}
+#[derive(WrenForeign)]
+struct Counter { value: f64 }
 
 #[wren_methods]
 impl Counter {
-    #[wren]
-    fn increment(&mut self, amount: f64) {
-        self.value += amount;
-    }
+    #[wren(constructor)]
+    fn new(start: f64) -> Self { Counter { value: start } }
 
     #[wren]
-    fn reset(&mut self) {
-        self.value = 0.0;
-    }
+    fn increment(&mut self, amount: f64) { self.value += amount; }
+
+    #[wren(getter)]
+    fn value(&self) -> f64 { self.value }
 }
 
 fn main() {
-    let mut class_registry = ForeignClassRegistry::new();
-    let mut method_registry = ForeignMethodRegistry::new();
-    Counter::register(&mut class_registry, &mut method_registry);
+    let mut methods = ForeignMethodRegistry::new();
+    let mut classes = ForeignClassRegistry::new();
+    Counter::register(&mut classes, &mut methods);
 
-    let config = WrenConfig::builder()
-        .bind_foreign_method_registry(method_registry)
-        .bind_foreign_class_registry(class_registry)
-        .build();
-
-    let vm = WrenVm::new(config);
-
-    // Auto-generate the Wren class declaration
-    let wren_code = Counter::to_wren();
-
-    let script = format!(r#"
-        {}
-        var c = Counter.new()
+    let mut vm = WrenVm::with_foreign(
+        |text| print!("{text}"),
+        None, None, methods, classes,
+    );
+    // Declares the class: foreign class Counter { ... }
+    vm.interpret("main", &Counter::to_wren()).unwrap();
+    vm.interpret("main", r#"
+        var c = Counter.new(1)
         c.increment(5)
-        System.print(c.value)  // 5
-    "#, wren_code);
-
-    vm.interpret("main", &script).unwrap();
+        System.print(c.value)  // 6
+    "#).unwrap();
 }
 ```
 

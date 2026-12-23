@@ -1,7 +1,7 @@
 // Example: Foreign Math Library — Vec2 and Mat2
 //
 // Demonstrates:
-//   - Foreign classes with custom (multi-arg) constructors via #[wren_allocate]
+//   - Foreign classes with custom (multi-arg) constructors via #[wren(constructor)]
 //   - Methods that accept foreign class instances as parameters (FromSlot blanket)
 //   - Methods that return new foreign class instances (ToSlot blanket)
 //   - Static factory methods on foreign classes
@@ -10,43 +10,24 @@
 // this work automatically — the macro system calls wrenGetVariable internally
 // to load the class into a scratch slot before set_slot_new_foreign.
 
-use wren::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenForeign, WrenSlotApi};
-use wren::WrenVm;
-use wren_macros::{wren, wren_methods, WrenForeign};
+use wren::prelude::*;
 
 // ── Vec2 ──────────────────────────────────────────────────────────────
 
 /// 2D vector backed by f64 components.
-///
-/// Uses `#[wren_allocate]` so the default no-arg allocator is suppressed.
-/// The custom `WrenForeign` impl reads `x` and `y` from constructor slots.
 #[derive(Clone, WrenForeign)]
-#[wren_allocate]
 struct Vec2 {
     x: f64,
     y: f64,
 }
 
-impl WrenForeign for Vec2 {
-    fn class_name() -> &'static str {
-        "Vec2"
-    }
-
-    fn constructor_signature() -> &'static str {
-        "new(x, y)"
-    }
-
-    fn allocate(vm: &dyn WrenSlotApi) -> wren_core::error::WrenResult<Self> {
-        use wren_core::foreign::FromSlot;
-        Ok(Vec2 {
-            x: f64::from_slot(vm, 1)?,
-            y: f64::from_slot(vm, 2)?,
-        })
-    }
-}
-
 #[wren_methods]
 impl Vec2 {
+    #[wren(constructor)]
+    fn new(x: f64, y: f64) -> Self {
+        Vec2 { x, y }
+    }
+
     #[wren(getter)]
     fn x(&self) -> f64 {
         self.x

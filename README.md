@@ -109,10 +109,9 @@ fn main() {
 Use the proc-macro helpers to expose Rust types to Wren with minimal boilerplate:
 
 ```rust
-use wren_macros::{WrenForeign, wren_methods, wren};
+use wren::prelude::*;
 
 #[derive(WrenForeign)]
-#[wren_class(name = "Counter")]
 struct Counter { value: f64 }
 
 #[wren_methods]

@@ -8,31 +8,37 @@ Part of the [`wren-rs`](https://github.com/FirestormAudio/wren-rs) workspace.
 
 ### `#[derive(WrenForeign)]`
 
-Derive the boilerplate needed to expose a Rust struct as a Wren foreign class.
+Makes a struct usable as a foreign class. Set its name and module in Wren with
+`#[wren_class(name = "Name", module = "module")]`, and mark fields that Wren can
+read with `#[wren(getter)]`.
 
-### `#[wren_methods]`
+### `#[wren_methods]` and `#[wren]`
 
-Annotate an `impl` block to automatically generate Wren method dispatch for each function.
-
-### `#[wren]`
-
-Combined attribute for declaring a complete foreign class implementation.
+Put `#[wren_methods]` on an `impl` block to generate `register()` and
+`to_wren()`. The methods visible to Wren are those marked `#[wren]`,
+`#[wren(static)]`, `#[wren(getter)]` or `#[wren(constructor)]`. Without a
+constructor, objects are created with `Default`.
 
 ## Example
 
 ```rust
-use wren_macros::{WrenForeign, wren_methods};
+use wren::prelude::*;
 
 #[derive(WrenForeign)]
 struct Counter {
-    value: i32,
+    value: f64,
 }
 
 #[wren_methods]
 impl Counter {
-    fn new() -> Self { Counter { value: 0 } }
-    fn increment(&mut self) { self.value += 1; }
-    fn value(&self) -> f64 { self.value as f64 }
+    #[wren(constructor)]
+    fn new(start: f64) -> Self { Counter { value: start } }
+
+    #[wren]
+    fn increment(&mut self, amount: f64) { self.value += amount; }
+
+    #[wren(getter)]
+    fn value(&self) -> f64 { self.value }
 }
 ```
 

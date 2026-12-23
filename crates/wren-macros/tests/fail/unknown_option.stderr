@@ -1,0 +1,5 @@
+error: expected `static`, `getter`, `constructor` or `name = "..."`
+ --> tests/fail/unknown_option.rs:8:12
+  |
+8 |     #[wren(gettter)]
+  |            ^^^^^^^
