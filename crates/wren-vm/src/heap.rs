@@ -15,6 +15,7 @@ use core::cell::Cell;
 use core::ffi::c_char;
 use core::marker::PhantomData;
 
+use crate::fibers::{Fiber, State, Switch};
 use crate::value::{Id, Kind, Value};
 use crate::vm::{ForeignMethod, FunctionId, Primitive, Stats};
 
@@ -88,8 +89,11 @@ pub(crate) struct Closure {
 /// A variable that a closure captured.
 #[derive(Clone, Copy)]
 pub(crate) enum Upvalue {
-    /// Still in this stack slot.
-    Open(u32),
+    /// Still in this slot of the stack of a fiber.
+    Open {
+        fiber: Id<Fiber>,
+        slot: u32,
+    },
     Closed(Value),
 }
 
@@ -108,6 +112,8 @@ pub(crate) enum Method {
     CallFn,
     /// A method written in Wren, and where its code starts.
     Block(Id<Closure>, u32),
+    /// A method that continues with another fiber.
+    Switch(Switch),
     /// A method that only returns this field of the receiver.
     GetField(u8),
     /// A method that only sets this field to its argument, and returns that.
@@ -196,6 +202,12 @@ impl Extra for Foreign {
 impl Extra for Class {
     fn extra(&self) -> usize {
         self.methods.capacity() * size_of::<Method>()
+    }
+}
+
+impl Extra for Fiber {
+    fn extra(&self) -> usize {
+        self.extra()
     }
 }
 
@@ -620,6 +632,7 @@ pub(crate) struct Heap {
     closures: Arena<Closure>,
     upvalues: Arena<Upvalue>,
     classes: Arena<Class>,
+    fibers: Arena<Fiber>,
     foreigns: Arena<Foreign>,
     /// Marked objects whose references are not marked yet.
     gray: Vec<Value>,
@@ -673,6 +686,7 @@ impl Heap {
             closures: Arena::new(),
             upvalues: Arena::new(),
             classes: Arena::new(),
+            fibers: Arena::new(),
             foreigns: Arena::new(),
             gray: Vec::new(),
             size: 0,
@@ -694,6 +708,7 @@ impl Heap {
         closures: Closure, new_closure, closure, closure_mut;
         upvalues: Upvalue, new_upvalue, upvalue, upvalue_mut;
         classes: Class, new_class, class, class_mut;
+        fibers: Fiber, new_fiber, fiber, fiber_mut;
         foreigns: Foreign, new_foreign, foreign, foreign_mut;
     }
 
@@ -793,6 +808,7 @@ impl Heap {
             + self.closures.sweep()
             + self.upvalues.sweep()
             + self.classes.sweep()
+            + self.fibers.sweep()
             + self.foreigns.sweep();
         self.size = self.size.saturating_sub(freed);
         let growth = (self.size / 100).saturating_mul(self.limits.growth);
@@ -829,9 +845,9 @@ impl Heap {
             Kind::Class => mark!(classes),
             Kind::String => mark!(strings),
             Kind::Range => mark!(ranges),
+            Kind::Fiber => mark!(fibers),
             Kind::Foreign => mark!(foreigns),
             Kind::Map => mark!(maps),
-            Kind::Fiber => false,
         };
         // Strings and ranges refer to nothing.
         if new && !matches!(kind, Kind::String | Kind::Range) {
@@ -841,8 +857,9 @@ impl Heap {
 
     pub(crate) fn mark_upvalue(&mut self, id: Id<Upvalue>) {
         if self.upvalues.mark(id) {
-            if let Upvalue::Closed(value) = *self.upvalues.get(id) {
-                self.mark(value);
+            match *self.upvalues.get(id) {
+                Upvalue::Closed(value) => self.mark(value),
+                Upvalue::Open { fiber, .. } => self.mark(fiber.into()),
             }
         }
     }
@@ -892,6 +909,30 @@ impl Heap {
                 }
             }
             *self.class_mut(id) = class;
+        } else if let Some(id) = value.as_object::<Fiber>() {
+            let mut fiber = core::mem::take(self.fiber_mut(id));
+            match fiber.state {
+                State::New(closure) => self.mark(closure.into()),
+                State::Suspended(frame) => self.mark(frame.closure.into()),
+                State::Running | State::Finished => (),
+            }
+            for frame in &fiber.frames {
+                self.mark(frame.closure.into());
+            }
+            for &upvalue in &fiber.open_upvalues {
+                self.mark_upvalue(upvalue);
+            }
+            // No slot may ever refer to an object that was collected.
+            let (used, unused) = fiber.split_stack();
+            unused.fill(Value::NULL);
+            for &mut value in used {
+                self.mark(value);
+            }
+            self.mark(fiber.error);
+            if let Some(caller) = fiber.caller {
+                self.mark(caller.into());
+            }
+            *self.fiber_mut(id) = fiber;
         } else if let Some(id) = value.as_object::<Foreign>() {
             if let Some(class) = self.foreign(id).class {
                 self.mark(class.into());

@@ -9,24 +9,17 @@
 //! - `// expect handled runtime error: <message>`: the same, but the script goes on
 //! - `// skip: <reason>`: the test is ignored
 //! - `// nontest`: the file is only used by others
-//!
-//! `unsupported.txt` lists tests that need what the VM doesn't have yet. They
-//! have to fail, so that the list stays correct. To write it again, run this with
-//! `UPDATE_UNSUPPORTED=1`. That removes the tests that pass, and adds those that
-//! fail and use a feature that [`missing_feature`] finds. Others that fail are
-//! bugs, unless they are added to the list by hand.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use libtest_mimic::{Arguments, Failed, Trial};
-use wren_syntax::{modules, parse, visitor, ClassDecl, Expr, ExprKind, MethodDef, SyntaxVisitor};
+use libtest_mimic::{Arguments, Trial};
+use wren_syntax::modules;
 use wren_vm::{Config, Error, Vm};
 
 /// The parts of the test directories that this runs.
@@ -61,27 +54,7 @@ fn main() -> ExitCode {
         .filter_map(|(name, path)| Test::new(name, &path))
         .collect();
 
-    let list = crate_directory.join("tests/unsupported.txt");
-    let mut unsupported = read_list(&std::fs::read_to_string(&list).unwrap_or_default());
-    if std::env::var_os("UPDATE_UNSUPPORTED").is_some() {
-        std::fs::write(list, update_list(&tests, &unsupported)).unwrap();
-        return ExitCode::SUCCESS;
-    }
-
-    let mut trials: Vec<_> = tests
-        .into_iter()
-        .map(|test| {
-            let reason = unsupported.remove(&test.name);
-            test.into_trial(reason)
-        })
-        .collect();
-    trials.push(Trial::test("unsupported.txt has only tests", move || {
-        if unsupported.is_empty() {
-            return Ok(());
-        }
-        let names: Vec<_> = unsupported.into_keys().collect();
-        Err(format!("there is no test {}", names.join(", ")).into())
-    }));
+    let trials = tests.into_iter().map(Test::into_trial).collect();
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 
@@ -99,87 +72,6 @@ fn find_files(root: &Path, directory: &str, files: &mut BTreeMap<String, PathBuf
             files.insert(name, entry.path());
         }
     }
-}
-
-/// The reasons in the list, by the name of the test.
-fn read_list(list: &str) -> BTreeMap<String, String> {
-    let lines = list.lines().filter(|line| !line.starts_with('#'));
-    lines
-        .map(|line| {
-            let (name, reason) = line.split_once(": ").expect("a line without a reason");
-            (name.to_string(), reason.to_string())
-        })
-        .collect()
-}
-
-fn update_list(tests: &[Test], old: &BTreeMap<String, String>) -> String {
-    let mut list =
-        String::from("# Tests of what the VM doesn't support yet. See wren_test_suite.rs.\n");
-    let (mut passed, mut listed, mut bugs) = (0, 0, 0);
-    for test in tests.iter().filter(|test| !test.is_skipped) {
-        let Err(failure) = test.run() else {
-            passed += 1;
-            continue;
-        };
-        let compiles = test.expected.compile_errors.is_empty();
-        let feature = compiles.then(|| missing_feature(&test.source)).flatten();
-        let reason = feature.or(old.get(&test.name).map(String::as_str));
-        if let Some(reason) = reason {
-            listed += 1;
-            writeln!(list, "{}: {reason}", test.name).unwrap();
-        } else {
-            bugs += 1;
-            println!("{} fails:\n  {}", test.name, failure.replace('\n', "\n  "));
-        }
-    }
-    println!("{passed} pass, {listed} are listed as unsupported, {bugs} others fail");
-    list
-}
-
-/// The first feature in the source code that the VM doesn't support yet.
-fn missing_feature(source: &str) -> Option<&'static str> {
-    #[derive(Default)]
-    struct Features(Option<&'static str>);
-
-    impl Features {
-        fn add(&mut self, feature: &'static str) {
-            self.0.get_or_insert(feature);
-        }
-    }
-
-    impl SyntaxVisitor for Features {
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let ExprKind::DotCall {
-                receiver, method, ..
-            } = &expr.kind
-            {
-                let is_fiber =
-                    matches!(&receiver.kind, ExprKind::Variable(name) if name == "Fiber");
-                if is_fiber && method != "abort" {
-                    self.add("fibers");
-                }
-            }
-            visitor::walk_expr(self, expr);
-        }
-
-        fn visit_class(&mut self, class: &ClassDecl) {
-            if class.is_foreign {
-                self.add("foreign classes");
-            }
-            visitor::walk_class(self, class);
-        }
-
-        fn visit_method(&mut self, method: &MethodDef) {
-            if method.is_foreign {
-                self.add("foreign methods");
-            }
-            visitor::walk_method(self, method);
-        }
-    }
-
-    let mut features = Features::default();
-    features.visit_module(&parse(source).module);
-    features.0
 }
 
 struct Test {
@@ -293,18 +185,9 @@ impl Test {
         })
     }
 
-    fn into_trial(self, unsupported: Option<String>) -> Trial {
+    fn into_trial(self) -> Trial {
         let (name, is_skipped) = (self.name.clone(), self.is_skipped);
-        let kind = unsupported.clone().unwrap_or_default();
-        let trial = Trial::test(name, move || match (self.run(), unsupported) {
-            (Ok(()), None) | (Err(_), Some(_)) => Ok(()),
-            (Err(failure), None) => Err(failure.into()),
-            (Ok(()), Some(_)) => Err(Failed::from(
-                "this passes now. Remove it from unsupported.txt, or run this with \
-                 UPDATE_UNSUPPORTED=1",
-            )),
-        });
-        trial.with_kind(kind).with_ignored_flag(is_skipped)
+        Trial::test(name, move || Ok(self.run()?)).with_ignored_flag(is_skipped)
     }
 
     /// Run the test in a thread, which is left behind if it takes too long.

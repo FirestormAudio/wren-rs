@@ -17,6 +17,7 @@ mod builtins;
 mod bytecode;
 mod classes;
 mod error;
+mod fibers;
 mod heap;
 mod interpreter;
 mod loader;
