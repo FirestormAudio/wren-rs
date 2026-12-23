@@ -9,7 +9,7 @@ use super::code::{Code, Jump, Label};
 use crate::value::Value;
 use wren_syntax::ast::Diagnostic;
 
-// ─── Types formerly in lexer.rs ──────────────────────────────────────────────
+// ─── Variable slots ───────────────────────────────────────────────────────
 
 /// Index into the compiler's locals array (compile-time)
 #[derive(Debug, Clone, Copy)]

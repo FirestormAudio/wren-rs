@@ -301,7 +301,7 @@ pub(super) struct ExcFilterState {
 
 /// Shared, cloneable handle to the exception-breakpoint filters. The DAP reader
 /// thread calls [`ExceptionFilters::set`]; the VM-thread error hook reads
-/// [`ExceptionFilters::snapshot`]. Mirrors [`Pause`].
+/// `ExceptionFilters::snapshot`. Mirrors [`Pause`].
 #[derive(Clone)]
 pub struct ExceptionFilters(Arc<Mutex<ExcFilterState>>);
 

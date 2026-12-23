@@ -17,7 +17,7 @@ per-line change-detection polling of watched slots inside the debug hook. Cost
 scales with the number of watches, not the program.
 
 **`setVariable`.** Writing values back from the client. The evaluator
-(`eval_node` in `crates/wren-core/src/vm/debug.rs`) is deliberately read-only and
+(`eval_node` in `crates/wren-core/src/vm/debug/eval.rs`) is deliberately read-only and
 never re-enters the VM; assignment would need a way to store into a live frame
 slot without running bytecode.
 
@@ -66,5 +66,5 @@ The design specs and implementation plans that guided this work lived in
 history — `git log --diff-filter=D --stat -- docs/superpowers` will find the
 removal commit. Architecture rationale that outlived those documents now
 lives next to the code it explains: the parked-hook / thread-local dispatch model
-at the top of `crates/wren-core/src/vm/debug.rs`, and the build-time C patching
-strategy with its anchor assertions in `crates/wren-core/build.rs`.
+at the top of `crates/wren-core/src/vm/debug/mod.rs`, and the build-time C patching
+in `crates/wren-vm-sys/build.rs`.

@@ -58,6 +58,17 @@ pub use wren_macros::{wren, wren_methods, WrenForeign};
 // Re-export the C-backend VM as the primary VM type
 pub use wren_core::vm::CWrenVm as WrenVm;
 
+/// Compiles and runs the examples in the READMEs.
+#[cfg(doctest)]
+mod readmes {
+    #[doc = include_str!("../README.md")]
+    struct Wren;
+    #[doc = include_str!("../../wren-macros/README.md")]
+    struct Macros;
+    #[doc = include_str!("../../../README.md")]
+    struct Workspace;
+}
+
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use crate::foreign::{

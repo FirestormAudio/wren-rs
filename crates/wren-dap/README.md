@@ -11,7 +11,7 @@ structured values (lists, maps, instances) are expandable with named fields
 is available in the watch panel and on hover. Communicates over stdio using
 DAP's `Content-Length` framing.
 
-Status: experimental MVP. `launch` only (no `attach`). Multi-file programs via `import` are fully supported.
+Status: experimental. The adapter itself supports `launch`. To attach to a running program, start it with `wren --inspect`, see below.
 
 ## Status / Limitations
 

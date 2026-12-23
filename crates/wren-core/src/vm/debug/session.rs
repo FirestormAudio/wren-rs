@@ -287,7 +287,7 @@ impl DebugSession {
         let _ = self.cmd_tx.send(DebugCommand::StepOut);
     }
 
-    /// Rendered description of the error at an exception stop (else "<no error>").
+    /// Rendered description of the error at an exception stop (else `"<no error>"`).
     /// Valid while stopped.
     pub fn exception_info(&self) -> String {
         let _ = self.cmd_tx.send(DebugCommand::ExceptionInfo);

@@ -582,7 +582,7 @@ impl CWrenVm {
     /// Create a new `CWrenVm` that loads imported modules from files.
     ///
     /// `program` is the name of the module that will be interpreted. See
-    /// [`modules`](wren_syntax::modules) for how it should be named and how
+    /// [`modules`] for how it should be named and how
     /// imports are resolved.
     pub fn with_files(write_fn: impl Fn(&str) + 'static, program: &str) -> Self {
         let program = program.to_string();

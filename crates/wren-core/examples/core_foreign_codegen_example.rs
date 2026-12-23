@@ -30,7 +30,7 @@ impl Counter {
 fn main() {
     println!("=== Wren Foreign Codegen Example (C Backend) ===\n");
 
-    // Create registries — identical to the WrenVm version.
+    // Create registries
     let mut class_registry = ForeignClassRegistry::new();
     let mut method_registry = ForeignMethodRegistry::new();
     Counter::register(&mut class_registry, &mut method_registry);

@@ -8,7 +8,7 @@ Part of the [`wren-rs`](https://github.com/FirestormAudio/wren-rs) workspace.
 
 `wren-lsp` provides a full-featured LSP server for Wren, enabling rich editor support in any LSP-compatible editor (VS Code, Neovim, Emacs, etc.). Features include:
 
-- Go to definition / find references
+- Go to definition, find references, rename and call hierarchy, across the files of a program
 - Hover documentation
 - Completion suggestions
 - Inlay hints for parameter names

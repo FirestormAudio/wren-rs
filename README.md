@@ -28,8 +28,8 @@ while (!adjectives.isDone) System.print(adjectives.call())
 * **Wren is small.** The VM implementation is clean and well-organized across
     focused modules.
 
-* **Wren is fast.** A bytecode compiler with small but noticeable optimizations
-    helps Wren [compete with other dynamic
+* **Wren is fast.** A single-pass compiler to tight bytecode helps Wren
+    [compete with other dynamic
     languages](http://wren.io/performance.html).
 
 * **Wren is class-based.** There are lots of scripting languages out there,
@@ -50,18 +50,20 @@ while (!adjectives.isDone) System.print(adjectives.call())
 
 ## Crate Overview
 
-This workspace contains eight crates:
+This workspace contains these crates:
 
 | Crate | Description |
 |---|---|
-| [`wren-core`](crates/wren-core) | Rust compiler frontend + FFI layer to the upstream C VM; compiles `ext/wren` as a static library at build time |
-| [`wren-syntax`](crates/wren-syntax) | Standalone Wren lexer, parser, and AST — no-std compatible, no runtime dependency |
+| [`wren-core`](crates/wren-core) | The compiler, and safe access to the C VM: running code, foreign classes, slots, debugging |
+| [`wren-vm-sys`](crates/wren-vm-sys) | The upstream C VM from `ext/wren` with raw bindings, compiled at build time |
+| [`wren-syntax`](crates/wren-syntax) | Standalone Wren lexer, parser, and AST — `no_std` compatible, no runtime dependency |
 | [`wren-analyzer`](crates/wren-analyzer) | Static analyzer and linter; produces a symbol index and diagnostics from the AST |
 | [`wren-lsp`](crates/wren-lsp) | Full Language Server Protocol server (completions, go-to-definition, rename, formatting, and more) |
 | [`wren-dap`](crates/wren-dap) | Debug Adapter Protocol server — line breakpoints, call-stack inspection, stepping, and local-variable views over stdio |
 | [`wren-cli`](crates/wren-cli) | Command-line interpreter (`wren` binary) for running `.wren` scripts |
 | [`wren-macros`](crates/wren-macros) | Proc-macro helpers — `#[derive(WrenForeign)]`, `#[wren_methods]` |
 | [`wren`](crates/wren) | High-level Rust embedding API (facade over `wren-core` + `wren-macros`) |
+| [`wren-reference`](crates/wren-reference) | Upstream Wren with its own compiler, to compare `wren-core` against in tests |
 
 ## Quick Start
 
@@ -69,6 +71,7 @@ This workspace contains eight crates:
 
 * [Rust 1.88+](https://rustup.rs/) (stable)
 * A C compiler (used at build time to compile the bundled C VM)
+* The submodule with the C sources: `git submodule update --init`
 
 ### Building
 
@@ -129,6 +132,9 @@ impl Counter {
 
 See the [examples](crates/wren/examples) directory for more, including manual
 C-style FFI bindings, class registries, fibers, and a REPL.
+
+See the [`wren` README](crates/wren/README.md#limits) for what scripts can and cannot
+do to your program.
 
 ## Debugging (experimental)
 

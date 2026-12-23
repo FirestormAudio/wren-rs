@@ -1,7 +1,6 @@
 //! Tests for foreign class embedding on the C backend.
 //!
-//! Demonstrates that `#[derive(WrenForeign)]` + `#[wren_methods]` macros
-//! work identically on `CWrenVm` as they do on `WrenVm`.
+//! Tests `#[derive(WrenForeign)]` and `#[wren_methods]` with `CWrenVm`.
 
 use std::sync::{Arc, Mutex};
 use wren_core::foreign::{ForeignClassRegistry, ForeignMethodRegistry};

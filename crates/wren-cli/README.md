@@ -8,11 +8,17 @@ Part of the [`wren-rs`](https://github.com/FirestormAudio/wren-rs) workspace.
 
 ```sh
 # Run a .wren script
-wren-cli path/to/script.wren
+wren path/to/script.wren
 
 # Or via cargo
 cargo run --bin wren --release -- path/to/script.wren
 ```
+
+Without a script, `wren` starts an interactive session.
+
+Imports that start with `./` or `../` are relative to the importing file. Other
+imports are relative to the directory of the script: `import "lib/a"` loads
+`lib/a.wren` next to it. `random` and `meta` are built in.
 
 ## Building
 

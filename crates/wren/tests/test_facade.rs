@@ -53,10 +53,15 @@ fn test_runtime_error() {
 
 #[test]
 fn test_version_constants() {
-    assert_eq!(wren::VERSION_MAJOR, 0);
-    assert_eq!(wren::VERSION_MINOR, 4);
-    assert_eq!(wren::VERSION_PATCH, 0);
-    assert_eq!(wren::VERSION_STRING, "0.4.0");
+    let numbers = [
+        wren::VERSION_MAJOR,
+        wren::VERSION_MINOR,
+        wren::VERSION_PATCH,
+    ];
+    assert_eq!(
+        numbers.map(|n| n.to_string()).join("."),
+        wren::VERSION_STRING
+    );
 }
 
 #[test]

@@ -27,7 +27,7 @@ impl WrenForeign for Counter {
     }
 }
 
-// Manual method implementations — identical to the WrenVm version.
+// Manual method implementations
 
 fn counter_increment(vm: &dyn WrenSlotApi) -> WrenResult<()> {
     unsafe {
@@ -79,7 +79,7 @@ fn counter_allocator(vm: &dyn WrenSlotApi) -> WrenResult<()> {
 fn main() {
     println!("=== Wren Foreign Functions Example (C Backend) ===\n");
 
-    // Build registries — same as the WrenVm version.
+    // Build registries
     let mut method_registry = ForeignMethodRegistry::new();
     method_registry.register(
         "main",

@@ -31,3 +31,8 @@ pub use visitor::SyntaxVisitor;
 
 // Re-export diagnostic types for convenience
 pub use ast::{Diagnostic, Label, Severity, Suggestion};
+
+/// Compiles and runs the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

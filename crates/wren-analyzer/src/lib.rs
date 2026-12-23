@@ -59,3 +59,8 @@ impl core::fmt::Display for AnalyzerDiagnostic {
         )
     }
 }
+
+/// Compiles and runs the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -12,7 +12,7 @@ use crate::objects::{FinalizerFn, ForeignMethodFn};
 use crate::vm::ffi;
 use hashbrown::HashMap;
 
-// ── Shared types (formerly in vm/config.rs) ────────────────────────────
+// ── Shared types ────────────────────────────
 
 /// Foreign class methods (allocator and optional finalizer)
 ///

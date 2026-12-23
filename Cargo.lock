@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "wren"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "wren-core",
  "wren-macros",
@@ -1817,14 +1817,14 @@ dependencies = [
 
 [[package]]
 name = "wren-analyzer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "wren-syntax",
 ]
 
 [[package]]
 name = "wren-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ariadne",
  "assert_cmd",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "wren-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "env_logger",
  "hashbrown 0.16.1",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "wren-dap"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "wren-lsp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dashmap 6.1.0",
  "serde",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "wren-macros"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "wren-reference"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
  "wren-core",
@@ -1897,14 +1897,14 @@ dependencies = [
 
 [[package]]
 name = "wren-syntax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "wren-vm-sys"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
 ]

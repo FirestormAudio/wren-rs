@@ -20,10 +20,10 @@ pub trait CompilationContext {
     /// Create a new interned `Value::String` from raw bytes.
     fn new_string_from_bytes(&self, bytes: Vec<u8>) -> Value;
 
-    /// Access the string pool (for reading string content by [`StringId`]).
+    /// Access the string pool (for reading string content by [`StringId`](crate::StringId)).
     fn string_pool(&self) -> &StringPool;
 
-    /// Access the function pool (for reading function data by [`FunctionId`]).
+    /// Access the function pool (for reading function data by [`FunctionId`](crate::FunctionId)).
     fn function_pool(&self) -> &FunctionPool;
 
     /// Store a compiled function and return a `Value::Function`.

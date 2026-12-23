@@ -50,14 +50,21 @@ pub use wren_syntax::modules;
 // VM
 pub use vm::CWrenVm;
 
-/// Wren VM version major number
-pub const VERSION_MAJOR: u32 = 0;
+const fn number(text: &str) -> u32 {
+    match u32::from_str_radix(text, 10) {
+        Ok(number) => number,
+        Err(_) => panic!("not a number"),
+    }
+}
 
-/// Wren VM version minor number
-pub const VERSION_MINOR: u32 = 4;
+/// Major version of this crate.
+pub const VERSION_MAJOR: u32 = number(env!("CARGO_PKG_VERSION_MAJOR"));
 
-/// Wren VM version patch number
-pub const VERSION_PATCH: u32 = 0;
+/// Minor version of this crate.
+pub const VERSION_MINOR: u32 = number(env!("CARGO_PKG_VERSION_MINOR"));
 
-/// Wren VM version string
-pub const VERSION_STRING: &str = "0.4.0";
+/// Patch version of this crate.
+pub const VERSION_PATCH: u32 = number(env!("CARGO_PKG_VERSION_PATCH"));
+
+/// Version of this crate.
+pub const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
