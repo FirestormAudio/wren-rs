@@ -402,6 +402,18 @@ void shimSetCompileFn(ShimCompileFn fn)
     compileFn = fn;
 }
 
+static ShimCallForeignFn callForeignFn = NULL;
+
+void shimSetCallForeignFn(ShimCallForeignFn fn)
+{
+    callForeignFn = fn;
+}
+
+void shimCallForeign(WrenVM* vm, WrenForeignMethodFn method)
+{
+    callForeignFn(vm, (const void*)method);
+}
+
 ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
                    bool isExpression, bool printErrors)
 {

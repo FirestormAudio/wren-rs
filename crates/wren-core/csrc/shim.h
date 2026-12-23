@@ -138,6 +138,19 @@ typedef ObjFn* (*ShimCompileFn)(WrenVM* vm, ObjModule* module,
 // the first one is created.
 void shimSetCompileFn(ShimCompileFn fn);
 
+// ── Foreign method callback ────────────────────────────────────────────
+
+// Calls a foreign method. Every WrenForeignMethodFn in the VM is really a
+// pointer to data that only the host can interpret, which is passed as [method].
+typedef void (*ShimCallForeignFn)(WrenVM* vm, const void* method);
+
+// Install the function that calls foreign methods. Like the compiler, this has
+// to be done before the first VM is created.
+void shimSetCallForeignFn(ShimCallForeignFn fn);
+
+// Call [method]. build.rs makes wren_vm.c use this for all foreign calls.
+void shimCallForeign(WrenVM* vm, WrenForeignMethodFn method);
+
 // ── Debug inspection ───────────────────────────────────────────────────
 
 // Source line for the top frame's current instruction pointer, or -1.

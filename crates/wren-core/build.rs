@@ -376,6 +376,24 @@ fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
     // Windows where git may check out files with CRLF endings.
     let src = src.replace("\r\n", "\n");
 
+    // Foreign methods are bound to pointers that only Rust knows how to call.
+    let mut src = src;
+    for (call, replacement) in [
+        ("  foreign(vm);\n", "  shimCallForeign(vm, foreign);\n"),
+        (
+            "  method->as.foreign(vm);\n",
+            "  shimCallForeign(vm, method->as.foreign);\n",
+        ),
+    ] {
+        assert_eq!(
+            src.matches(call).count(),
+            1,
+            "wren_vm.c foreign call patch target not found"
+        );
+        src = src.replace(call, replacement);
+    }
+    let src = format!("#include \"shim.h\"\n{src}");
+
     // Append shimRunClosure, which needs the static runInterpreter.
     let patched = format!(
         "{src}\n\

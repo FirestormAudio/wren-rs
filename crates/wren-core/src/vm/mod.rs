@@ -40,7 +40,7 @@ pub use self::debug::{
 };
 mod trampolines;
 
-use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};
+use self::trampolines::{call_foreign, BoundMethod, BoundMethods};
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -49,7 +49,7 @@ use std::os::raw::{c_char, c_int};
 use crate::compiler::Compiler;
 use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 use crate::foreign::{Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi};
-use crate::objects::ObjFunction;
+use crate::objects::{FinalizerFn, ObjFunction};
 use crate::value::Value;
 
 use self::context::CBackendContext;
@@ -76,14 +76,8 @@ struct UserData {
     method_registry: Option<ForeignMethodRegistry>,
     /// Optional Rust foreign class registry.
     class_registry: Option<ForeignClassRegistry>,
-    /// Raw pointer to the C VM (for slot API dispatch in foreign calls).
-    /// Set after wrenNewVM returns.
-    vm_ptr: std::cell::Cell<*mut ffi::WrenVM>,
-    /// Trampoline indices registered by this VM's methods; returned to the
-    /// free-list when the VM is dropped so they can be reused.
-    registered_method_indices: RefCell<Vec<usize>>,
-    /// Finalizer trampoline indices; returned to the free-list on VM drop.
-    registered_finalizer_indices: RefCell<Vec<usize>>,
+    /// Foreign methods the C VM refers to.
+    bound_methods: RefCell<BoundMethods>,
 }
 
 impl UserData {
@@ -462,118 +456,84 @@ unsafe fn add_constant_to_c_fn_static(
     }
 }
 
-// ── Built-in optional module binding trampolines ───────────────────────
+// ── Binding foreign methods and classes ────────────────────────────────
 
-/// C callback for `WrenBindForeignMethodFn`. Routes user-registered
-/// foreign methods first, then falls back to built-in optional modules.
-unsafe extern "C" fn bind_foreign_method_trampoline(
-    vm: *mut ffi::WrenVM,
-    module: *const c_char,
-    class_name: *const c_char,
-    is_static: bool,
-    signature: *const c_char,
-) -> ffi::WrenForeignMethodFn {
-    let module_str = if module.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("")
-    };
-    let class_str = if class_name.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(class_name) }.to_str().unwrap_or("")
-    };
-    let sig_str = if signature.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(signature) }.to_str().unwrap_or("")
-    };
-
-    // Check user-registered methods first.
-    let user_data = unsafe { ffi::wrenGetUserData(vm) };
-    if !user_data.is_null() {
-        let ud = unsafe { &*(user_data as *const UserData) };
-        if let Some(ref registry) = ud.method_registry {
-            if let Some(method_fn) = registry.bind(module_str, class_str, is_static, sig_str) {
-                match register_c_foreign_method(method_fn) {
-                    Some((c_fn, idx)) => {
-                        ud.registered_method_indices.borrow_mut().push(idx);
-                        return Some(c_fn);
-                    }
-                    None => return None,
-                }
-            }
-        }
+/// The text of a name passed by the C VM.
+unsafe fn name<'a>(text: *const c_char) -> &'a str {
+    if text.is_null() {
+        return "";
     }
-
-    // Fall back to built-in optional modules.
-    match module_str {
-        "random" => unsafe {
-            ffi::wrenRandomBindForeignMethod(vm, class_name, is_static, signature)
-        },
-        "meta" => unsafe { ffi::wrenMetaBindForeignMethod(vm, class_name, is_static, signature) },
-        _ => None,
-    }
+    unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
 }
 
-/// C callback for `WrenBindForeignClassFn`. Routes user-registered
-/// foreign classes first, then falls back to built-in optional modules.
+/// C callback for `WrenBindForeignMethodFn`. Looks for methods registered by
+/// the host first, and then in the built-in optional modules.
+unsafe extern "C" fn bind_foreign_method_trampoline(
+    vm: *mut ffi::WrenVM,
+    c_module: *const c_char,
+    c_class: *const c_char,
+    is_static: bool,
+    c_signature: *const c_char,
+) -> ffi::WrenForeignMethodFn {
+    let (module, class, signature) = unsafe { (name(c_module), name(c_class), name(c_signature)) };
+    let ud = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
+
+    let registered = || {
+        let registry = ud.method_registry.as_ref()?;
+        let method = registry.bind(module, class, is_static, signature)?;
+        Some(BoundMethod::Rust(method))
+    };
+    let built_in = || unsafe {
+        let method = match module {
+            "random" => ffi::wrenRandomBindForeignMethod(vm, c_class, is_static, c_signature),
+            "meta" => ffi::wrenMetaBindForeignMethod(vm, c_class, is_static, c_signature),
+            _ => None,
+        };
+        method.map(BoundMethod::C)
+    };
+    let key = (
+        module.to_string(),
+        class.to_string(),
+        is_static,
+        Some(signature.to_string()),
+    );
+    let mut bound = ud.bound_methods.borrow_mut();
+    bound.bind(key, || registered().or_else(built_in))
+}
+
+/// C callback for `WrenBindForeignClassFn`. Looks for classes registered by the
+/// host first, and then in the built-in optional modules.
 unsafe extern "C" fn bind_foreign_class_trampoline(
     vm: *mut ffi::WrenVM,
-    module: *const c_char,
-    class_name: *const c_char,
+    c_module: *const c_char,
+    c_class: *const c_char,
 ) -> ffi::WrenForeignClassMethods {
-    let module_str = if module.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("")
-    };
-    let class_str = if class_name.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(class_name) }.to_str().unwrap_or("")
-    };
+    let (module, class) = unsafe { (name(c_module), name(c_class)) };
+    let ud = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
 
-    // Check user-registered classes first.
-    let user_data = unsafe { ffi::wrenGetUserData(vm) };
-    if !user_data.is_null() {
-        let ud = unsafe { &*(user_data as *const UserData) };
-        if let Some(ref registry) = ud.class_registry {
-            if let Some(class_methods) = registry.bind(module_str, class_str) {
-                let Some((allocate_fn, allocate_idx)) =
-                    register_c_foreign_method(class_methods.allocate)
-                else {
-                    return ffi::WrenForeignClassMethods {
-                        allocate: None,
-                        finalize: None,
-                    };
-                };
-                ud.registered_method_indices.borrow_mut().push(allocate_idx);
-                let finalize: ffi::WrenFinalizerFn = match class_methods.finalize {
-                    Finalizer::None => None,
-                    Finalizer::DropValue => Some(ffi::shimTypedFinalizer),
-                    Finalizer::Raw(finalizer) => {
-                        register_c_finalizer(finalizer).map(|(c_fn, idx)| {
-                            ud.registered_finalizer_indices.borrow_mut().push(idx);
-                            c_fn
-                        })
-                    }
-                };
-                return ffi::WrenForeignClassMethods {
-                    allocate: Some(allocate_fn),
-                    finalize,
-                };
-            }
+    let registered = ud
+        .class_registry
+        .as_ref()
+        .and_then(|registry| registry.bind(module, class));
+    let (allocate, finalize) = match registered {
+        Some(methods) => {
+            let finalize = match methods.finalize {
+                Finalizer::None => None,
+                Finalizer::DropValue => Some(ffi::shimTypedFinalizer as FinalizerFn),
+                Finalizer::Raw(finalizer) => Some(finalizer),
+            };
+            (Some(BoundMethod::Rust(methods.allocate)), finalize)
         }
-    }
-
-    // Fall back to built-in optional modules.
-    match module_str {
-        "random" => unsafe { ffi::wrenRandomBindForeignClass(vm, module, class_name) },
-        _ => ffi::WrenForeignClassMethods {
-            allocate: None,
-            finalize: None,
-        },
+        None if module == "random" => {
+            let methods = unsafe { ffi::wrenRandomBindForeignClass(vm, c_module, c_class) };
+            (methods.allocate.map(BoundMethod::C), methods.finalize)
+        }
+        None => (None, None),
+    };
+    let key = (module.to_string(), class.to_string(), true, None);
+    ffi::WrenForeignClassMethods {
+        allocate: ud.bound_methods.borrow_mut().bind(key, || allocate),
+        finalize,
     }
 }
 
@@ -583,8 +543,8 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
 /// executes the resulting bytecode on the C Wren VM.
 pub struct CWrenVm {
     vm: *mut ffi::WrenVM,
-    /// Boxed user data kept alive for the lifetime of the VM.
-    user_data: Box<UserData>,
+    /// Only used through the C VM's user data pointer, but owned here.
+    _user_data: Box<UserData>,
 }
 
 impl CWrenVm {
@@ -655,9 +615,7 @@ impl CWrenVm {
             load_module_fn: load_fn,
             method_registry,
             class_registry,
-            vm_ptr: std::cell::Cell::new(std::ptr::null_mut()),
-            registered_method_indices: RefCell::new(Vec::new()),
-            registered_finalizer_indices: RefCell::new(Vec::new()),
+            bound_methods: RefCell::default(),
         });
 
         unsafe {
@@ -679,18 +637,17 @@ impl CWrenVm {
             config.bind_foreign_method_fn = Some(bind_foreign_method_trampoline);
             config.bind_foreign_class_fn = Some(bind_foreign_class_trampoline);
 
-            // Install the Rust compile callback BEFORE wrenNewVM because the
+            // Install the callbacks BEFORE wrenNewVM because the
             // core module is compiled inside wrenNewVM → wrenInitializeCore.
-            static SET_COMPILER: std::sync::Once = std::sync::Once::new();
-            SET_COMPILER.call_once(|| ffi::shimSetCompileFn(Some(compile_trampoline)));
+            static SET_CALLBACKS: std::sync::Once = std::sync::Once::new();
+            SET_CALLBACKS.call_once(|| {
+                ffi::shimSetCompileFn(Some(compile_trampoline));
+                ffi::shimSetCallForeignFn(Some(call_foreign));
+            });
 
             let vm = ffi::wrenNewVM(&raw mut config);
             assert!(!vm.is_null(), "wrenNewVM returned null");
             log::debug!("CWrenVm::new_internal: wrenNewVM returned, initialising core");
-
-            // Store the VM pointer in user data so trampolines can access it.
-            let ud_ref = std::ptr::addr_of!(*user_data);
-            (*ud_ref).vm_ptr.set(vm);
 
             // The C VM needs to be initialized with the core module first.
             // We do this by interpreting an empty string, which triggers
@@ -700,7 +657,10 @@ impl CWrenVm {
             ffi::wrenInterpret(vm, module.as_ptr(), source.as_ptr());
             log::debug!("CWrenVm::new_internal: core init done");
 
-            Self { vm, user_data }
+            Self {
+                vm,
+                _user_data: user_data,
+            }
         }
     }
 
@@ -765,21 +725,8 @@ pub(crate) unsafe fn finish_run(
 
 impl Drop for CWrenVm {
     fn drop(&mut self) {
-        // Collect owned indices before freeing the VM.
-        let method_indices: Vec<usize> = self.user_data.registered_method_indices.borrow().clone();
-        let finalizer_indices: Vec<usize> =
-            self.user_data.registered_finalizer_indices.borrow().clone();
-
-        // Free the C VM first — no trampolines will fire after this point.
-        if !self.vm.is_null() {
-            unsafe {
-                ffi::wrenFreeVM(self.vm);
-            }
-            self.vm = std::ptr::null_mut();
-        }
-
-        // Return trampoline slots to the free-lists so they can be reused
-        // by subsequent VMs created on the same thread.
-        release_vm_slots(method_indices, finalizer_indices);
+        // `_user_data` is dropped after this: finalizers run here, and the VM
+        // refers to the bound methods.
+        unsafe { ffi::wrenFreeVM(self.vm) };
     }
 }
