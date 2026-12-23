@@ -26,9 +26,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use libtest_mimic::{Arguments, Failed, Trial};
-use wren_syntax::{
-    modules, parse, visitor, Attribute, ClassDecl, Expr, ExprKind, MethodDef, SyntaxVisitor,
-};
+use wren_syntax::{modules, parse, visitor, ClassDecl, Expr, ExprKind, MethodDef, SyntaxVisitor};
 use wren_vm::{Config, Error, Vm};
 
 /// The parts of the test directories that this runs.
@@ -151,27 +149,17 @@ fn missing_feature(source: &str) -> Option<&'static str> {
 
     impl SyntaxVisitor for Features {
         fn visit_expr(&mut self, expr: &Expr) {
-            match &expr.kind {
-                ExprKind::Map(_) => self.add("maps"),
-                ExprKind::Variable(name) if name == "Map" => self.add("maps"),
-                ExprKind::DotCall {
-                    receiver, method, ..
-                } => match &receiver.kind {
-                    ExprKind::Variable(name) if name == "Fiber" && method != "abort" => {
-                        self.add("fibers");
-                    }
-                    _ if method == "attributes" => self.add("attributes"),
-                    _ => (),
-                },
-                _ => (),
+            if let ExprKind::DotCall {
+                receiver, method, ..
+            } = &expr.kind
+            {
+                let is_fiber =
+                    matches!(&receiver.kind, ExprKind::Variable(name) if name == "Fiber");
+                if is_fiber && method != "abort" {
+                    self.add("fibers");
+                }
             }
             visitor::walk_expr(self, expr);
-        }
-
-        fn visit_attribute(&mut self, attribute: &Attribute) {
-            if attribute.is_runtime {
-                self.add("attributes");
-            }
         }
 
         fn visit_class(&mut self, class: &ClassDecl) {

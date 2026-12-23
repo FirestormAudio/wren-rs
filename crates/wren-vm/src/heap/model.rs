@@ -36,6 +36,8 @@ enum Content {
     },
     Str(Vec<u8>),
     List(Vec<Item>),
+    /// Keys and values.
+    Map(Vec<(Item, Item)>),
     Range(f64, f64, bool),
     Closure {
         function: u32,
@@ -166,7 +168,7 @@ impl Model {
     }
 
     fn create(&mut self) {
-        match self.random.below(16) {
+        match self.random.below(17) {
             0 => self.create_class(),
             1..=2 => {
                 let bytes = vec![self.next as u8; self.random.below(100)];
@@ -208,6 +210,21 @@ impl Model {
                 let id = self.heap.new_upvalue(Upvalue::Open(slot));
                 let content = Content::Upvalue(Some(slot), Item::Null);
                 self.add(Reference::Upvalue(id), content);
+            }
+            8 => {
+                let items: Vec<_> = (0..self.random.below(20))
+                    .map(|_| (self.item(), self.item()))
+                    .collect();
+                let entries = items.iter().map(|&(key, value)| Entry {
+                    key: self.value(key),
+                    value: self.value(value),
+                });
+                let map = Map {
+                    entries: entries.collect(),
+                    count: items.len(),
+                };
+                let id = self.heap.new_map(map);
+                self.add(Reference::Value(id.into()), Content::Map(items));
             }
             _ => {
                 // Mostly small ones, like in real programs.
@@ -263,6 +280,13 @@ impl Model {
                     heap.resized(before, after);
                 }
             }
+            (Content::Map(items), Reference::Value(map)) => {
+                let entries = &mut heap.map_mut(map.as_object().unwrap()).entries;
+                if let Some(index) = choice.checked_rem(items.len()) {
+                    items[index].1 = item;
+                    entries[index].value = value;
+                }
+            }
             (Content::Class { methods, .. }, Reference::Value(class)) => {
                 let class = class.as_object().unwrap();
                 let symbol = choice % 100;
@@ -304,6 +328,10 @@ impl Model {
                     pending.push(*class);
                 }
                 Content::List(items) => items.iter().for_each(add),
+                Content::Map(items) => items.iter().for_each(|(key, value)| {
+                    add(key);
+                    add(value);
+                }),
                 Content::Closure { upvalues, .. } => pending.extend(upvalues),
                 Content::Class {
                     name,
@@ -359,6 +387,15 @@ impl Model {
                     let expected: Vec<_> = items.iter().map(|&item| self.value(item)).collect();
                     assert_eq!(list.items, expected);
                     size += size_of::<List>() + list.items.capacity() * 8;
+                }
+                Content::Map(items) => {
+                    let map = heap.map(self.id(key));
+                    let expected = items.iter().map(|&(key, value)| Entry {
+                        key: self.value(key),
+                        value: self.value(value),
+                    });
+                    assert_eq!(map.entries, expected.collect::<Vec<_>>());
+                    size += size_of::<Map>() + map.entries.capacity() * 16;
                 }
                 &Content::Range(from, to, inclusive) => {
                     let range = heap.range(self.id(key));

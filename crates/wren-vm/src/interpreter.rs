@@ -3,9 +3,10 @@
 use alloc::vec::Vec;
 use core::mem::take;
 
+use crate::builtins::map;
 use crate::bytecode::{op, Word, NO_CONSTANT};
 use crate::error::{Error, RuntimeError};
-use crate::heap::{Class, Closure, Instance, List, Method, Range, Upvalue};
+use crate::heap::{Class, Closure, Instance, List, Map, Method, Range, Upvalue};
 use crate::loader::WINDOW;
 use crate::symbols::operator;
 use crate::value::{Id, Kind, Value};
@@ -528,11 +529,25 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                             frame[a] = value;
                             continue 'run;
                         }
+                        if let Some(map) = frame[b].as_object::<Map>() {
+                            let Ok(value) = map::get(vm, map, frame[c]) else {
+                                fail!();
+                            };
+                            frame[a] = value;
+                            continue 'run;
+                        }
                         operator!("[_]", frame[b], frame[c])
                     }
                     op::SET_SUBSCRIPT => {
                         let value = frame[usize::from(word.d() as u8)];
                         if vm.set_element(frame[b], frame[c], value).is_some() {
+                            frame[a] = value;
+                            continue 'run;
+                        }
+                        if let Some(map) = frame[b].as_object::<Map>() {
+                            if map::insert(vm, map, frame[c], value).is_err() {
+                                fail!();
+                            }
                             frame[a] = value;
                             continue 'run;
                         }

@@ -384,7 +384,7 @@ fn random_programs_behave_the_same() {
     }
 }
 
-/// Compares programs that don't need fibers and maps.
+/// Compares programs that don't need fibers.
 ///
 /// This takes a few seconds. To compare more programs, set
 /// `DIFFERENTIAL_SECONDS` to the time to spend. `prepare` can change each part of a
@@ -432,13 +432,18 @@ fn simple_random_programs_behave_the_same_in_wren_vm() {
 }
 
 #[test]
+fn maps_behave_the_same_in_wren_vm() {
+    compare_programs(wren_vm, |seed| Programs::new(seed).map_program());
+}
+
+#[test]
 fn random_modules_behave_the_same_in_wren_vm() {
     compare_programs(wren_vm, modules::program);
 }
 
 /// Whether wren-vm has everything that a script uses.
 fn is_simple(source: &str) -> bool {
-    let missing = ["Fiber.new", "{1:", "{}[", "attributes", "Map)"];
+    let missing = ["Fiber.new"];
     !missing.iter().any(|feature| source.contains(feature))
 }
 
