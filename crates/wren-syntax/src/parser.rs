@@ -177,6 +177,8 @@ struct Parser<'src> {
     panic_mode: bool,
     /// Whether we're currently inside a class body (for implicit this calls).
     in_class: bool,
+    /// Whether the next expression is the superclass of a class.
+    is_superclass: bool,
     limits: Limits,
     /// Cost of the constructs around the current token. See [`Limits::nesting`].
     depth: usize,
@@ -215,6 +217,7 @@ impl<'src> Parser<'src> {
             had_error: false,
             panic_mode: false,
             in_class: false,
+            is_superclass: false,
             limits,
             depth: 0,
             deepest: 0,
@@ -834,6 +837,7 @@ impl<'src> Parser<'src> {
         }
 
         let superclass = if self.match_token(TokenType::Is) {
+            self.is_superclass = true;
             Some(self.expression())
         } else {
             None
@@ -1403,6 +1407,7 @@ impl<'src> Parser<'src> {
 
     fn parse_precedence_inner(&mut self, precedence: Precedence) -> Expr {
         self.advance();
+        let is_superclass = core::mem::take(&mut self.is_superclass);
 
         let can_assign = precedence as u8 <= Precedence::Conditional as u8;
 
@@ -1432,6 +1437,11 @@ impl<'src> Parser<'src> {
             }
             TokenType::String => self.string_literal(),
             TokenType::Interpolation => self.string_interpolation(),
+            // The `{` in `class A is b {` starts the class. It isn't a block argument.
+            TokenType::Name if is_superclass && self.check(TokenType::LeftBrace) => Expr {
+                kind: ExprKind::Variable(self.previous.lexeme.clone()),
+                span: self.previous.span,
+            },
             TokenType::Name => self.variable_expr(can_assign),
             TokenType::Field => self.field_expr(can_assign),
             TokenType::StaticField => self.static_field_expr(can_assign),
