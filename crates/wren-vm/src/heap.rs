@@ -766,7 +766,7 @@ impl Heap {
         } else if let Some(id) = value.as_object::<List>() {
             // Moves the array out of the list and back, not its items.
             let items = core::mem::take(&mut self.list_mut(id).items);
-            for &item in items.iter().rev() {
+            for &item in &items {
                 self.mark(item);
             }
             self.list_mut(id).items = items;
