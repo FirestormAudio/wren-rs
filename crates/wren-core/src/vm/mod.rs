@@ -206,9 +206,8 @@ unsafe extern "C" fn error_trampoline(
 // ── Module resolution trampolines ──────────────────────────────────────
 
 /// C callback for `WrenResolveModuleFn`. Delegates to the Rust closure
-/// stored in `UserData`. The returned `*const c_char` is allocated via
-/// `CString::into_raw()` and intentionally leaked — the C VM copies it
-/// immediately and our version of Wren does not free the original.
+/// stored in `UserData`. The C VM copies the returned name and then frees it
+/// with its own allocator, so it has to come from there too.
 unsafe extern "C" fn resolve_module_trampoline(
     vm: *mut ffi::WrenVM,
     importer: *const c_char,
@@ -236,15 +235,11 @@ unsafe extern "C" fn resolve_module_trampoline(
     };
 
     match resolve_fn(importer_str, name_str) {
-        Some(resolved) => {
-            // Leak the CString — the C VM copies it via wrenNewStringLength
-            // and our version of Wren does NOT free the original. The leak
-            // is bounded by the number of unique module imports.
-            match CString::new(resolved) {
-                Ok(c_str) => c_str.into_raw().cast_const(),
-                Err(_) => std::ptr::null(),
-            }
-        }
+        // The C API is NUL-terminated, so such a name cannot be represented.
+        Some(resolved) if resolved.contains('\0') => std::ptr::null(),
+        Some(resolved) => unsafe {
+            ffi::shimNewHostString(vm, resolved.as_ptr().cast(), resolved.len())
+        },
         None => std::ptr::null(),
     }
 }

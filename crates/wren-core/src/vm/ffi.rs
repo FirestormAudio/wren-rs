@@ -282,6 +282,8 @@ extern "C" {
     pub fn shimPushRoot(vm: *mut WrenVM, func: *mut ObjFn);
     pub fn shimPopRoot(vm: *mut WrenVM);
 
+    pub fn shimNewHostString(vm: *mut WrenVM, text: *const c_char, length: usize) -> *mut c_char;
+
     pub fn shimTypedFinalizer(data: *mut c_void);
     pub fn shimSlotIsTypedClass(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;

@@ -405,6 +405,20 @@ ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
     return NULL;
 }
 
+// ── Host strings ───────────────────────────────────────────────────────
+
+char* shimNewHostString(WrenVM* vm, const char* text, size_t length)
+{
+    // Go straight to the configured allocator: DEALLOCATE ends up there too,
+    // and this way the call cannot trigger a collection.
+    char* copy = (char*)vm->config.reallocateFn(NULL, length + 1,
+                                                vm->config.userData);
+    if (copy == NULL) return NULL;
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+
 // ── Typed foreign objects ──────────────────────────────────────────────
 
 void shimTypedFinalizer(void* data)

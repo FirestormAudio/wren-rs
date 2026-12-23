@@ -88,6 +88,12 @@ WrenInterpretResult shimRunClosure(WrenVM* vm, ObjFn* fn);
 void shimPushRoot(WrenVM* vm, ObjFn* fn);
 void shimPopRoot(WrenVM* vm);
 
+// ── Host strings ───────────────────────────────────────────────────────
+
+// Copy [text] into memory from the VM's allocator. The VM frees the string a
+// module resolver returns, so that string has to be allocated this way.
+char* shimNewHostString(WrenVM* vm, const char* text, size_t length);
+
 // ── Typed foreign objects ──────────────────────────────────────────────
 
 // Prefix of every foreign object whose class uses shimTypedFinalizer. The Rust
