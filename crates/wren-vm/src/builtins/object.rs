@@ -1,6 +1,5 @@
 //! Methods of `Object`, `Class`, `Bool` and `Null`.
 
-use crate::builtins::receiver;
 use crate::heap::Class;
 use crate::value::Value;
 use crate::vm::{Raised, Vm};
@@ -71,17 +70,26 @@ fn to_string(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Rais
     Ok(vm.heap.string(&text))
 }
 
+/// The class that a method of `Class` was called on. A class can inherit from a
+/// metaclass, and then its instances have these methods without being classes.
+fn class(vm: &mut Vm, this: Value) -> Result<&Class, Raised> {
+    match this.as_object() {
+        Some(id) => Ok(vm.heap.class(id)),
+        None => vm.raise("Receiver must be a class."),
+    }
+}
+
 fn class_name(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    Ok(vm.heap.class(receiver(this)).name)
+    Ok(class(vm, this)?.name)
 }
 
 fn class_supertype(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    let superclass = vm.heap.class(receiver(this)).superclass;
+    let superclass = class(vm, this)?.superclass;
     Ok(superclass.map_or(Value::NULL, Value::from))
 }
 
 fn class_attributes(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    Ok(vm.heap.class(receiver(this)).attributes)
+    Ok(class(vm, this)?.attributes)
 }
 
 #[cfg(test)]

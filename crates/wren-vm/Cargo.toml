@@ -9,6 +9,13 @@ repository.workspace = true
 description = "VM for the Wren programming language in safe Rust"
 readme = "README.md"
 
+[features]
+default = ["meta", "random"]
+## The module `meta`, which compiles code at run time.
+meta = []
+## The module `random`.
+random = []
+
 [dependencies]
 hashbrown = "0.16"
 libm = "0.2"

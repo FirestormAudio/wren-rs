@@ -5,9 +5,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use wren_compiler::CompileError;
+
 use crate::builtins;
 use crate::fibers::Fiber;
-use crate::heap::{Class, Heap, Instance, Limits, Method, Upvalue};
+use crate::heap::{Class, Foreign, Heap, Instance, Limits, Method, Upvalue};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
 use crate::symbols::Symbols;
@@ -16,10 +18,29 @@ use crate::value::{Id, Kind, Value};
 /// Receives text, which may not be valid UTF-8.
 pub type WriteFn = Box<dyn FnMut(&[u8])>;
 
+/// Gets the name of the importing module and the name in the `import`. Returns the
+/// name of the module that is meant, or `None` if there can't be one.
+pub type ResolveModuleFn = Box<dyn FnMut(&str, &str) -> Option<String>>;
+
+/// Returns the source code of the module with this name, if there is one.
+pub type LoadModuleFn = Box<dyn FnMut(&str) -> Option<String>>;
+
+/// Receives a compile error.
+pub type CompileErrorFn = Box<dyn FnMut(&CompileError)>;
+
 /// What a VM needs from the program it is part of.
 pub struct Config {
     /// Receives what scripts print.
     pub write: WriteFn,
+    /// Finds out which module an `import` refers to. By default, a module has the
+    /// same name everywhere.
+    pub resolve_module: ResolveModuleFn,
+    /// Loads a module that is imported for the first time. By default, there are
+    /// only the modules that are part of the VM. This can replace them.
+    pub load_module: LoadModuleFn,
+    /// Receives the errors in code that a script imports, or compiles with the
+    /// module `meta`. The script itself only learns that there were some.
+    pub compile_error: CompileErrorFn,
     /// Returns the time in seconds, for `System.clock`.
     pub clock: fn() -> f64,
     /// The heap size at which garbage is first collected, in bytes.
@@ -43,6 +64,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             write: Box::new(|_| ()),
+            resolve_module: Box::new(|_, name| Some(name.into())),
+            load_module: Box::new(|_| None),
+            compile_error: Box::new(|_| ()),
             clock: || 0.0,
             initial_heap_size: 10 << 20,
             min_heap_size: 1 << 20,
@@ -77,6 +101,12 @@ pub(crate) struct Raised;
 ///
 /// Garbage is not collected while it runs.
 pub(crate) type Primitive = fn(&mut Vm, Value, Value, Value) -> Result<Value, Raised>;
+
+/// A foreign method, called with the receiver and all arguments. For a static
+/// method, the receiver is the class.
+///
+/// Garbage is not collected while it runs.
+pub(crate) type ForeignMethod = fn(&mut Vm, &[Value]) -> Result<Value, Raised>;
 
 /// Index in [`Vm::functions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,6 +150,11 @@ pub struct Vm {
     pub(crate) spare_stack: Vec<Value>,
     /// The error that a script raised, or `null`.
     pub(crate) error: Value,
+    /// The module that was imported last, as an index in [`Program::modules`].
+    pub(crate) last_module: usize,
+    /// How many random number generators got a seed from the VM.
+    #[cfg(feature = "random")]
+    pub(crate) random_seeds: u64,
 }
 
 impl Vm {
@@ -145,7 +180,7 @@ impl Vm {
             let name = vm.text(vm.heap.class(class).name);
             vm.program.define(core, &name, class.into());
         }
-        let function = vm.load(None, include_str!("core.wren"));
+        let function = vm.load(core, include_str!("core.wren"), false);
         let function = function.expect("the core module compiles");
         vm.call(function).expect("the core module runs");
         for (name, slot) in CORE_CLASSES {
@@ -214,6 +249,9 @@ impl Vm {
             fiber,
             spare_stack: Vec::new(),
             error: Value::NULL,
+            last_module: 0,
+            #[cfg(feature = "random")]
+            random_seeds: 0,
         };
         // A subclass copies the methods, so the superclass needs them first.
         builtins::object::install_object(&mut vm);
@@ -314,6 +352,11 @@ impl Vm {
             Some(Kind::Closure) => self.core.function,
             Some(Kind::Map) => self.core.map,
             Some(Kind::Fiber) => self.core.fiber,
+            Some(Kind::Foreign) => {
+                let object = value.as_object::<Foreign>();
+                let class = object.and_then(|id| self.heap.foreign(id).class);
+                class.unwrap_or(self.core.object)
+            }
             None if value == Value::NULL => self.core.null,
             None => self.core.bool,
         }

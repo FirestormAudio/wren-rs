@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::mem::take;
 
-use crate::bytecode::{op, Word, NO_CONSTANT, UNSUPPORTED};
+use crate::bytecode::{op, Word, NO_CONSTANT};
 use crate::error::{Error, RuntimeError};
 use crate::fibers::{Fiber, Invoked};
 use crate::heap::{Class, Closure, Instance, List, Method, Range, Upvalue};
@@ -46,7 +46,11 @@ impl Vm {
     /// This also ends successfully if the script suspends its last fiber. A later
     /// script can resume it.
     pub fn interpret(&mut self, module: &str, source: &str) -> Result<(), Error> {
-        let function = self.load(Some(module), source).map_err(Error::Compile)?;
+        let module = self.module(Some(module));
+        // This code is not part of the VM, even if the module is.
+        self.program.modules[module].find_foreign = None;
+        let function = self.load(module, source, false);
+        let function = function.map_err(Error::Compile)?;
         self.call(function).map_err(Error::Runtime)
     }
 
@@ -95,7 +99,7 @@ impl Vm {
     /// or the class of `a` has its own method.
     #[inline(always)]
     fn equal(&self, symbol: u16, a: Value, b: Value) -> Option<bool> {
-        if matches!(a.kind(), Some(Kind::Instance | Kind::Class)) {
+        if matches!(a.kind(), Some(Kind::Instance | Kind::Class | Kind::Foreign)) {
             // The only primitive that these can have is that of `Object`.
             let Method::Primitive(_) = self.method(self.class_of(a), symbol) else {
                 return None;
@@ -155,7 +159,7 @@ impl Vm {
             let next = if iterator == Value::NULL {
                 0
             } else {
-                iterator.as_index()? + 1
+                iterator.as_index()?.checked_add(1)?
             };
             Some(if next < count {
                 Value::number(next as f64)
@@ -294,7 +298,8 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 fail!()
             }};
         }
-        /// Do something that needs the whole VM. Then `frame` has to be set again.
+        /// Do something that needs the whole VM, and return the result unless it is an
+        /// error. Then `frame` has to be set again.
         macro_rules! outside {
             ($action:expr) => {{
                 vm.program.code = code;
@@ -302,9 +307,8 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 let result = $action;
                 code = take(&mut vm.program.code);
                 stack = take(&mut vm.stack);
-                if result.is_err() {
-                    fail!();
-                }
+                let Ok(value) = result else { fail!() };
+                value
             }};
         }
         macro_rules! collect {
@@ -707,19 +711,22 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
+                    op::CONSTRUCT => {
+                        let Some(class) = frame[0].as_object::<Class>() else {
+                            raise!("Only classes can be constructed.");
+                        };
+                        let num_fields = vm.heap.class(class).num_fields;
+                        frame[0] = vm.heap.new_instance(class, num_fields).into();
+                        continue 'run;
+                    }
                     op::CLASS => {
                         let superclass = frame[usize::from(word.a().wrapping_add(1))];
-                        let Ok(class) = vm.define_class(frame[a], superclass, word.b()) else {
+                        let Ok(class) =
+                            vm.define_class(closure, frame[a], superclass, word.b(), c == 1)
+                        else {
                             fail!();
                         };
                         frame[a] = class.into();
-                        continue 'run;
-                    }
-                    op::METHOD => {
-                        let method = frame[a];
-                        let class = frame[usize::from(word.a().wrapping_add(1))];
-                        outside!(vm.define_method(closure, class, b == 1, word.d() as u16, method));
-                        frame = window(&mut stack, base);
                         continue 'run;
                     }
                     op::ATTRIBUTES => {
@@ -729,15 +736,25 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         }
                         continue 'run;
                     }
-                    op::CONSTRUCT => {
-                        let Some(class) = frame[0].as_object::<Class>() else {
-                            raise!("Only classes can be constructed.");
-                        };
-                        let num_fields = vm.heap.class(class).num_fields;
-                        frame[0] = vm.heap.new_instance(class, num_fields).into();
+                    op::END_MODULE => {
+                        vm.last_module = word.d() as usize;
                         continue 'run;
                     }
-                    op::FAIL => raise!(UNSUPPORTED[word.d() as usize]),
+                    op::IMPORT_VARIABLE => {
+                        let name = vm.program.constants[word.d() as usize];
+                        let Ok(value) = vm.import_variable(name) else {
+                            fail!();
+                        };
+                        frame[a] = value;
+                        continue 'run;
+                    }
+                    op::METHOD | op::FOREIGN | op::CONSTRUCT_FOREIGN | op::IMPORT => {
+                        if let Some(callee) = outside!(vm.run_outside(word, closure, base)) {
+                            break 'enter callee;
+                        }
+                        frame = window(&mut stack, base);
+                        continue 'run;
+                    }
                     _ => unreachable!("there is no such instruction"),
                 };
 
