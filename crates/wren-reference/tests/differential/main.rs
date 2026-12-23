@@ -353,7 +353,7 @@ fn random_programs_behave_the_same() {
     }
 }
 
-/// Compares programs that don't need fibers, maps and imports.
+/// Compares programs that don't need fibers and imports.
 ///
 /// This takes a few seconds. To compare more programs, set
 /// `DIFFERENTIAL_SECONDS` to the time to spend. `prepare` can change each part of a
@@ -393,9 +393,26 @@ fn simple_random_programs_behave_the_same_in_wren_vm() {
     compare_simple_programs(wren_vm, |part| part);
 }
 
+#[test]
+fn maps_behave_the_same_in_wren_vm() {
+    let seconds = std::env::var("DIFFERENTIAL_SECONDS").ok();
+    let seconds = seconds.map(|seconds| seconds.parse().expect("not a number of seconds"));
+    let (count, seconds) = seconds.map_or((100, 20), |seconds| (u64::MAX, seconds));
+    let start = Instant::now();
+    let seeds = (1..=count).take_while(|_| start.elapsed() < Duration::from_secs(seconds));
+    let mut compared = 0;
+    for seed in seeds {
+        if let Some(difference) = compare_parts(wren_vm, Programs::new(seed).map_program()) {
+            panic!("seed {seed}\n{difference}");
+        }
+        compared += 1;
+    }
+    println!("compared {compared} programs");
+}
+
 /// Whether wren-vm has everything that a script uses.
 fn is_simple(source: &str) -> bool {
-    let missing = ["Fiber.new", "{1:", "{}[", "attributes", "import", "Map)"];
+    let missing = ["Fiber.new", "import"];
     !missing.iter().any(|feature| source.contains(feature))
 }
 

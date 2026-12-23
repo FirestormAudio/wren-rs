@@ -1,4 +1,4 @@
-//! Random programs without fibers, maps and imports.
+//! Random programs without fibers and imports.
 //!
 //! An error ends a program, so most expressions have the type that is needed.
 //! The programs only loop over what is short, and keep their variables small, so
@@ -62,6 +62,7 @@ var s = \"text\"
 var t = \"h\u{e9}llo w\u{f6}rld\"
 var l = [1, 2, 3]
 var k = [\"a\", \"b\"]
+var d = {\"a\": 1, 2: \"b\"}
 var p = Shape.new(3)
 var q = Square.new(2)
 var f = Fn.new {|x| x }
@@ -97,8 +98,107 @@ impl Programs {
         for _ in 0..4 + self.below(12) {
             parts.push(self.statement(2));
         }
-        parts.push("System.print([n, m, s, t, l, k, p.size, q.size, x])\n".into());
+        parts.push("System.print([n, m, s, t, l, k, d, p.size, q.size, x])\n".into());
         parts
+    }
+
+    /// The parts of a program that does many different things with a map.
+    pub fn map_program(&mut self) -> Vec<String> {
+        let mut parts = vec!["var map = {}\nvar nan = 0/0\nvar r = null\n".to_string()];
+        for _ in 0..40 + self.below(80) {
+            parts.push(self.map_statement());
+        }
+        parts.push("System.print(map)\n".into());
+        parts
+    }
+
+    fn map_statement(&mut self) -> String {
+        let key = self.constant_key();
+        let loop_key = self.loop_key();
+        let value = self.below(1000);
+        match self.below(20) {
+            0..=6 => format!("map[{key}] = {value}\n"),
+            7..=9 => format!("System.print(map.remove({key}))\n"),
+            10 => format!("System.print([map.containsKey({key}), map[{key}]])\n"),
+            11..=12 => format!("for (i in 0...{}) map[{loop_key}] = i\n", self.below(100)),
+            13..=14 => {
+                let count = self.below(100);
+                format!("for (i in 0...{count}) System.write(map.remove({loop_key}))\n")
+            }
+            15 => "System.print([map.count, map.keys.toList])\n".into(),
+            // Remove most of the map.
+            16 => format!(
+                "r = map.keys.toList\nfor (k in r) if (map.count > {}) map.remove(k)\n",
+                self.below(20)
+            ),
+            // Change the map during iteration.
+            17..=18 => {
+                let change = match self.below(4) {
+                    0 => "map.remove(entry.key)".into(),
+                    1 => format!("map.remove({loop_key})"),
+                    2 if self.below(20) == 0 => "map.clear()".into(),
+                    _ => format!("map[{loop_key}] = i"),
+                };
+                format!(
+                    "{{\nvar i = 0\nfor (entry in map) {{\nSystem.write(entry)\n{change}\n\
+                     i = i + 1\nif (i > 40) break\n}}\n}}\n"
+                )
+            }
+            _ if self.below(10) == 0 => "map.clear()\n".into(),
+            _ => format!("map = {{{key}: {value}, \"key\": map.count, {key}: 1}}\n"),
+        }
+    }
+
+    fn constant_key(&mut self) -> &'static str {
+        self.pick(&[
+            "0",
+            "-0",
+            "1",
+            "0.1",
+            "-1.5",
+            "1e300",
+            "-1e-300",
+            "1/0",
+            "-1/0",
+            "nan",
+            "-nan",
+            "4294967296",
+            "9007199254740993",
+            "null",
+            "true",
+            "false",
+            "\"\"",
+            "\"a\"",
+            "\"key\"",
+            "\"\\0\\u20ac\"",
+            "1..2",
+            "1...2",
+            "0..61",
+            "-0..61",
+            "nan..1",
+            "Num",
+            "String",
+            "Num.type",
+            "Map",
+        ])
+    }
+
+    /// A key that depends on the variable `i`.
+    fn loop_key(&mut self) -> &'static str {
+        self.pick(&[
+            "i",
+            "i",
+            "i * 7",
+            "i / 8",
+            "-i",
+            "i * 1e9",
+            "1 / i",
+            "\"%(i)\"",
+            "\"key %(i * 3)\"",
+            "i..5",
+            "0...i",
+            "-0...i",
+        ])
     }
 
     fn block(&mut self, depth: usize) -> String {
@@ -111,7 +211,7 @@ impl Programs {
 
     fn statement(&mut self, depth: usize) -> String {
         let simple = depth == 0;
-        match self.below(if simple { 11 } else { 19 }) {
+        match self.below(if simple { 13 } else { 21 }) {
             0..=2 => format!("System.print({})\n", self.any(3)),
             3 => format!("{} = {}\n", self.pick(&["n", "m"]), self.number(2)),
             4 => {
@@ -146,13 +246,23 @@ impl Programs {
             8 => format!("{}.size = {}\n", self.pick(&["p", "q"]), self.number(1)),
             9 => format!("f = {}\n", self.function(2)),
             10 => format!("p[{}] = {}\np = Shape.new(n)\n", self.any(1), self.any(1)),
-            11..=12 => format!(
+            11 => format!(
+                "d = {}\nif (d is Map && d.count > 30) d = {{}}\n",
+                self.map(2)
+            ),
+            12 => match self.below(5) {
+                0..=1 => format!("d[{}] = {}\n", self.key(), self.element()),
+                2 => format!("System.print(d.remove({}))\n", self.key()),
+                3 => format!("for (i in 0...{}) d[i] = i\n", self.below(30)),
+                _ => "d.clear()\n".into(),
+            },
+            13..=14 => format!(
                 "if ({}) {} else {}\n",
                 self.condition(),
                 self.block(depth - 1),
                 self.block(depth - 1)
             ),
-            13..=14 => {
+            15..=16 => {
                 let sequence = self.short_sequence();
                 let jump = self.pick(&["break", "continue"]);
                 format!(
@@ -161,20 +271,20 @@ impl Programs {
                     self.statement(depth - 1)
                 )
             }
-            15 => format!(
+            17 => format!(
                 "{{\nvar i = 0\nwhile (i < 4) {{\ni = i + 1\nvar j = i\nif ({}) {}\n\
                  f = Fn.new {{|y| j = j + i }}\n{}}}\n}}\n",
                 self.condition(),
                 self.pick(&["break", "continue"]),
                 self.statement(depth - 1)
             ),
-            16 => format!(
+            18 => format!(
                 "{{\nvar n = {}\nvar g = Fn.new {{\nn = n + 1\n{}return n\n}}\n\
                  System.print([g.call(), g.call(), n])\n}}\n",
                 self.number(1),
                 self.statement(depth - 1)
             ),
-            17 => {
+            19 => {
                 let method = self.pick(&[
                     "made",
                     "apply(f, n)",
@@ -204,7 +314,7 @@ impl Programs {
 
     /// Something short to loop over.
     fn short_sequence(&mut self) -> String {
-        match self.below(9) {
+        match self.below(10) {
             0 => format!("{}..{}", self.below(5), self.below(5)),
             1 => format!("{}...{}", self.below(5), self.below(5)),
             2 => "l.toList".into(),
@@ -213,6 +323,7 @@ impl Programs {
             5 => format!("l.toList.map {{|x| {} }}", self.any(1)),
             6 => format!("(1..6).where {{|x| {} }}", self.boolean(1)),
             7 => format!("(1..6).{}({})", self.pick(&["skip", "take"]), self.below(8)),
+            8 => format!("d{}.toList", self.pick(&["", ".keys", ".values"])),
             _ => format!("t.{}", self.pick(&["bytes", "codePoints"])),
         }
     }
@@ -231,8 +342,35 @@ impl Programs {
         format!("{}{operator}{}", self.index(), self.index())
     }
 
-    fn any(&mut self, depth: usize) -> String {
+    /// Something that is a valid key most of the time.
+    fn key(&mut self) -> String {
         match self.below(12) {
+            0..=3 => self.pick(&["0", "1", "2", "\"a\"", "s", "n"]).into(),
+            4..=6 => self.number(1),
+            7..=8 => self.string(1),
+            9 => format!("({})", self.range()),
+            10 => self.pick(&["null", "true", "false", "Num", "Shape"]).into(),
+            _ => self.any(1),
+        }
+    }
+
+    fn map(&mut self, depth: usize) -> String {
+        if self.below(60) == 0 {
+            return self.pick(&["null", "n", "s", "l", "p"]).into();
+        }
+        if depth == 0 || self.below(4) == 0 {
+            return self.pick(&["{}", "{1: 2}", "d", "d"]).into();
+        }
+        let mut map = String::from("{");
+        for _ in 0..=self.below(4) {
+            let (key, value) = (self.key(), self.any(depth - 1));
+            write!(map, "{key}: {value}, ").unwrap();
+        }
+        map + "}"
+    }
+
+    fn any(&mut self, depth: usize) -> String {
+        match self.below(13) {
             0..=2 => self.number(depth),
             3..=4 => self.string(depth),
             5 => self.boolean(depth),
@@ -243,6 +381,15 @@ impl Programs {
                 .into(),
             9 => self.object(depth),
             10 => format!("{}.call({})", self.function(depth), self.number(1)),
+            11 => {
+                let map = self.map(depth.saturating_sub(1));
+                match self.below(4) {
+                    0 => format!("({map})"),
+                    1 => format!("({map})[{}]", self.key()),
+                    2 => format!("({map}).containsKey({})", self.key()),
+                    _ => format!("({map}).count"),
+                }
+            }
             _ => {
                 let f = self.callee();
                 match self.below(6) {
