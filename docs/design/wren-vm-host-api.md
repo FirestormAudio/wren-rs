@@ -1,6 +1,6 @@
 # Using `wren-vm` from Rust
 
-A proposal for how Rust programs embed the safe Rust VM. None of it is implemented, and the C VM stays the default.
+How Rust programs embed the safe Rust VM. It is not implemented yet, and the C VM stays the default.
 
 - Foreign classes are Rust structs with `#[derive(WrenForeign)]` and `#[wren_methods]`, with the same source as today.
 - Rust calls Wren with typed arguments and results. Handles release themselves. Errors are `Result`s.
@@ -237,14 +237,12 @@ of the macros, the bindings in three examples and `tests/macros.rs` of `crates/w
 - **Registering each value that Rust sees** (V8) or **a lifetime for each call** (`gc-arena`): slower, or harder than borrowing the `Vm`.
 - **Taking an object out of the VM while its method runs,** instead of `RefCell`: smaller, but `&self` methods couldn't nest.
 
-## Decisions for you (my pick first)
+## Decisions
 
-1. **Bindings for both VMs.** *One source, the dependency picks the VM:* some work in `wren-core`; one program can't use both. *Generic over the
-   VM:* both in one program, but a type parameter everywhere. *New features only in `wren-vm`:* no work in `wren-core`, but bindings split.
-2. **Calling Wren from foreign methods.** *With `&mut Vm`:* plain methods stay fast. *Never, as in C:* a simpler VM, but callbacks have to wait.
-3. **An object that is already in use.** *A Wren error:* `&mut self` works as today. *Allow only `&self`:* no such errors, but bindings break.
-4. **Numbered slots.** *None, only `call.arg(1)`:* `deluge-wren` is rewritten. *A thin layer:* helps with numbers and strings, not objects.
-5. **Numbers that don't fit,** such as 300 for a `u8`. *A Wren error:* finds mistakes, but may stop scripts that work today. *Clamp:* the opposite.
-6. **Methods without a result.** *Return the receiver:* as with C today. *Return `null`:* cleaner, but the VMs differ.
-7. **Debugger and budget.** *In a second copy of the interpreter loop, behind a Cargo feature:* normal scripts stay fast, the program grows.
-   *Checks in the only loop:* smaller, but all scripts pay.
+1. **Bindings for both VMs:** one source, and the dependency picks the VM.
+2. **Calling Wren from foreign methods:** with `&mut Vm`.
+3. **An object that is already in use:** a Wren error.
+4. **Numbered slots:** none, only `call.arg(1)`.
+5. **Numbers that don't fit,** such as 300 for a `u8`: a Wren error.
+6. **Methods without a result:** return the receiver, as with C today.
+7. **Debugger and budget:** in a second copy of the interpreter loop, behind a Cargo feature.
