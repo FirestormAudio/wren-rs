@@ -66,6 +66,11 @@ pub struct Config {
     /// On a 64-bit computer, each one needs about 2 KB of the thread's stack, but
     /// 55 KB if this crate is compiled without optimizations.
     pub max_nested_calls: usize,
+    /// How deep the source code may nest, for the native stack that compiling takes:
+    /// up to 40 KB, plus 100 KB for each 1000 on 64-bit targets, or 75 KB on 32-bit
+    /// ARM. It is half as much again if panics unwind, and six times as much without
+    /// optimization. A pair of parentheses counts as 7, and a function as up to 25.
+    pub max_code_nesting: usize,
     /// Measure with `clock` how long garbage collection takes, for
     /// [`Vm::stats`].
     pub time_collections: bool,
@@ -87,6 +92,7 @@ impl Default for Config {
             max_heap_size: usize::MAX,
             max_call_depth: 10_000,
             max_nested_calls: 20,
+            max_code_nesting: 2000,
             time_collections: false,
         }
     }

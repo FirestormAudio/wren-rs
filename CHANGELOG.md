@@ -31,11 +31,12 @@ Embedding:
 Running scripts:
 
 - `wren dir/main.wren` looks for `import "lib"` in `dir`, instead of in the current directory
-- Code that nests too deeply is a compile error. The limit is around a thousand operators in a row, several hundred parentheses, or a hundred closures
+- Code that nests too deeply is a compile error. The limit is several hundred parentheses, or about a hundred closures, so that compiling fits on a stack of 256 KB (300 KB if panics unwind). `CompilationContext::max_nesting` can change it. Operators in a row don't count, except in the language server, which allows a thousand
 
 Compiler and tools:
 
 - `Compiler::compile` returns a `CompiledUnit`. `Instruction` has no fused, numeric, `Dup` and `End` variants, and one variant each for `Call` and `Super`
+- The operands on the left of operators in the AST, and what follows an `else`, are a `Link` instead of a `Box`
 - `SuperExpr` is a struct, and `parse_expression` returns all diagnostics
 - The compiler is the crate `wren-compiler`, which works without `std`. `wren_core::compiler` still refers to it. `wren_core::value` and `wren_core::pools` are gone: use `wren_core::Value` and `wren_core::StringPool`
 - `wren-core` has no `libm-arch` and `force-soft-floats` features
@@ -60,6 +61,9 @@ Compiler and tools:
 
 ### Fixed
 
+- Stack traces give the same line as upstream for calls that span several lines
+- More than 65536 variables in a module are a compile error. They used to be mixed up
+- Compiling took time quadratic in the number of variables, methods and calls
 - Crashes and memory corruption:
   - numbers from Rust that are NaN, if their other bits looked like an object
   - foreign methods that got arguments of an unexpected type, or an object of another class

@@ -26,11 +26,13 @@ impl CompileError {
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let newlines: Vec<_> = self.source.match_indices('\n').map(|(at, _)| at).collect();
         for (index, diagnostic) in self.diagnostics.iter().enumerate() {
             if index > 0 {
                 writeln!(f)?;
             }
-            let line = self.line(diagnostic);
+            let start = diagnostic.span.start;
+            let line = newlines.partition_point(|&at| at < start) + 1;
             write!(
                 f,
                 "[{} line {line}] Error: {}",

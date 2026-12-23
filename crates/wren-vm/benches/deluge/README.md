@@ -1,9 +1,9 @@
 # Wren on the Deluge: C VM against Rust VM
 
-A firmware image for the Synthstrom Deluge (RZ/A1L, Cortex-A9) that runs four of
-upstream's benchmarks on upstream's C VM and on `wren-vm`, and prints a table over
-USB. It runs from RAM and writes nothing to the flash or the SD card. Switch the
-Deluge off and on to get rid of it.
+A firmware image for the Synthstrom Deluge (RZ/A1L, Cortex-A9) that runs eight of
+upstream's benchmarks, and one that switches between fibers. It runs them on upstream's
+C VM and on `wren-vm`, and prints a table over USB. It runs from RAM and writes nothing
+to the flash or the SD card. Switch the Deluge off and on to get rid of it.
 
 This is not part of the wren-rs workspace.
 

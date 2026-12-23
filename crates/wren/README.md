@@ -137,7 +137,7 @@ is killed. The VM is C code that was not written to run hostile bytecode or
 scripts, so run those in a separate process.
 
 Code can nest about a hundred closures or several hundred parentheses deep.
-Beyond that, it is a compile error.
+Beyond that, it is a compile error. Compiling needs up to 300 KB of stack in optimized builds.
 
 ## Examples
 

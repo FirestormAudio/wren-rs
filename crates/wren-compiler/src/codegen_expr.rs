@@ -12,10 +12,10 @@ use alloc::vec::Vec;
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
-use crate::function::UpvalueCapture;
 use crate::value::Value;
 use crate::Instruction;
 
+use super::code::Jump;
 use super::types::MethodSignature;
 use super::types::*;
 use super::Compiler;
@@ -23,7 +23,104 @@ use super::Compiler;
 impl Compiler<'_> {
     // ─── Expressions ──────────────────────────────────────────────────
 
+    /// Compiles left operands in a loop, as there can be many operators in a row.
     pub(crate) fn compile_expr_ast(&mut self, expr: &Expr) {
+        let mut operators = Vec::new();
+        let mut first = expr;
+        while let Some(left) = first.left_operand() {
+            operators.push(first);
+            first = left;
+        }
+        self.compile_first_operand(first);
+
+        let mut jumps = Vec::new();
+        while let Some(expr) = operators.pop() {
+            self.compile_operator(expr, operators.last().copied(), &mut jumps);
+        }
+    }
+
+    /// Compile an expression whose left operand is already on the stack.
+    ///
+    /// In `a && b && c`, both `a` and `b` can skip everything after them. `jumps`
+    /// are those, and `next` is the operator that the result is for.
+    #[inline(never)]
+    fn compile_operator(&mut self, expr: &Expr, next: Option<&Expr>, jumps: &mut Vec<Jump>) {
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Binary { op, right, .. } => {
+                self.compile_expr_ast(right);
+                self.emit_call_ast(1, binary_op_method(*op), false, span);
+            }
+            ExprKind::LogicalAnd { left, right } | ExprKind::LogicalOr { left, right } => {
+                let is_and = matches!(expr.kind, ExprKind::LogicalAnd { .. });
+                let jump = if is_and {
+                    Instruction::And(0)
+                } else {
+                    Instruction::Or(0)
+                };
+                jumps.push(self.emit_jump(jump, left.span));
+                self.compile_expr_ast(right);
+                let continues = match next.map(|next| &next.kind) {
+                    Some(ExprKind::LogicalAnd { .. }) => is_and,
+                    Some(ExprKind::LogicalOr { .. }) => !is_and,
+                    _ => false,
+                };
+                if !continues {
+                    for jump in jumps.drain(..).rev() {
+                        self.patch_jump(jump, right.span);
+                    }
+                }
+            }
+            ExprKind::Is { type_expr, .. } => {
+                self.compile_expr_ast(type_expr);
+                self.emit_call_ast(1, "is", false, span);
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let if_jump = self.emit_jump(Instruction::JumpIf(0), condition.span);
+                self.compile_expr_ast(then_expr);
+                let else_jump = self.emit_jump(Instruction::Jump(0), then_expr.span);
+                self.patch_jump(if_jump, then_expr.span);
+                self.compile_expr_ast(else_expr);
+                self.patch_jump(else_jump, else_expr.span);
+            }
+            ExprKind::DotCall {
+                method,
+                args,
+                block_arg,
+                ..
+            } => {
+                let is_getter = args.is_none() && block_arg.is_none();
+                let arg_count = self.compile_arguments_ast(args, block_arg);
+                self.emit_call_ast(arg_count, method, is_getter, span);
+            }
+            ExprKind::Subscript { args, .. } => self.compile_subscript_ast(args, span),
+            ExprKind::SubscriptAssign { args, value, .. } => {
+                self.compile_subscript_assign_ast(args, value, span);
+            }
+            ExprKind::SetterCall { name, value, .. } => {
+                self.compile_expr_ast(value);
+                self.emit_call_ast(1, &format!("{name}="), false, span);
+            }
+            ExprKind::Call { args, .. } => {
+                // call() syntax — shouldn't normally appear from parser
+                for arg in args {
+                    self.compile_expr_ast(arg);
+                }
+                let sig = build_call_signature(args.len());
+                self.current_span = span;
+                self.call_method(args.len(), &sig);
+            }
+            _ => unreachable!("no left operand"),
+        }
+    }
+
+    /// Compile an expression that has no left operand.
+    #[inline(never)]
+    fn compile_first_operand(&mut self, expr: &Expr) {
         let span = expr.span;
 
         match &expr.kind {
@@ -86,85 +183,17 @@ impl Compiler<'_> {
                 };
                 self.emit_call_ast(0, method_name, true, span);
             }
-            ExprKind::Binary {
-                left, op, right, ..
-            } => {
-                self.compile_expr_ast(left);
-                self.compile_expr_ast(right);
-                self.emit_call_ast(1, binary_op_method(*op), false, span);
-            }
-            ExprKind::LogicalAnd { left, right } => {
-                self.compile_expr_ast(left);
-                let jump = self.emit_jump(Instruction::And(0), span);
-                self.compile_expr_ast(right);
-                self.patch_jump(jump, right.span);
-            }
-            ExprKind::LogicalOr { left, right } => {
-                self.compile_expr_ast(left);
-                let jump = self.emit_jump(Instruction::Or(0), span);
-                self.compile_expr_ast(right);
-                self.patch_jump(jump, right.span);
-            }
-            ExprKind::Is { value, type_expr } => {
-                self.compile_expr_ast(value);
-                self.compile_expr_ast(type_expr);
-                self.emit_call_ast(1, "is", false, span);
-            }
-            ExprKind::Conditional {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                self.compile_expr_ast(condition);
-                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
-                self.compile_expr_ast(then_expr);
-                let else_jump = self.emit_jump(Instruction::Jump(0), span);
-                self.patch_jump(if_jump, then_expr.span);
-                self.compile_expr_ast(else_expr);
-                self.patch_jump(else_jump, else_expr.span);
-            }
-            ExprKind::DotCall {
-                receiver,
-                method,
-                args,
-                block_arg,
-                ..
-            } => {
-                self.compile_dot_call_ast(receiver, method, args, block_arg);
-            }
-            ExprKind::Subscript { receiver, args } => {
-                self.compile_subscript_ast(receiver, args);
-            }
-            ExprKind::SubscriptAssign {
-                receiver,
-                args,
-                value,
-            } => {
-                self.compile_subscript_assign_ast(receiver, args, value);
-            }
             ExprKind::Assign { target, value, .. } => {
                 self.compile_assign_ast(target, value, span);
-            }
-            ExprKind::SetterCall {
-                receiver,
-                name,
-                value,
-                ..
-            } => {
-                // obj.prop = value
-                self.compile_expr_ast(receiver);
-                self.compile_expr_ast(value);
-                let setter_name = format!("{name}=");
-                self.emit_call_ast(1, &setter_name, false, span);
             }
             ExprKind::BlockArg(block) => {
                 self.compile_block_ast(block, span);
             }
             ExprKind::ImplicitThisCall {
                 method,
+                method_span,
                 args,
                 block_arg,
-                ..
             } => {
                 // The parser produces ImplicitThisCall inside classes for lowercase
                 // names, but the name might actually be a local/upvalue.
@@ -184,23 +213,15 @@ impl Compiler<'_> {
                 }
                 // Load this
                 let variable = self.resolve_nonmodule("this");
-                self.emit_variable_load(variable, span);
-                // Compile args
-                let mut arg_count: u8 = 0;
-                if let Some(arg_list) = args {
-                    for arg in arg_list {
-                        self.compile_expr_ast(arg);
-                        arg_count += 1;
-                    }
-                }
-                // Block arg
-                if let Some(block) = block_arg {
-                    self.compile_expr_ast(block);
-                    arg_count += 1;
-                }
+                self.emit_variable_load(variable, *method_span);
+                let arg_count = self.compile_arguments_ast(args, block_arg);
                 self.emit_call_ast(arg_count, method, is_getter, span);
             }
-            ExprKind::ImplicitThisSetter { name, value, .. } => {
+            ExprKind::ImplicitThisSetter {
+                name,
+                name_span,
+                value,
+            } => {
                 // The parser produces ImplicitThisSetter for `name = value` inside
                 // classes, but `name` might be a local/upvalue. Check first.
                 let resolved = self.resolve_nonmodule(name);
@@ -212,27 +233,19 @@ impl Compiler<'_> {
                     }
                     Variable::Upvalue(index) => {
                         self.compile_expr_ast(value);
-                        self.emit_at(Instruction::StoreUpvalue(index as u8), span);
+                        self.emit_at(Instruction::StoreUpvalue(index), span);
                     }
                     Variable::Module => {
                         // True implicit this setter: this.name = value
                         let this_var = self.resolve_nonmodule("this");
-                        self.emit_variable_load(this_var, span);
+                        self.emit_variable_load(this_var, *name_span);
                         self.compile_expr_ast(value);
                         let setter_name = format!("{name}=");
                         self.emit_call_ast(1, &setter_name, false, span);
                     }
                 }
             }
-            ExprKind::Call { callee, args } => {
-                // call() syntax — shouldn't normally appear from parser
-                self.compile_expr_ast(callee);
-                for arg in args {
-                    self.compile_expr_ast(arg);
-                }
-                let sig = build_call_signature(args.len());
-                self.call_method(args.len(), &sig);
-            }
+            _ => unreachable!("has a left operand"),
         }
     }
 
@@ -246,7 +259,7 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::LoadLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::LoadUpvalue(index as u8), span);
+                self.emit_at(Instruction::LoadUpvalue(index), span);
             }
             Variable::Module => {
                 // Should not be called for Module — handle separately
@@ -260,6 +273,7 @@ impl Compiler<'_> {
     /// 1. Try local/upvalue
     /// 2. If inside a class and not found → implicit this.getter
     /// 3. Otherwise → module variable
+    #[inline(never)]
     fn compile_variable_load_ast(&mut self, name: &str, span: Span) {
         let variable = self.resolve_nonmodule(name);
         match variable {
@@ -268,7 +282,7 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::LoadLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::LoadUpvalue(index as u8), span);
+                self.emit_at(Instruction::LoadUpvalue(index), span);
             }
             Variable::Module => {
                 // If we're inside a method and the name starts with lowercase,
@@ -282,19 +296,15 @@ impl Compiler<'_> {
                     self.emit_call_ast(0, name, true, span);
                 } else {
                     // Module variable
-                    let line = self.line_for_span(span);
-                    let mut module_index = self.find_module_variable(name);
-                    if module_index == -1 {
-                        // Implicit forward reference
-                        module_index = self.declare_module_variable(name, line, span);
-                    }
-                    self.emit_at(Instruction::LoadModuleVar(module_index as u16), span);
+                    let index = self.module_variable(name, span);
+                    self.emit_at(Instruction::LoadModuleVar(index), span);
                 }
             }
         }
     }
 
     /// Compile an assignment to a target.
+    #[inline(never)]
     fn compile_assign_ast(&mut self, target: &AssignTarget, value: &Expr, span: Span) {
         // Compile value first
         self.compile_expr_ast(value);
@@ -308,15 +318,11 @@ impl Compiler<'_> {
                         self.emit_at(Instruction::StoreLocal(slot.as_u8()), span);
                     }
                     Variable::Upvalue(index) => {
-                        self.emit_at(Instruction::StoreUpvalue(index as u8), span);
+                        self.emit_at(Instruction::StoreUpvalue(index), span);
                     }
                     Variable::Module => {
-                        let line = self.line_for_span(span);
-                        let mut module_index = self.find_module_variable(name);
-                        if module_index == -1 {
-                            module_index = self.declare_module_variable(name, line, span);
-                        }
-                        self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+                        let index = self.module_variable(name, span);
+                        self.emit_at(Instruction::StoreModuleVar(index), span);
                     }
                 }
             }
@@ -327,12 +333,8 @@ impl Compiler<'_> {
                 self.compile_static_field_store_ast(name, span);
             }
             AssignTarget::ModuleVariable(name) => {
-                let line = self.line_for_span(span);
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    module_index = self.declare_module_variable(name, line, span);
-                }
-                self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+                let index = self.module_variable(name, span);
+                self.emit_at(Instruction::StoreModuleVar(index), span);
             }
         }
     }
@@ -340,6 +342,7 @@ impl Compiler<'_> {
     // ─── Field access ─────────────────────────────────────────────────
 
     /// Load an instance field: `_fieldName`
+    #[inline(never)]
     fn compile_field_load_ast(&mut self, name: &str, span: Span) {
         let field_index = self.resolve_field_index(name, span);
 
@@ -401,6 +404,7 @@ impl Compiler<'_> {
     }
 
     /// Load a static field: `__fieldName`
+    #[inline(never)]
     fn compile_static_field_load_ast(&mut self, name: &str, span: Span) {
         if self.get_enclosing_class().is_none() {
             self.error_at_span(
@@ -417,15 +421,11 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::LoadLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::LoadUpvalue(index as u8), span);
+                self.emit_at(Instruction::LoadUpvalue(index), span);
             }
             Variable::Module => {
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    let line = self.line_for_span(span);
-                    module_index = self.declare_module_variable(name, line, span);
-                }
-                self.emit_at(Instruction::LoadModuleVar(module_index as u16), span);
+                let index = self.module_variable(name, span);
+                self.emit_at(Instruction::LoadModuleVar(index), span);
             }
         }
     }
@@ -447,15 +447,11 @@ impl Compiler<'_> {
                 self.emit_at(Instruction::StoreLocal(slot.as_u8()), span);
             }
             Variable::Upvalue(index) => {
-                self.emit_at(Instruction::StoreUpvalue(index as u8), span);
+                self.emit_at(Instruction::StoreUpvalue(index), span);
             }
             Variable::Module => {
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    let line = self.line_for_span(span);
-                    module_index = self.declare_module_variable(name, line, span);
-                }
-                self.emit_at(Instruction::StoreModuleVar(module_index as u16), span);
+                let index = self.module_variable(name, span);
+                self.emit_at(Instruction::StoreModuleVar(index), span);
             }
         }
     }
@@ -490,34 +486,23 @@ impl Compiler<'_> {
 
     // ─── Dot call / subscript ─────────────────────────────────────────
 
-    fn compile_dot_call_ast(
+    /// Compile the arguments of a call, and return how many there are.
+    #[inline(never)]
+    fn compile_arguments_ast(
         &mut self,
-        receiver: &Expr,
-        method: &str,
         args: &Option<Vec<Expr>>,
         block_arg: &Option<Box<Expr>>,
-    ) {
-        self.compile_expr_ast(receiver);
-
-        let mut arg_count: u8 = 0;
-        if let Some(arg_list) = args {
-            for arg in arg_list {
-                self.compile_expr_ast(arg);
-                arg_count += 1;
-            }
+    ) -> u8 {
+        let mut count = 0;
+        for arg in args.iter().flatten().chain(block_arg.as_deref()) {
+            self.compile_expr_ast(arg);
+            count += 1;
         }
-        if let Some(block) = block_arg {
-            self.compile_expr_ast(block);
-            arg_count += 1;
-        }
-
-        let is_getter = args.is_none() && block_arg.is_none();
-        let span = receiver.span;
-        self.emit_call_ast(arg_count, method, is_getter, span);
+        count
     }
 
-    fn compile_subscript_ast(&mut self, receiver: &Expr, args: &[Expr]) {
-        self.compile_expr_ast(receiver);
+    #[inline(never)]
+    fn compile_subscript_ast(&mut self, args: &[Expr], span: Span) {
         for arg in args {
             self.compile_expr_ast(arg);
         }
@@ -530,11 +515,12 @@ impl Compiler<'_> {
             sig.push('_');
         }
         sig.push(']');
+        self.current_span = span;
         self.call_method(args.len(), &sig);
     }
 
-    fn compile_subscript_assign_ast(&mut self, receiver: &Expr, args: &[Expr], value: &Expr) {
-        self.compile_expr_ast(receiver);
+    #[inline(never)]
+    fn compile_subscript_assign_ast(&mut self, args: &[Expr], value: &Expr, span: Span) {
         for arg in args {
             self.compile_expr_ast(arg);
         }
@@ -548,10 +534,12 @@ impl Compiler<'_> {
             sig.push('_');
         }
         sig.push_str("]=(_)");
+        self.current_span = span;
         self.call_method(args.len() + 1, &sig);
     }
 
     /// Emit a method call instruction (mirrors `emit_call` in parser.rs).
+    #[inline(never)]
     fn emit_call_ast(&mut self, arg_count: u8, method_name: &str, is_getter: bool, span: Span) {
         let sig_type = if is_getter {
             MethodSignatureType::Getter
@@ -573,8 +561,11 @@ impl Compiler<'_> {
 
     // ─── String interpolation ─────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_interpolation_ast(&mut self, parts: &[InterpolationPart], span: Span) {
         // List.new()
+        let mut last = Span::point(span.start);
+        self.current_span = last;
         self.load_core_variable("List");
         self.call_method(0, "new()");
 
@@ -583,42 +574,52 @@ impl Compiler<'_> {
                 InterpolationPart::String(bytes) => {
                     let string_value = self.vm.new_string_from_bytes(bytes.clone());
                     let idx = self.make_constant(string_value);
-                    self.emit_at(Instruction::Constant(idx), span);
+                    self.emit_at(Instruction::Constant(idx), last);
                     self.call_method(1, "addCore_(_)");
                 }
                 InterpolationPart::Expr(expr) => {
                     self.compile_expr_ast(expr);
+                    last = expr.span;
+                    self.current_span = last;
                     self.call_method(1, "addCore_(_)");
                 }
             }
         }
 
+        self.current_span = span;
         self.call_method(0, "join()");
     }
 
     // ─── List / Map literals ──────────────────────────────────────────
 
-    fn compile_list_ast(&mut self, elements: &[Expr], _span: Span) {
+    #[inline(never)]
+    fn compile_list_ast(&mut self, elements: &[Expr], span: Span) {
+        self.current_span = Span::point(span.start);
         self.load_core_variable("List");
         self.call_method(0, "new()");
         for elem in elements {
             self.compile_expr_ast(elem);
+            self.current_span = elem.span;
             self.call_method(1, "addCore_(_)");
         }
     }
 
-    fn compile_map_ast(&mut self, entries: &[MapEntry], _span: Span) {
+    #[inline(never)]
+    fn compile_map_ast(&mut self, entries: &[MapEntry], span: Span) {
+        self.current_span = Span::point(span.start);
         self.load_core_variable("Map");
         self.call_method(0, "new()");
         for entry in entries {
             self.compile_expr_ast(&entry.key);
             self.compile_expr_ast(&entry.value);
+            self.current_span = entry.value.span;
             self.call_method(2, "addCore_(_,_)");
         }
     }
 
     // ─── Super ────────────────────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_super_ast(&mut self, call: &SuperExpr, span: Span) {
         let Some(class) = self.get_enclosing_class() else {
             self.error_at_span(span, "Cannot use 'super' outside of a method.");
@@ -627,7 +628,7 @@ impl Compiler<'_> {
 
         // Load 'this'
         let variable = self.resolve_nonmodule("this");
-        self.emit_variable_load(variable, span);
+        self.emit_variable_load(variable, Span::point(span.start));
 
         for child in call.children() {
             self.compile_expr_ast(child);
@@ -675,8 +676,8 @@ impl Compiler<'_> {
 
     // ─── Block / Closure ──────────────────────────────────────────────
 
+    #[inline(never)]
     fn compile_block_ast(&mut self, block: &BlockExpr, span: Span) {
-        let parent_in_function = self.in_function;
         self.push_scope();
         self.begin_scope();
 
@@ -707,38 +708,18 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        let captures: Vec<_> = (0..child_state.num_upvalues)
-            .map(|i| {
-                let is_local = child_state.upvalues[i].is_local;
-                let index = child_state.upvalues[i].index;
-                let stack_index = if is_local {
-                    LocalIndex(index).to_stack_slot(parent_in_function).0
-                } else {
-                    index
-                };
-                if is_local {
-                    UpvalueCapture::Local(stack_index as u8)
-                } else {
-                    UpvalueCapture::Upvalue(stack_index as u8)
-                }
-            })
-            .collect();
-
         // Merge child diagnostics back into parent
         self.diagnostics.extend(child_state.diagnostics);
 
         if child_state.had_error {
             self.had_error = true;
-            if self.first_error_line == 0 {
-                self.first_error_line = child_state.first_error_line;
-            }
         }
 
         self.emit_closure(
             child_state.code,
             String::from("<block>"),
             block.params.len(),
-            captures,
+            child_state.upvalues,
             span,
         );
     }
