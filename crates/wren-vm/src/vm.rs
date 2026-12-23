@@ -33,6 +33,9 @@ pub struct Config {
     pub max_heap_size: usize,
     /// The deepest that calls can be nested.
     pub max_call_depth: usize,
+    /// Measure with `clock` how long garbage collection takes, for
+    /// [`Vm::stats`].
+    pub time_collections: bool,
 }
 
 impl Default for Config {
@@ -45,8 +48,23 @@ impl Default for Config {
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
             max_call_depth: 10_000,
+            time_collections: false,
         }
     }
+}
+
+/// How a VM used memory so far.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stats {
+    /// The most memory that objects used, in bytes, including garbage.
+    pub peak_heap_size: usize,
+    /// How often garbage was collected.
+    pub collections: usize,
+    /// The time spent on that in seconds, if [`Config::time_collections`] is set.
+    pub total_pause: f64,
+    /// The time the slowest collection took in seconds, if
+    /// [`Config::time_collections`] is set.
+    pub longest_pause: f64,
 }
 
 /// The error is in [`Vm::error`].
@@ -143,6 +161,9 @@ impl Vm {
             growth: config.heap_growth_percent,
             max: config.max_heap_size,
         });
+        if config.time_collections {
+            heap.time_collections(config.clock);
+        }
 
         // These three refer to each other.
         let mut define = |name: &str| {
@@ -193,6 +214,11 @@ impl Vm {
         vm.inherit(object_metaclass, class);
         builtins::object::install_object_metaclass(&mut vm);
         vm
+    }
+
+    /// How this VM used memory so far.
+    pub fn stats(&self) -> Stats {
+        self.heap.stats()
     }
 
     /// Create a class and its metaclass.

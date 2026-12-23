@@ -1,0 +1,500 @@
+//! Random programs without fibers, maps and imports.
+//!
+//! An error ends a program, so most expressions have the type that is needed.
+//! The programs only loop over what is short, and keep their variables small, so
+//! that almost all of them end soon.
+
+use std::fmt::Write as _;
+
+/// Generates programs that all compile.
+pub struct Programs {
+    state: u64,
+    /// Whether this is in a function that may be assigned to `f`. It must not call
+    /// `f`, because that would never end.
+    in_function: bool,
+}
+
+const DECLARATIONS: &str = "
+class Shape {
+  construct new(size) {
+    _size = size
+    __made = (__made == null) ? 1 : __made + 1
+  }
+  construct named(name, size) {
+    _name = name
+    _size = size
+  }
+  size { _size }
+  size=(value) { _size = value }
+  name { _name }
+  describe() { \"%(_name) of %(_size)\" }
+  scaled(by) { Shape.new(_size * by) }
+  +(other) { Shape.new(_size + other.size) }
+  ==(other) { other is Shape && _size == other.size }
+  [index] { [_size, index] }
+  [index]=(value) { _size = [index, value] }
+  -  { Shape.new(-_size) }
+  each(f) { f.call(this) }
+  static made { __made }
+  static apply(f, x) { f.call(x) }
+}
+class Square is Shape {
+  construct new(side) {
+    super(side)
+    _side = side
+  }
+  size { _side * _side }
+  describe() { \"square %(super.describe()) and %(super.size)\" }
+  counter {
+    var count = 0
+    return Fn.new { count = count + _side }
+  }
+  toString { \"Square\" }
+}
+class Countdown is Sequence {
+  construct new(from) { _from = from }
+  iterate(i) { i == null ? _from : (i > 0 ? i - 1 : false) }
+  iteratorValue(i) { i * 10 }
+}
+var n = 1
+var m = 2.5
+var s = \"text\"
+var t = \"h\u{e9}llo w\u{f6}rld\"
+var l = [1, 2, 3]
+var k = [\"a\", \"b\"]
+var p = Shape.new(3)
+var q = Square.new(2)
+var f = Fn.new {|x| x }
+var x = null
+";
+
+impl Programs {
+    pub fn new(seed: u64) -> Self {
+        // Spreads small seeds.
+        Self {
+            state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            in_function: false,
+        }
+    }
+
+    /// A number below `bound` (xorshift64*).
+    fn below(&mut self, bound: usize) -> usize {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        let random = self.state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32;
+        random as usize % bound
+    }
+
+    fn pick(&mut self, choices: &[&'static str]) -> &'static str {
+        choices[self.below(choices.len())]
+    }
+
+    /// The parts of a program. It still compiles without some of those after the
+    /// first.
+    pub fn program(&mut self) -> Vec<String> {
+        let mut parts = vec![DECLARATIONS.to_string()];
+        for _ in 0..4 + self.below(12) {
+            parts.push(self.statement(2));
+        }
+        parts.push("System.print([n, m, s, t, l, k, p.size, q.size, x])\n".into());
+        parts
+    }
+
+    fn block(&mut self, depth: usize) -> String {
+        let mut block = String::from("{\n");
+        for _ in 0..=self.below(3) {
+            block += &self.statement(depth);
+        }
+        block + "}"
+    }
+
+    fn statement(&mut self, depth: usize) -> String {
+        let simple = depth == 0;
+        match self.below(if simple { 11 } else { 19 }) {
+            0..=2 => format!("System.print({})\n", self.any(3)),
+            3 => format!("{} = {}\n", self.pick(&["n", "m"]), self.number(2)),
+            4 => {
+                let (name, value) = (self.pick(&["s", "t"]), self.string(2));
+                format!(
+                    "{name} = {value}\nif ({name} is String && {name}.count > 99) {name} = \"a\"\n"
+                )
+            }
+            5 => {
+                let (name, value) = (self.pick(&["l", "k"]), self.list(2));
+                format!("{name} = {value}\nif ({name} is List && {name}.count > 30) {name} = [1]\n")
+            }
+            6 => format!("x = {}\n", self.any(2)),
+            7 => {
+                let list = self.pick(&["l", "k"]);
+                match self.below(9) {
+                    0 => format!("{list}.add({})\n", self.element()),
+                    1 => format!("{list}[{}] = {}\n", self.index(), self.element()),
+                    2 => format!(
+                        "System.print({list}.insert({}, {}))\n",
+                        self.index(),
+                        self.element()
+                    ),
+                    3 => format!("System.print({list}.removeAt({}))\n", self.index()),
+                    4 => format!("System.print({list}.remove({}))\n", self.element()),
+                    5 => format!("{list}.addAll([{}, {}])\n", self.element(), self.element()),
+                    6 => format!("{list}.swap({}, {})\n", self.index(), self.index()),
+                    7 => format!("{list}.sort {{|a, b| {} }}\n", self.boolean(1)),
+                    _ => format!("{list}.clear()\n"),
+                }
+            }
+            8 => format!("{}.size = {}\n", self.pick(&["p", "q"]), self.number(1)),
+            9 => format!("f = {}\n", self.function(2)),
+            10 => format!("p[{}] = {}\np = Shape.new(n)\n", self.any(1), self.any(1)),
+            11..=12 => format!(
+                "if ({}) {} else {}\n",
+                self.condition(),
+                self.block(depth - 1),
+                self.block(depth - 1)
+            ),
+            13..=14 => {
+                let sequence = self.short_sequence();
+                let jump = self.pick(&["break", "continue"]);
+                format!(
+                    "for (i in {sequence}) {{\nif ({}) {jump}\nx = i\n{}}}\n",
+                    self.condition(),
+                    self.statement(depth - 1)
+                )
+            }
+            15 => format!(
+                "{{\nvar i = 0\nwhile (i < 4) {{\ni = i + 1\nvar j = i\nif ({}) {}\n\
+                 f = Fn.new {{|y| j = j + i }}\n{}}}\n}}\n",
+                self.condition(),
+                self.pick(&["break", "continue"]),
+                self.statement(depth - 1)
+            ),
+            16 => format!(
+                "{{\nvar n = {}\nvar g = Fn.new {{\nn = n + 1\n{}return n\n}}\n\
+                 System.print([g.call(), g.call(), n])\n}}\n",
+                self.number(1),
+                self.statement(depth - 1)
+            ),
+            17 => {
+                let method = self.pick(&[
+                    "made",
+                    "apply(f, n)",
+                    "apply(f, s)",
+                    "apply(f, l)",
+                    "missing",
+                    "apply(f)",
+                    "made",
+                    "made",
+                    "name",
+                    "supertype",
+                    "toString",
+                ]);
+                format!("System.print(Shape.{method})\n")
+            }
+            _ => self.block(depth - 1) + "\n",
+        }
+    }
+
+    fn condition(&mut self) -> String {
+        if self.below(3) == 0 {
+            self.any(1)
+        } else {
+            self.boolean(2)
+        }
+    }
+
+    /// Something short to loop over.
+    fn short_sequence(&mut self) -> String {
+        match self.below(9) {
+            0 => format!("{}..{}", self.below(5), self.below(5)),
+            1 => format!("{}...{}", self.below(5), self.below(5)),
+            2 => "l.toList".into(),
+            3 => "s".into(),
+            4 => "Countdown.new(3)".into(),
+            5 => format!("l.toList.map {{|x| {} }}", self.any(1)),
+            6 => format!("(1..6).where {{|x| {} }}", self.boolean(1)),
+            7 => format!("(1..6).{}({})", self.pick(&["skip", "take"]), self.below(8)),
+            _ => format!("t.{}", self.pick(&["bytes", "codePoints"])),
+        }
+    }
+
+    fn index(&mut self) -> String {
+        if self.below(6) == 0 {
+            self.any(1)
+        } else {
+            self.pick(&["0", "1", "-1", "0", "1", "2", "-2", "3", "n"])
+                .into()
+        }
+    }
+
+    fn range(&mut self) -> String {
+        let operator = self.pick(&["..", "..."]);
+        format!("{}{operator}{}", self.index(), self.index())
+    }
+
+    fn any(&mut self, depth: usize) -> String {
+        match self.below(12) {
+            0..=2 => self.number(depth),
+            3..=4 => self.string(depth),
+            5 => self.boolean(depth),
+            6 => self.list(depth),
+            7 => format!("({})", self.range()),
+            8 => self
+                .pick(&["null", "x", "x", "p", "q", "Num", "Square"])
+                .into(),
+            9 => self.object(depth),
+            10 => format!("{}.call({})", self.function(depth), self.number(1)),
+            _ => {
+                let f = self.callee();
+                match self.below(6) {
+                    0 => "l[0]".into(),
+                    1 => "l[-1]".into(),
+                    2 => "k[1]".into(),
+                    3 => format!("{f}.call(1)"),
+                    4 => format!("{f}.call(s)"),
+                    _ => "f.arity".into(),
+                }
+            }
+        }
+    }
+
+    /// Something to put into a list. It is not a list, so that no list can contain
+    /// itself, which could not be printed.
+    fn element(&mut self) -> String {
+        match self.below(4) {
+            0..=1 => self
+                .pick(&["1", "2.5", "null", "true", "p", "Num", "1..2"])
+                .into(),
+            2 => format!("({}).abs", self.number(1)),
+            _ => format!("\"%({})\"", self.string(1)),
+        }
+    }
+
+    fn function(&mut self, depth: usize) -> String {
+        let depth = depth.saturating_sub(1);
+        let outer = std::mem::replace(&mut self.in_function, true);
+        let function = match self.below(4) {
+            0 => format!("Fn.new {{|y| n = {} }}", self.number(depth)),
+            1 => format!("Fn.new {{|y|\nx = y\nreturn {}\n}}", self.any(depth)),
+            _ => format!("Fn.new {{|y| {} }}", self.any(depth)),
+        };
+        self.in_function = outer;
+        function
+    }
+
+    /// A function that can be called from here.
+    fn callee(&self) -> &'static str {
+        if self.in_function {
+            "Fn.new {|z| z }"
+        } else {
+            "f"
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> String {
+        if depth == 0 {
+            return self.pick(&["p.size", "q.size", "q", "p.name"]).into();
+        }
+        let next = depth - 1;
+        match self.below(11) {
+            0 => format!("p.scaled({}).size", self.number(next)),
+            1 => format!("Shape.named({}, n).describe()", self.string(next)),
+            2 => "q.describe()".into(),
+            3 => format!("(p == {})", self.pick(&["p", "q", "n"])),
+            4 => format!("(p + {}).size", self.pick(&["p", "q", "n"])),
+            5 => format!("p[{}]", self.any(next)),
+            6 => "(-p).size".into(),
+            7 => format!("Shape.apply({}, {})", self.callee(), self.any(next)),
+            8 => format!(
+                "p.{}",
+                self.pick(&["toString", "type", "missing", "size()"])
+            ),
+            9 => "[q.counter.call(), q.counter.call()]".into(),
+            _ => format!(
+                "Countdown.new(3).{}",
+                self.pick(&["toList", "count", "isEmpty"])
+            ),
+        }
+    }
+
+    fn number(&mut self, depth: usize) -> String {
+        if self.below(60) == 0 {
+            return self.pick(&["null", "s", "l", "true", "p"]).into();
+        }
+        if depth == 0 || self.below(4) == 0 {
+            return self
+                .pick(&[
+                    "0",
+                    "1",
+                    "2",
+                    "3",
+                    "7",
+                    "-1",
+                    "0.1",
+                    "3.5",
+                    "-0",
+                    "255",
+                    "1e300",
+                    "1e-7",
+                    "4294967295",
+                    "4294967296",
+                    "123456789012345",
+                    "0x7f",
+                    "n",
+                    "n",
+                    "m",
+                    "m",
+                    "(0/0)",
+                    "(1/0)",
+                    "Num.pi",
+                    "Num.largest",
+                    "Num.smallest",
+                    "Num.maxSafeInteger",
+                ])
+                .into();
+        }
+        let next = depth - 1;
+        match self.below(12) {
+            0..=4 => {
+                let operator =
+                    self.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "+", "*"]);
+                let (left, right) = (self.number(next), self.number(next));
+                format!("({left} {operator} {right})")
+            }
+            5 => format!("{}({})", self.pick(&["-", "~"]), self.number(next)),
+            6..=7 => {
+                let getter = self.pick(&[
+                    "abs", "ceil", "floor", "round", "sign", "truncate", "fraction", "sqrt",
+                ]);
+                format!("({}).{getter}", self.number(next))
+            }
+            8 => {
+                let method = self.pick(&["min", "max"]);
+                format!("({}).{method}({})", self.number(next), self.number(next))
+            }
+            9 => {
+                let (value, from, to) = (self.number(next), self.number(0), self.number(0));
+                format!("({value}).clamp({from}, {to})")
+            }
+            10 => format!("({}).count", self.string(next)),
+            _ => format!("({}).count", self.list(next)),
+        }
+    }
+
+    fn string(&mut self, depth: usize) -> String {
+        if self.below(60) == 0 {
+            return self.pick(&["null", "n", "l", "true", "p"]).into();
+        }
+        if depth == 0 || self.below(4) == 0 {
+            return self
+                .pick(&[
+                    "\"\"",
+                    "\"a\"",
+                    "\"ab\"",
+                    "\" 12.5 \"",
+                    "\"\u{e9}\\0x\"",
+                    // No bytes that are never valid in UTF-8, because upstream
+                    // replaces them by uninitialized memory when it copies a range.
+                    "\"\\u20ac\"",
+                    "\"a,b,,c\"",
+                    "s",
+                    "s",
+                    "t",
+                    "t",
+                ])
+                .into();
+        }
+        let next = depth - 1;
+        match self.below(11) {
+            0..=1 => format!("({} + {})", self.string(next), self.string(next)),
+            2..=3 => {
+                let parts = (self.any(next), self.any(next));
+                format!("\"<%({}) and %({})>\"", parts.0, parts.1)
+            }
+            4 => format!("({}).toString", self.any(next)),
+            5 => format!("({})[{}]", self.string(next), self.index()),
+            6 => format!("({})[{}]", self.string(next), self.range()),
+            7 => format!("({} * {})", self.string(next), self.below(4)),
+            8 => {
+                let (text, from) = (self.string(next), self.string(0));
+                format!("({text}).replace({from}, {})", self.string(0))
+            }
+            9 => {
+                let method = self.pick(&["trim", "trimStart", "trimEnd"]);
+                format!("({}).{method}()", self.string(next))
+            }
+            _ => format!("({}).join({})", self.list(next), self.string(0)),
+        }
+    }
+
+    fn boolean(&mut self, depth: usize) -> String {
+        if depth == 0 {
+            return self.pick(&["true", "false", "n > 1", "x == null"]).into();
+        }
+        let next = depth - 1;
+        match self.below(9) {
+            0..=1 => {
+                let operator = self.pick(&["<", ">", "<=", ">="]);
+                format!("({} {operator} {})", self.number(next), self.number(next))
+            }
+            2..=3 => {
+                let operator = self.pick(&["==", "!="]);
+                format!("({} {operator} {})", self.any(next), self.any(next))
+            }
+            4 => format!("!({})", self.any(next)),
+            5 => {
+                let operator = self.pick(&["&&", "||"]);
+                format!("({} {operator} {})", self.any(next), self.any(next))
+            }
+            6 => {
+                let class = self.pick(&["Num", "String", "List", "Shape", "Object", "Sequence"]);
+                format!("(({}) is {class})", self.any(next))
+            }
+            7 => {
+                let method = self.pick(&["contains", "startsWith", "endsWith"]);
+                format!("({}).{method}({})", self.string(next), self.string(0))
+            }
+            _ => {
+                let getter = self.pick(&["isInteger", "isNan", "isInfinity"]);
+                format!("({}).{getter}", self.number(next))
+            }
+        }
+    }
+
+    fn list(&mut self, depth: usize) -> String {
+        if self.below(60) == 0 {
+            return self.pick(&["null", "n", "s", "true", "p"]).into();
+        }
+        if depth == 0 || self.below(4) == 0 {
+            return self
+                .pick(&["[]", "[1]", "l", "k", "[3, 1, 2]", "[null, \"b\", 1..2]"])
+                .into();
+        }
+        let next = depth - 1;
+        match self.below(11) {
+            0..=1 => {
+                let mut list = String::from("[");
+                for _ in 0..=self.below(4) {
+                    write!(list, "{}, ", self.any(next)).unwrap();
+                }
+                list + "]"
+            }
+            2 => format!("({} + {})", self.list(next), self.list(next)),
+            3 => format!("({} * {})", self.list(next), self.below(4)),
+            4 => format!("({})[{}]", self.list(next), self.range()),
+            5 => format!("List.filled({}, {})", self.below(6), self.any(next)),
+            6 => format!("({}).toList", self.short_sequence()),
+            7 => format!("({}).split({})", self.string(next), self.string(0)),
+            8 => format!("[3, n, m, 1].sort {{|a, b| {} }}", self.boolean(1)),
+            9 => format!(
+                "[({}).reduce {{|a, b| {} }}]",
+                self.short_sequence(),
+                self.any(next)
+            ),
+            _ => {
+                let method = self.pick(&["any", "all", "count"]);
+                let sequence = self.short_sequence();
+                format!("[({sequence}).{method} {{|y| {} }}]", self.any(next))
+            }
+        }
+    }
+}

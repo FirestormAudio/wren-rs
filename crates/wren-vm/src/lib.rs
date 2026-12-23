@@ -26,5 +26,5 @@ mod value;
 mod vm;
 
 pub use error::{Error, RuntimeError, StackFrame};
-pub use vm::{Config, Vm, WriteFn};
+pub use vm::{Config, Stats, Vm, WriteFn};
 pub use wren_compiler::CompileError;

@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use crate::value::{Id, Kind, Value};
-use crate::vm::{FunctionId, Primitive};
+use crate::vm::{FunctionId, Primitive, Stats};
 
 /// Marker type for instances, which are stored as plain words.
 pub(crate) enum Instance {}
@@ -210,6 +210,10 @@ impl<T: Default + Extra> Arena<T> {
             }
             self.first_free += 1;
         }
+        assert!(
+            self.chunks.len() < u32::MAX as usize / CHUNK,
+            "too many objects"
+        );
         self.chunks.push(boxed_array(T::default));
         #[cfg(debug_assertions)]
         self.generations.push([0; CHUNK]);
@@ -237,11 +241,15 @@ impl<T: Default + Extra> Arena<T> {
                 let mut dead = bits.used[word] & !bits.marked[word];
                 bits.used[word] = bits.marked[word];
                 bits.marked[word] = 0;
+                freed += dead.count_ones() as usize * size_of::<T>();
+                if !core::mem::needs_drop::<T>() && cfg!(not(debug_assertions)) {
+                    continue;
+                }
                 while dead != 0 {
                     let slot = (word * 64 + dead.trailing_zeros() as usize) % CHUNK;
                     dead &= dead - 1;
                     let object = core::mem::take(&mut self.chunks[chunk][slot]);
-                    freed += size_of::<T>() + object.extra();
+                    freed += object.extra();
                     #[cfg(debug_assertions)]
                     {
                         let generation = &mut self.generations[chunk][slot];
@@ -268,58 +276,73 @@ fn boxed_array<T, const N: usize>(mut new: impl FnMut() -> T) -> Box<[T; N]> {
 const WORDS: usize = 4096;
 /// An instance has at most 255 fields and a header.
 const MAX_STRIDE: usize = 256;
+/// The words of a chunk are divided in groups, with a bit for each word.
+const GROUPS: usize = WORDS / 64;
+
+/// Which words of a chunk are headers of instances that are in use, or marked.
+#[derive(Clone, Copy)]
+struct InstanceBits {
+    used: [u64; GROUPS],
+    marked: [u64; GROUPS],
+}
+
+/// Free slots for instances of one size.
+#[derive(Clone, Copy)]
+struct FreeSlots {
+    /// The free slots in the current group. They already count as used.
+    bits: u64,
+    /// The index of the first word of the current group.
+    base: u32,
+    /// The next chunk with free slots.
+    next: u32,
+}
+
+impl FreeSlots {
+    const NONE: Self = Self {
+        bits: 0,
+        base: WORDS as u32 - 64,
+        next: NO_CHUNK,
+    };
+}
+
+/// The end of a list of chunks.
+const NO_CHUNK: u32 = u32::MAX;
 
 /// Stores instances as a header followed by their fields. Each chunk is for
 /// instances of one size, and an instance is identified by the index of its
 /// header among all words.
+///
+/// The header is the index of the class. In debug builds, the generation of the
+/// class is in the upper half.
 struct Instances {
     chunks: Vec<Box<[u64; WORDS]>>,
+    bits: Vec<InstanceBits>,
     /// The size of the instances in each chunk, in words.
     strides: Vec<u16>,
-    /// The first free slot per stride. Its header refers to the next one.
-    free: [u32; MAX_STRIDE + 1],
+    /// For each chunk, the next one in the same list.
+    next: Vec<u32>,
+    /// Indexed by the size of the instances in words.
+    free: [FreeSlots; MAX_STRIDE + 1],
+    /// The first chunk without instances. It can be used for any size.
+    empty: u32,
+    #[cfg(debug_assertions)]
+    generations: Vec<Box<[u16; WORDS]>>,
 }
 
-/// The end of a list of free slots.
-const NO_SLOT: u32 = u32::MAX;
-
-/// The first word of an instance: the index of its class in the lower half, or
-/// of the next free slot. Then come these flags, and in debug builds the
-/// generation of the slot and that of the class.
-#[derive(Clone, Copy)]
-struct Header(u64);
-
-impl Header {
-    const USED: u64 = 1 << 32;
-    const MARKED: u64 = 1 << 33;
-
+fn instance_header(class: Id<Class>) -> u64 {
     #[cfg(debug_assertions)]
-    fn generation(self) -> u16 {
-        (self.0 >> 34) as u16 & crate::value::GENERATION_MASK
-    }
+    return u64::from(class.generation) << 32 | u64::from(class.index);
+    #[cfg(not(debug_assertions))]
+    u64::from(class.index)
+}
 
-    fn free(next: u32, #[cfg(debug_assertions)] generation: u16) -> Self {
+#[inline(always)]
+fn class_in_header(header: u64) -> Id<Class> {
+    Id {
+        index: header as u32,
         #[cfg(debug_assertions)]
-        return Self(u64::from(next) | u64::from(generation) << 34);
-        #[cfg(not(debug_assertions))]
-        Self(u64::from(next))
-    }
-
-    fn with_class(self, class: Id<Class>) -> Self {
-        let header = self.0 & !u64::from(u32::MAX) | Self::USED | u64::from(class.index);
-        #[cfg(debug_assertions)]
-        let header = header | u64::from(class.generation) << 46;
-        Self(header)
-    }
-
-    #[inline(always)]
-    fn class(self) -> Id<Class> {
-        Id {
-            index: self.0 as u32,
-            #[cfg(debug_assertions)]
-            generation: (self.0 >> 46) as u16 & crate::value::GENERATION_MASK,
-            object: PhantomData,
-        }
+        generation: (header >> 32) as u16,
+        object: PhantomData,
     }
 }
 
@@ -327,8 +350,13 @@ impl Instances {
     const fn new() -> Self {
         Self {
             chunks: Vec::new(),
+            bits: Vec::new(),
             strides: Vec::new(),
-            free: [NO_SLOT; MAX_STRIDE + 1],
+            next: Vec::new(),
+            free: [FreeSlots::NONE; MAX_STRIDE + 1],
+            empty: NO_CHUNK,
+            #[cfg(debug_assertions)]
+            generations: Vec::new(),
         }
     }
 
@@ -342,9 +370,9 @@ impl Instances {
         #[cfg(debug_assertions)]
         {
             let (chunk, word) = Self::split(id.index as usize);
-            let header = Header(self.chunks[chunk][word]);
             assert!(
-                header.0 & Header::USED != 0 && header.generation() == id.generation,
+                self.bits[chunk].used[word / 64] & 1 << (word % 64) != 0
+                    && self.generations[chunk][word] == id.generation,
                 "used after it was collected"
             );
         }
@@ -352,10 +380,10 @@ impl Instances {
     }
 
     #[inline(always)]
-    fn header(&self, id: Id<Instance>) -> Header {
+    fn class(&self, id: Id<Instance>) -> Id<Class> {
         self.check(id);
         let (chunk, word) = Self::split(id.index as usize);
-        Header(self.chunks[chunk][word])
+        class_in_header(self.chunks[chunk][word])
     }
 
     #[inline(always)]
@@ -375,82 +403,122 @@ impl Instances {
     #[inline]
     fn insert(&mut self, class: Id<Class>, num_fields: u8) -> Id<Instance> {
         let stride = usize::from(num_fields) + 1;
-        if self.free[stride] == NO_SLOT {
-            self.grow(stride);
+        if self.free[stride].bits == 0 {
+            self.find_free(stride);
         }
-        let index = self.free[stride];
+        let free = &mut self.free[stride];
+        let index = free.base + free.bits.trailing_zeros();
+        free.bits &= free.bits - 1;
         let (chunk, word) = Self::split(index as usize);
         let slot = &mut self.chunks[chunk][word..word + stride];
-        let free = Header(slot[0]);
-        self.free[stride] = free.0 as u32;
-        slot[0] = free.with_class(class).0;
+        slot[0] = instance_header(class);
         slot[1..].fill(Value::NULL.to_bits());
         Id {
             index,
             #[cfg(debug_assertions)]
-            generation: free.generation(),
+            generation: self.generations[chunk][word],
             object: PhantomData,
         }
     }
 
-    #[cold]
-    fn grow(&mut self, stride: usize) {
-        let base = self.chunks.len() * WORDS;
-        let mut chunk: Box<[u64; WORDS]> = boxed_array(|| 0);
-        let last = WORDS / stride - 1;
-        for slot in 0..=last {
-            let next = if slot == last {
-                self.free[stride]
-            } else {
-                (base + (slot + 1) * stride) as u32
-            };
-            chunk[slot * stride] = Header::free(
-                next,
-                #[cfg(debug_assertions)]
-                0,
-            )
-            .0;
+    /// Go to the next group with free slots of this size.
+    #[inline(never)]
+    fn find_free(&mut self, stride: usize) {
+        let slots = WORDS / stride;
+        let mut free = self.free[stride];
+        while free.bits == 0 {
+            let (mut chunk, word) = Self::split(free.base as usize);
+            let mut group = word / 64 + 1;
+            if group == GROUPS {
+                if free.next == NO_CHUNK {
+                    free.next = self.empty_chunk(stride);
+                }
+                chunk = free.next as usize;
+                free.next = self.next[chunk];
+                group = 0;
+            }
+            let start = group * 64;
+            let mut slot = start.div_ceil(stride);
+            while slot < slots && slot * stride < start + 64 {
+                free.bits |= 1 << (slot * stride - start);
+                slot += 1;
+            }
+            let used = &mut self.bits[chunk].used[group];
+            free.bits &= !*used;
+            *used |= free.bits;
+            free.base = (chunk * WORDS + start) as u32;
         }
-        self.free[stride] = base as u32;
-        self.chunks.push(chunk);
+        self.free[stride] = free;
+    }
+
+    /// A chunk for instances of this size. It is not in any list.
+    fn empty_chunk(&mut self, stride: usize) -> u32 {
+        if self.empty != NO_CHUNK {
+            let chunk = self.empty as usize;
+            self.empty = core::mem::replace(&mut self.next[chunk], NO_CHUNK);
+            self.strides[chunk] = stride as u16;
+            return chunk as u32;
+        }
+        let chunk = self.chunks.len();
+        assert!(chunk < u32::MAX as usize / WORDS, "too many objects");
+        self.chunks.push(boxed_array(|| 0));
+        self.bits.push(InstanceBits {
+            used: [0; GROUPS],
+            marked: [0; GROUPS],
+        });
         self.strides.push(stride as u16);
+        self.next.push(NO_CHUNK);
+        #[cfg(debug_assertions)]
+        self.generations.push(boxed_array(|| 0));
+        chunk as u32
     }
 
     #[inline]
     fn mark(&mut self, id: Id<Instance>) -> bool {
         self.check(id);
         let (chunk, word) = Self::split(id.index as usize);
-        let header = &mut self.chunks[chunk][word];
-        let new = *header & Header::MARKED == 0;
-        *header |= Header::MARKED;
+        let group = &mut self.bits[chunk].marked[word / 64];
+        let bit = 1 << (word % 64);
+        let new = *group & bit == 0;
+        *group |= bit;
         new
     }
 
     fn sweep(&mut self) -> usize {
-        let mut freed = 0;
-        self.free = [NO_SLOT; MAX_STRIDE + 1];
-        // Backwards, so that the lists of free slots go forwards.
-        for (index, chunk) in self.chunks.iter_mut().enumerate().rev() {
-            let stride = usize::from(self.strides[index]);
-            for slot in (0..WORDS / stride).rev() {
-                let word = slot * stride;
-                let header = Header(chunk[word]);
-                if header.0 & Header::MARKED != 0 {
-                    chunk[word] &= !Header::MARKED;
-                    continue;
-                }
-                let used = header.0 & Header::USED != 0;
-                freed += if used { stride * 8 } else { 0 };
-                chunk[word] = Header::free(
-                    self.free[stride],
-                    #[cfg(debug_assertions)]
-                    {
-                        (header.generation() + u16::from(used)) & crate::value::GENERATION_MASK
-                    },
-                )
-                .0;
-                self.free[stride] = (index * WORDS + word) as u32;
+        for free in &mut self.free {
+            let (chunk, word) = Self::split(free.base as usize);
+            if free.bits != 0 {
+                self.bits[chunk].used[word / 64] &= !free.bits;
             }
+            *free = FreeSlots::NONE;
+        }
+        self.empty = NO_CHUNK;
+        let mut freed = 0;
+        // Backwards, so that the lists go forwards.
+        for (chunk, bits) in self.bits.iter_mut().enumerate().rev() {
+            let stride = usize::from(self.strides[chunk]);
+            let (mut dead, mut live) = (0, 0);
+            for group in 0..GROUPS {
+                let unmarked = bits.used[group] & !bits.marked[group];
+                dead += unmarked.count_ones() as usize;
+                live += bits.marked[group].count_ones() as usize;
+                bits.used[group] = bits.marked[group];
+                bits.marked[group] = 0;
+                #[cfg(debug_assertions)]
+                for bit in (0..64).filter(|bit| unmarked & 1 << bit != 0) {
+                    let generation = &mut self.generations[chunk][group * 64 + bit];
+                    *generation = (*generation + 1) & crate::value::GENERATION_MASK;
+                }
+            }
+            freed += dead * stride * size_of::<u64>();
+            let list = if live == 0 {
+                &mut self.empty
+            } else if live < WORDS / stride {
+                &mut self.free[stride].next
+            } else {
+                continue;
+            };
+            self.next[chunk] = core::mem::replace(list, chunk as u32);
         }
         freed
     }
@@ -482,9 +550,16 @@ pub(crate) struct Heap {
     gray: Vec<Value>,
     /// Bytes in use by objects.
     size: usize,
+    /// The largest that `size` was before it last shrank.
+    peak: usize,
     /// The size at which to collect next.
     threshold: usize,
     limits: Limits,
+    collections: usize,
+    /// Returns the time in seconds. Collections are only timed if it is there.
+    clock: Option<fn() -> f64>,
+    total_pause: f64,
+    longest_pause: f64,
 }
 
 /// Accessors for the objects of a type.
@@ -524,8 +599,13 @@ impl Heap {
             classes: Arena::new(),
             gray: Vec::new(),
             size: 0,
+            peak: 0,
             threshold: limits.initial.min(limits.max),
             limits,
+            collections: 0,
+            clock: None,
+            total_pause: 0.0,
+            longest_pause: 0.0,
         }
     }
 
@@ -555,7 +635,7 @@ impl Heap {
 
     #[inline(always)]
     pub(crate) fn instance_class(&self, id: Id<Instance>) -> Id<Class> {
-        self.instances.header(id).class()
+        self.instances.class(id)
     }
 
     /// `field` must be less than the number of fields.
@@ -581,12 +661,29 @@ impl Heap {
 
     /// Report that an object changed how much memory it uses.
     pub(crate) fn resized(&mut self, before: usize, after: usize) {
+        if after < before {
+            self.peak = self.peak.max(self.size);
+        }
         self.size = (self.size + after).saturating_sub(before);
     }
 
     /// Bytes in use by objects, including those that can be collected.
     pub(crate) fn size(&self) -> usize {
         self.size
+    }
+
+    /// Time collections with a function that returns the time in seconds.
+    pub(crate) fn time_collections(&mut self, clock: fn() -> f64) {
+        self.clock = Some(clock);
+    }
+
+    pub(crate) fn stats(&self) -> Stats {
+        Stats {
+            peak_heap_size: self.peak.max(self.size),
+            collections: self.collections,
+            total_pause: self.total_pause,
+            longest_pause: self.longest_pause,
+        }
     }
 
     #[inline(always)]
@@ -602,10 +699,16 @@ impl Heap {
     /// Collect garbage. `mark_roots` has to call [`Heap::mark`] with everything
     /// that is in use.
     pub(crate) fn collect(&mut self, mark_roots: impl FnOnce(&mut Self)) {
+        let start = self.clock.map(|clock| clock());
+        self.peak = self.peak.max(self.size);
+        self.collections += 1;
         mark_roots(self);
+        // Taken out, so that marking can change the rest of the heap.
+        let chunks = core::mem::take(&mut self.instances.chunks);
         while let Some(value) = self.gray.pop() {
-            self.trace(value);
+            self.trace(value, &chunks);
         }
+        self.instances.chunks = chunks;
         let freed = self.instances.sweep()
             + self.strings.sweep()
             + self.lists.sweep()
@@ -614,15 +717,28 @@ impl Heap {
             + self.upvalues.sweep()
             + self.classes.sweep();
         self.size = self.size.saturating_sub(freed);
-        let growth = self.size / 100 * self.limits.growth;
-        self.threshold = (self.size + growth)
+        let growth = (self.size / 100).saturating_mul(self.limits.growth);
+        self.threshold = self
+            .size
+            .saturating_add(growth)
             .max(self.limits.min)
             .min(self.limits.max);
+        if let (Some(clock), Some(start)) = (self.clock, start) {
+            let pause = clock() - start;
+            self.total_pause += pause;
+            self.longest_pause = self.longest_pause.max(pause);
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn mark(&mut self, value: Value) {
-        let Some(kind) = value.kind() else { return };
+        if let Some(kind) = value.kind() {
+            self.mark_object(value, kind);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_object(&mut self, value: Value, kind: Kind) {
         macro_rules! mark {
             ($arena:ident) => {
                 value.as_object().is_some_and(|id| self.$arena.mark(id))
@@ -651,39 +767,52 @@ impl Heap {
         }
     }
 
-    fn trace(&mut self, value: Value) {
+    /// Mark what an object refers to. `instances` are the chunks of instances.
+    fn trace(&mut self, value: Value, instances: &[Box<[u64; WORDS]>]) {
         if let Some(id) = value.as_object::<Instance>() {
-            self.mark(self.instance_class(id).into());
-            let (chunk, _) = Instances::split(id.index as usize);
-            for field in 1..self.instances.strides[chunk] {
-                self.mark(self.field(id, (field - 1) as u8));
+            let (chunk, word) = Instances::split(id.index as usize);
+            let stride = usize::from(self.instances.strides[chunk]);
+            let slot = &instances[chunk][word..word + stride];
+            self.mark(class_in_header(slot[0]).into());
+            // Backwards, so that the first field is traced next. Programs often
+            // create objects in that order, which makes them neighbors in memory.
+            for &field in slot[1..].iter().rev() {
+                self.mark(Value::from_bits(field));
             }
         } else if let Some(id) = value.as_object::<List>() {
-            for index in 0..self.list(id).items.len() {
-                self.mark(self.list(id).items[index]);
+            // Moves the array out of the list and back, not its items.
+            let items = core::mem::take(&mut self.list_mut(id).items);
+            for &item in &items {
+                self.mark(item);
             }
+            self.list_mut(id).items = items;
         } else if let Some(id) = value.as_object::<Closure>() {
-            for index in 0..self.closure(id).upvalues.len() {
-                self.mark_upvalue(self.closure(id).upvalues[index]);
+            let upvalues = core::mem::take(&mut self.closure_mut(id).upvalues);
+            for &upvalue in &upvalues {
+                self.mark_upvalue(upvalue);
             }
+            self.closure_mut(id).upvalues = upvalues;
         } else if let Some(id) = value.as_object::<Class>() {
-            let class = self.class(id);
-            let (name, attributes) = (class.name, class.attributes);
-            let (superclass, metaclass) = (class.superclass, class.metaclass);
-            self.mark(name);
-            self.mark(attributes);
-            for class in [superclass, metaclass].into_iter().flatten() {
+            let class = core::mem::take(self.class_mut(id));
+            self.mark(class.name);
+            self.mark(class.attributes);
+            for class in [class.superclass, class.metaclass].into_iter().flatten() {
                 self.mark(class.into());
             }
-            for index in 0..self.class(id).methods.len() {
-                if let Method::Block(closure, _) = self.class(id).methods[index] {
+            for method in &class.methods {
+                if let Method::Block(closure, _) = *method {
                     self.mark(closure.into());
                 }
             }
+            *self.class_mut(id) = class;
         }
     }
 }
 
+#[cfg(test)]
+mod measure;
+#[cfg(test)]
+mod model;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +871,42 @@ mod tests {
         }
         assert_eq!(heap.strings.chunks.len(), 4);
         assert_eq!(heap.instances.chunks.len(), 2);
+    }
+
+    #[test]
+    fn freed_memory_is_reused_for_instances_of_any_size() {
+        let mut heap = heap();
+        let class = heap.new_class(Class::default());
+        for size in 0..=255 {
+            for _ in 0..200 {
+                let instance = heap.new_instance(class, size);
+                assert!((0..size).all(|field| heap.field(instance, field) == Value::NULL));
+            }
+            heap.collect(|heap| heap.mark(class.into()));
+        }
+        // Enough for 200 instances of the largest size.
+        assert_eq!(heap.instances.chunks.len(), 13);
+    }
+
+    #[test]
+    fn statistics_cover_all_collections() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static SECONDS: AtomicU32 = AtomicU32::new(0);
+
+        let mut heap = heap();
+        heap.string(&[0; 1000]);
+        let peak = heap.size();
+        heap.collect(|_| ());
+        heap.time_collections(|| f64::from(SECONDS.load(Ordering::Relaxed)));
+        for pause in [3, 5, 1] {
+            heap.collect(|_| {
+                SECONDS.fetch_add(pause, Ordering::Relaxed);
+            });
+        }
+        let stats = heap.stats();
+        assert_eq!(stats.peak_heap_size, peak);
+        assert_eq!(stats.collections, 4);
+        assert_eq!((stats.total_pause, stats.longest_pause), (9.0, 5.0));
     }
 
     #[test]
