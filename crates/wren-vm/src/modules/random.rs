@@ -104,12 +104,23 @@ fn generator(vm: &mut Vm, this: Value) -> Result<RefMut<'_, Well512>, Raised> {
     Ok(cell.borrow_mut())
 }
 
+/// A random number of the system, or 0 if there is none.
+fn system_random() -> u64 {
+    #[cfg(feature = "std")]
+    return std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);
+    #[cfg(not(feature = "std"))]
+    0
+}
+
 /// Always gives another sequence, even if the clock stands still.
 fn seed_from_clock(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
     const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
     vm.random_seeds += 1;
-    let time = (vm.config.clock)().to_bits();
-    let mut seed = time ^ vm.random_seeds.wrapping_mul(0xd134_2543_de82_ef95);
+    let start = vm.config.random_seed.unwrap_or_else(|| {
+        let time = (vm.config.clock)().to_bits();
+        time ^ *vm.system_seed.get_or_insert_with(system_random)
+    });
+    let mut seed = start ^ vm.random_seeds.wrapping_mul(0xd134_2543_de82_ef95);
     // The generator SplitMix64.
     let state = core::array::from_fn(|_| {
         seed = seed.wrapping_add(STEP);

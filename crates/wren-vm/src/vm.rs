@@ -108,6 +108,13 @@ pub struct Config {
     /// ARM. It is half as much again if panics unwind, and six times as much without
     /// optimization. A pair of parentheses counts as 7, and a function as up to 25.
     pub max_code_nesting: usize,
+    /// Where `Random.new()` of the module `random` starts. With the same number, a new
+    /// VM always gives the same sequences. With `None` they depend on `clock`, and also
+    /// on random numbers of the system if this crate has the feature `std`. Without
+    /// both, every VM gives the same sequences, so set this on a device without a clock:
+    /// for example to the noise of an analog input.
+    #[cfg(feature = "random")]
+    pub random_seed: Option<u64>,
     /// Measure with `clock` how long garbage collection takes, for
     /// [`Vm::stats`].
     pub time_collections: bool,
@@ -127,6 +134,8 @@ impl Default for Config {
             min_heap_size: 1 << 20,
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
+            #[cfg(feature = "random")]
+            random_seed: None,
             max_call_depth: 1_000_000,
             max_nested_calls: 20,
             max_code_nesting: 2000,
@@ -237,6 +246,9 @@ pub struct Vm {
     pub(crate) host: Box<Host>,
     /// The module that was imported last, as an index in [`Program::modules`].
     pub(crate) last_module: usize,
+    /// A random number of the system, if there is one, and once it is needed.
+    #[cfg(feature = "random")]
+    pub(crate) system_seed: Option<u64>,
     /// How many random number generators got a seed from the VM.
     #[cfg(feature = "random")]
     pub(crate) random_seeds: u64,
@@ -348,6 +360,8 @@ impl Vm {
             messages,
             host,
             last_module: 0,
+            #[cfg(feature = "random")]
+            system_seed: None,
             #[cfg(feature = "random")]
             random_seeds: 0,
         };
