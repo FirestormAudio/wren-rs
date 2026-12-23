@@ -298,17 +298,14 @@ unsafe extern "C" fn load_module_complete(
 
 // ── Compile-module trampoline ──────────────────────────────────────────
 
-/// C callback that replaces the C compiler for imported modules.
-///
-/// Called by `compileInModule()` when `vm->compileModuleFn` is set.
-/// Receives the VM, the already-created C module (with core vars imported),
-/// and the module source text. Compiles the source through the Rust
-/// `Compiler::compile()` pipeline, serializes the bytecode, constructs the
-/// `ObjFn` tree via the shim layer, and returns the root `ObjFn*`.
-unsafe extern "C" fn compile_module_trampoline(
+/// Implements `wrenCompile` with the Rust compiler. The VM calls this for
+/// imported modules and for the "meta" module.
+unsafe extern "C" fn compile_trampoline(
     vm: *mut ffi::WrenVM,
     c_module: *mut ffi::ObjModule,
     source: *const c_char,
+    is_expression: bool,
+    print_errors: bool,
 ) -> *mut ffi::ObjFn {
     // Recover the source string.
     let source_str = if source.is_null() {
@@ -320,24 +317,31 @@ unsafe extern "C" fn compile_module_trampoline(
         }
     };
 
-    match unsafe { compile_source(vm, c_module, source_str) } {
+    match unsafe { compile_source(vm, c_module, source_str, is_expression) } {
         Ok(c_fn) => c_fn,
         Err(e) => {
-            log::error!("Could not compile imported module: {e}");
+            if print_errors {
+                log::error!("{e}");
+            }
             std::ptr::null_mut()
         }
     }
 }
 
-/// Compile `source` as the top-level code of `c_module`. The result is not
-/// rooted.
+/// Compile `source`, which is either the top-level code of `c_module` or an
+/// expression to evaluate in it. The result is not rooted.
 unsafe fn compile_source(
     vm: *mut ffi::WrenVM,
     c_module: *mut ffi::ObjModule,
     source: &str,
+    is_expression: bool,
 ) -> Result<*mut ffi::ObjFn> {
     let ctx = unsafe { CBackendContext::new(vm, c_module) };
-    let unit = Compiler::compile(&ctx, source)?;
+    let unit = if is_expression {
+        Compiler::compile_expression(&ctx, source)?
+    } else {
+        Compiler::compile(&ctx, source)?
+    };
 
     #[cfg(feature = "debug")]
     debug::register_class_fields(unit.debug_classes);
@@ -739,7 +743,8 @@ impl CWrenVm {
 
             // Install the Rust compile callback BEFORE wrenNewVM because the
             // core module is compiled inside wrenNewVM → wrenInitializeCore.
-            ffi::shimSetCompileModuleFn(Some(compile_module_trampoline));
+            static SET_COMPILER: std::sync::Once = std::sync::Once::new();
+            SET_COMPILER.call_once(|| ffi::shimSetCompileFn(Some(compile_trampoline)));
 
             let vm = ffi::wrenNewVM(&raw mut config);
             assert!(!vm.is_null(), "wrenNewVM returned null");
@@ -779,7 +784,7 @@ impl CWrenVm {
         }
 
         // 2. Compile with the Rust frontend.
-        let c_fn = unsafe { compile_source(self.vm, c_module, source)? };
+        let c_fn = unsafe { compile_source(self.vm, c_module, source, false)? };
 
         // 3. Execute on the C VM.
         match unsafe { ffi::shimRunClosure(self.vm, c_fn) } {

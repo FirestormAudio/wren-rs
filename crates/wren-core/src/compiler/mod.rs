@@ -20,7 +20,8 @@ mod tests;
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use wren_syntax::ast::Diagnostic;
+use wren_syntax::ast::{Diagnostic, Severity};
+use wren_syntax::parser::{parse, parse_expression};
 use wren_syntax::span::Span;
 
 use crate::error::{WrenError, WrenResult};
@@ -284,45 +285,23 @@ impl<'src> Compiler<'src> {
         None
     }
 
-    /// Compile source code
+    /// Compile the source code of a module.
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> WrenResult<CompiledUnit> {
-        use wren_syntax::parser::parse;
-
-        log::debug!("Starting compile, source length = {} bytes", source.len());
-
-        // Phase 1: parse source → AST
-        let parse_result = parse(source);
-
-        let has_parse_errors = parse_result
+        let parsed = parse(source);
+        // Warnings alone don't stop the compilation.
+        if parsed
             .diagnostics
             .iter()
-            .any(|d| d.severity == wren_syntax::ast::Severity::Error);
-
-        if has_parse_errors {
-            let module_name = vm
-                .current_module_name()
-                .unwrap_or_else(|| String::from("main"));
-            return Err(WrenError::Compile {
-                diagnostics: parse_result.diagnostics,
-                source: String::from(source),
-                module: module_name,
-            });
+            .any(|d| d.severity == Severity::Error)
+        {
+            return Err(compile_error(vm, source, parsed.diagnostics));
         }
 
-        // Phase 2: AST → bytecode
         let mut compiler = Compiler::new(vm, source);
-
-        let success = compiler.compile_module_ast(&parse_result.module);
-
-        // Register module variables with VM
-        let vm_count = vm.module_variable_count();
-        for var in &compiler.module_variables {
-            vm.define_module_variable(&var.name);
-        }
-        vm.init_module_variables(vm_count + compiler.module_variables.len());
+        compiler.compile_module_ast(&parsed.module);
 
         // Use usize::MAX as a sentinel span for synthetic trailer instructions so
         // that the debug-hook line table maps them to 0 (skipped by the hook),
@@ -330,29 +309,58 @@ impl<'src> Compiler<'src> {
         compiler.emit_at(Instruction::EndModule, Span::point(usize::MAX));
         compiler.emit_at(Instruction::Null, Span::point(usize::MAX));
         compiler.emit_at(Instruction::Return, Span::point(usize::MAX));
+        compiler.finish(parsed.diagnostics)
+    }
 
-        if !success || compiler.had_error {
-            // Merge parse diagnostics with codegen diagnostics
-            let mut all_diagnostics = parse_result.diagnostics;
-            all_diagnostics.extend(compiler.diagnostics);
+    /// Compile a single expression to a function that returns its value.
+    pub fn compile_expression(
+        vm: &'src dyn CompilationContext,
+        source: &'src str,
+    ) -> WrenResult<CompiledUnit> {
+        let expr = parse_expression(source).map_err(|d| compile_error(vm, source, d))?;
 
-            let module_name = vm
-                .current_module_name()
-                .unwrap_or_else(|| String::from("main"));
-            Err(WrenError::Compile {
-                diagnostics: all_diagnostics,
-                source: String::from(source),
-                module: module_name,
-            })
-        } else {
-            #[cfg(feature = "debug")]
-            compiler.code.close_locals();
-            Ok(CompiledUnit {
-                function: compiler
-                    .code
-                    .into_function(String::from("(script)"), 0, Vec::new()),
-                debug_classes: compiler.debug_classes,
-            })
+        let mut compiler = Compiler::new(vm, source);
+        compiler.compile_expr_ast(&expr);
+        compiler.emit_at(Instruction::Return, expr.span);
+        compiler.finish(Vec::new())
+    }
+
+    /// Finish the top-level code.
+    fn finish(mut self, mut diagnostics: Vec<Diagnostic>) -> WrenResult<CompiledUnit> {
+        self.check_undefined_variables();
+
+        // Register module variables with VM
+        let vm_count = self.vm.module_variable_count();
+        for var in &self.module_variables {
+            self.vm.define_module_variable(&var.name);
         }
+        self.vm
+            .init_module_variables(vm_count + self.module_variables.len());
+
+        if self.had_error {
+            diagnostics.extend(self.diagnostics);
+            return Err(compile_error(self.vm, self.source, diagnostics));
+        }
+
+        #[cfg(feature = "debug")]
+        self.code.close_locals();
+        Ok(CompiledUnit {
+            function: self
+                .code
+                .into_function(String::from("(script)"), 0, Vec::new()),
+            debug_classes: self.debug_classes,
+        })
+    }
+}
+
+fn compile_error(
+    vm: &dyn CompilationContext,
+    source: &str,
+    diagnostics: Vec<Diagnostic>,
+) -> WrenError {
+    WrenError::Compile {
+        diagnostics,
+        source: source.to_string(),
+        module: vm.current_module_name().unwrap_or_else(|| "main".into()),
     }
 }

@@ -95,7 +95,7 @@ impl BreakpointSpec {
     /// Used by tests and the DAP layer (Task 6).
     pub fn with_condition(expr: &str) -> Self {
         BreakpointSpec {
-            condition: Some(wren_syntax::parser::parse_expression(expr)),
+            condition: Some(parse_expression(expr)),
             log_segments: None,
             hit_condition: None,
         }
@@ -217,7 +217,7 @@ impl FunctionBreakpoints {
                     condition: i
                         .condition
                         .filter(|c| !c.is_empty())
-                        .map(|c| wren_syntax::parser::parse_expression(&c)),
+                        .map(|c| parse_expression(&c)),
                     hit_condition: i.hit_condition.as_deref().and_then(parse_hit_condition),
                 }
             })
@@ -1084,6 +1084,11 @@ extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber)
     });
 }
 
+/// Parse an expression entered in the debugger.
+fn parse_expression(source: &str) -> Result<wren_syntax::ast::Expr, String> {
+    wren_syntax::parser::parse_expression(source).map_err(|errors| errors[0].message.clone())
+}
+
 /// True iff a debug hook is installed on the current thread. The compiler only
 /// records debug info for locals and classes while it is.
 pub(crate) fn is_attached() -> bool {
@@ -1146,7 +1151,7 @@ fn parse_log_message(msg: &str) -> Vec<LogSeg> {
         }
         if let Some(close) = rest[open + 1..].find('}') {
             let inner = &rest[open + 1..open + 1 + close];
-            match wren_syntax::parser::parse_expression(inner) {
+            match parse_expression(inner) {
                 Ok(ast) => segs.push(LogSeg::Expr(ast)),
                 Err(_) => segs.push(LogSeg::Text(format!("{{{inner}}}"))),
             }
@@ -1576,7 +1581,7 @@ fn eval_expression(
     frame_index: i32,
     expr: &str,
 ) -> Result<EvalOutcome, String> {
-    let ast = wren_syntax::parser::parse_expression(expr)?;
+    let ast = parse_expression(expr)?;
     let value = eval_node(vm, fiber, frame_index, &ast)?;
     Ok(render_eval(vm, hook, value))
 }

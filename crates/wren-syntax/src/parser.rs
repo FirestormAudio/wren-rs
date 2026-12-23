@@ -38,20 +38,20 @@ pub fn parse(source: &str) -> ParseResult {
     }
 }
 
-/// Parse a single expression. Returns the `Expr` AST, or an error message on a
-/// parse failure or trailing input. Used by the debugger's `evaluate`.
-pub fn parse_expression(source: &str) -> Result<Expr, String> {
+/// Parse a single expression, with nothing after it.
+pub fn parse_expression(source: &str) -> Result<Expr, Vec<Diagnostic>> {
     let mut parser = Parser::new(source);
+    parser.ignore_newlines();
     let expr = parser.expression();
-    if let Some(diag) = parser.diagnostics.first() {
-        return Err(diag.message.clone());
+    // The parser stops at the first token that can't continue the expression.
+    if !parser.check(TokenType::Eof) {
+        parser.error_at_current("Expected end of expression");
     }
-    // The pratt parser stops at the first token it can't consume; if that isn't
-    // EOF, there was trailing input.
-    if parser.current.token_type != TokenType::Eof {
-        return Err("unexpected trailing input after expression".to_string());
+    if parser.diagnostics.is_empty() {
+        Ok(expr)
+    } else {
+        Err(parser.diagnostics)
     }
-    Ok(expr)
 }
 
 // ---- Precedence ----
@@ -278,7 +278,6 @@ impl<'src> Parser<'src> {
         self.error_at_span(span, message);
     }
 
-    #[allow(dead_code)]
     fn error_at_current(&mut self, message: &str) {
         let span = self.current.span;
         self.error_at_span(span, message);

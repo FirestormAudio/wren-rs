@@ -214,8 +214,6 @@ void shimPopRoot(WrenVM* vm)
     wrenPopRoot(vm);
 }
 
-// shimSetCompileModuleFn is defined in the build-time-patched wren_vm.c
-
 // ── Replacements for wren_compiler.c ───────────────────────────────────
 //
 // The C compiler (wren_compiler.c, ~4000 lines) is no longer compiled.
@@ -223,7 +221,7 @@ void shimPopRoot(WrenVM* vm)
 //
 //   wrenBindMethodCode  — real implementation (patches bytecode fixups)
 //   wrenMarkCompiler     — stub (vm->compiler is always NULL)
-//   wrenCompile          — stub (the Rust compiler callback is always set)
+//   wrenCompile          — calls the Rust compiler
 
 // Returns the number of argument bytes following the opcode at [ip].
 static int getByteCountForArguments(const uint8_t* bytecode,
@@ -392,17 +390,17 @@ void wrenMarkCompiler(WrenVM* vm, Compiler* compiler)
     (void)compiler;
 }
 
+static ShimCompileFn compileFn = NULL;
+
+void shimSetCompileFn(ShimCompileFn fn)
+{
+    compileFn = fn;
+}
+
 ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
                    bool isExpression, bool printErrors)
 {
-    // Stub — the Rust compiler callback (wrenCompileModuleFn) is always
-    // installed, so compileInModule never falls through to this.
-    (void)vm;
-    (void)module;
-    (void)source;
-    (void)isExpression;
-    (void)printErrors;
-    return NULL;
+    return compileFn(vm, module, source, isExpression, printErrors);
 }
 
 // ── Host strings ───────────────────────────────────────────────────────

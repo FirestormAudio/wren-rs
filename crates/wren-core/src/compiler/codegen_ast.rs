@@ -32,12 +32,14 @@ impl Compiler<'_> {
     // ─── Module / Definitions ─────────────────────────────────────────
 
     /// Top-level entry: compile a parsed [`Module`] into bytecode.
-    pub(crate) fn compile_module_ast(&mut self, module: &Module) -> bool {
+    pub(crate) fn compile_module_ast(&mut self, module: &Module) {
         for def in &module.definitions {
             self.compile_definition_ast(def);
         }
+    }
 
-        // Check for undefined forward-referenced module variables.
+    /// Report module variables that are used but not defined anywhere.
+    pub(crate) fn check_undefined_variables(&mut self) {
         if !self.had_error {
             let undefined_vars: Vec<_> = self
                 .module_variables
@@ -59,8 +61,6 @@ impl Compiler<'_> {
                 );
             }
         }
-
-        !self.had_error
     }
 
     pub(crate) fn compile_definition_ast(&mut self, def: &Definition) {

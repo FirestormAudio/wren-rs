@@ -289,12 +289,14 @@ extern "C" {
     pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
     pub fn shimCallArity(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
 
-    pub fn shimSetCompileModuleFn(
+    pub fn shimSetCompileFn(
         func: Option<
             unsafe extern "C" fn(
                 vm: *mut WrenVM,
                 module: *mut ObjModule,
                 source: *const c_char,
+                is_expression: bool,
+                print_errors: bool,
             ) -> *mut ObjFn,
         >,
     );

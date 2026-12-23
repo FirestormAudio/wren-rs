@@ -34,9 +34,8 @@ fn main() {
     // ── 1. Patch C VM sources at build time ────────────────────────
     //
     // ext/wren/ is an unmodified submodule. We copy wren_vm.c into
-    // OUT_DIR and apply minimal patches so the Rust compiler can be
-    // used instead of the C compiler for imported modules, and so
-    // shimRunClosure can call the static runInterpreter function.
+    // OUT_DIR and extend the copy so that shimRunClosure can call the
+    // static runInterpreter function.
     let patched_vm_dir = out_dir.join("patched_vm");
     fs::create_dir_all(&patched_vm_dir).unwrap();
     patch_wren_vm_c(&vm_dir, &patched_vm_dir);
@@ -360,23 +359,9 @@ fn to_snake_case(s: &str) -> String {
 
 // ── Build-time C source patching ───────────────────────────────────────
 //
-// We apply minimal patches to the upstream wren_vm.c so the Rust compiler
-// can be used for imported modules, and so shimRunClosure can call the
-// file-static `runInterpreter`.  The submodule stays clean.
-//
-// We use a **global** function pointer instead of a struct field to avoid
-// having to patch wren_vm.h (which is transitively included by many
-// headers, making header patching fragile with include guards).
+// shimRunClosure has to call `runInterpreter`, which is static in wren_vm.c, so
+// it is appended to a copy of that file. The submodule stays clean.
 
-/// Patch `wren_vm.c`:
-///
-/// 1. Add a global `wrenCompileModuleFn` function pointer at the top.
-///
-/// 2. Replace the single `wrenCompile` call in `compileInModule` with a
-///    conditional branch through the global pointer.
-///
-/// 3. Append `shimRunClosure` which needs access to the file-static
-///    `runInterpreter`.
 fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
     let wren_vm_c = vm_dir.join("wren_vm.c");
     let src = fs::read_to_string(&wren_vm_c).unwrap_or_else(|e| {
@@ -391,47 +376,9 @@ fn patch_wren_vm_c(vm_dir: &Path, out_dir: &Path) {
     // Windows where git may check out files with CRLF endings.
     let src = src.replace("\r\n", "\n");
 
-    // Patch 1: Add a global compile callback pointer after the includes.
-    // We insert it right before defaultReallocate, after the include block.
-    let patched = src.replacen(
-        "// The behavior of realloc()",
-        "// [patched by build.rs] Global callback that replaces the C compiler\n\
-         // when compiling imported modules at runtime.\n\
-         static ObjFn* (*wrenCompileModuleFn)(WrenVM* vm, ObjModule* module,\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20const char* source) = NULL;\n\
-         \n\
-         // [patched by build.rs] Setter so Rust can install the callback.\n\
-         void shimSetCompileModuleFn(\n\
-         \x20\x20\x20\x20ObjFn* (*fn)(WrenVM*, ObjModule*, const char*))\n\
-         {\n\
-         \x20\x20\x20\x20wrenCompileModuleFn = fn;\n\
-         }\n\
-         \n\
-         // The behavior of realloc()",
-        1,
-    );
-    assert_ne!(
-        src, patched,
-        "wren_vm.c global-pointer patch target not found"
-    );
-
-    // Patch 2: compileInModule — replace wrenCompile() with the callback.
-    // No fallback branch: the callback is always installed by the Rust side.
-    let before_patch2 = patched.as_str();
-    let patched = patched.replace(
-        "  ObjFn* fn = wrenCompile(vm, module, source, isExpression, printErrors);\n",
-        "  // [patched by build.rs] Use Rust compiler callback instead of C compiler.\n\
-         \x20\x20ObjFn* fn = wrenCompileModuleFn(vm, module, source);\n",
-    );
-    assert_ne!(
-        before_patch2,
-        patched.as_str(),
-        "wren_vm.c compile-callback patch target not found"
-    );
-
-    // Patch 3: append shimRunClosure (needs static runInterpreter)
+    // Append shimRunClosure, which needs the static runInterpreter.
     let patched = format!(
-        "{patched}\n\
+        "{src}\n\
          // [patched by build.rs] Run a pre-compiled ObjFn on a new fiber.\n\
          // This must live in wren_vm.c because runInterpreter is file-static.\n\
          WrenInterpretResult shimRunClosure(WrenVM* vm, ObjFn* fn)\n\

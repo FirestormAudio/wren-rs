@@ -123,12 +123,17 @@ void* shimSlotTypedForeign(WrenVM* vm, int slot);
 // one of the SHIM_CALL_* codes if calling it now would be invalid.
 int shimCallArity(WrenVM* vm, WrenHandle* method);
 
-// ── Compile-module callback ────────────────────────────────────────────
+// ── Compiler callback ──────────────────────────────────────────────────
 
-// Install a Rust-side compile callback that replaces the C compiler for
-// imported modules at runtime.  Defined in the build-time-patched wren_vm.c.
-void shimSetCompileModuleFn(
-    ObjFn* (*fn)(WrenVM* vm, ObjModule* module, const char* source));
+// Does the job of wrenCompile(), which is what the VM calls for imported
+// modules and the "meta" module. Returns NULL if [source] has errors.
+typedef ObjFn* (*ShimCompileFn)(WrenVM* vm, ObjModule* module,
+                                const char* source, bool isExpression,
+                                bool printErrors);
+
+// Install the compiler. This is shared by all VMs, and has to be done before
+// the first one is created.
+void shimSetCompileFn(ShimCompileFn fn);
 
 // ── Debug inspection ───────────────────────────────────────────────────
 
