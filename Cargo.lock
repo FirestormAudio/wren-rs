@@ -1902,6 +1902,7 @@ version = "0.5.0"
 dependencies = [
  "cc",
  "wren-core",
+ "wren-vm",
 ]
 
 [[package]]

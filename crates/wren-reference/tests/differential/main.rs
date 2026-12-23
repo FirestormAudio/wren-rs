@@ -1,10 +1,17 @@
-//! Runs the same scripts with upstream Wren and with wren-core, which has its
-//! own compiler, and expects the same behavior.
+//! Runs the same scripts with upstream Wren, with wren-core, which has its own
+//! compiler, and with wren-vm, and expects the same behavior.
 
+mod programs;
+
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use programs::Programs;
 
 use wren_core::vm::CWrenVm;
 use wren_core::WrenError;
@@ -14,13 +21,27 @@ struct Outcome {
     /// Printed text, followed by the message of an uncaught runtime error.
     output: String,
     compiles: bool,
+    /// The function of each call that led to a runtime error. The lines are left
+    /// out, because our compiler chooses another one for a call with several.
+    trace: Vec<String>,
 }
 
-fn upstream(source: &str) -> Outcome {
+impl Outcome {
+    fn compile_error() -> Self {
+        Self {
+            output: String::new(),
+            compiles: false,
+            trace: Vec::new(),
+        }
+    }
+}
+
+/// Nothing if the script takes too long.
+fn upstream(source: &str) -> Option<Outcome> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wren-reference"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -32,19 +53,27 @@ fn upstream(source: &str) -> Outcome {
         "upstream crashed:\n{source}"
     );
 
-    let output = String::from_utf8(result.stdout)
-        .unwrap()
-        .replace("\r\n", "\n");
-    if output.starts_with("compile error") {
-        return Outcome {
-            output: String::new(),
-            compiles: false,
-        };
+    if result.status.code() == Some(3) {
+        return None;
     }
-    Outcome {
+
+    let output = String::from_utf8_lossy(&result.stdout).replace("\r\n", "\n");
+    if output.starts_with("compile error") {
+        return Some(Outcome::compile_error());
+    }
+    // The error itself comes before the calls, and has no module.
+    let errors = String::from_utf8_lossy(&result.stderr);
+    let calls = errors.lines().filter_map(|line| {
+        let (_, function) = line.strip_prefix("[main line ")?.split_once("] ")?;
+        // Our compiler names all of these the same.
+        let is_block = function.ends_with(" block argument");
+        Some(if is_block { "<block>" } else { function }.to_string())
+    });
+    Some(Outcome {
         output,
         compiles: true,
-    }
+        trace: calls.collect(),
+    })
 }
 
 fn wren_core(source: &str) -> Outcome {
@@ -53,28 +82,101 @@ fn wren_core(source: &str) -> Outcome {
     let mut vm = CWrenVm::new(move |text| out.lock().unwrap().push_str(text));
     let result = vm.interpret("main", source);
     let mut output = output.lock().unwrap().clone();
-    let compiles = !matches!(result, Err(WrenError::Compile(_)));
-    if let Err(WrenError::Runtime(error)) = result {
-        writeln!(output, "runtime error: {}", error.message).unwrap();
+    let mut trace = Vec::new();
+    match result {
+        Ok(()) => (),
+        Err(WrenError::Runtime(error)) => {
+            writeln!(output, "runtime error: {}", error.message).unwrap();
+            let calls = error.trace.iter();
+            trace.extend(calls.map(|call| call.function.clone()));
+        }
+        Err(_) => return Outcome::compile_error(),
     }
-    Outcome { output, compiles }
+    Outcome {
+        output,
+        compiles: true,
+        trace,
+    }
 }
 
-/// Describes the difference between the implementations, if there is one.
-fn compare(source: &str) -> Option<String> {
-    let (expected, actual) = (upstream(source), wren_core(source));
+/// Runs the script in a thread, which is left behind if it takes too long.
+fn wren_vm(source: &str) -> Outcome {
+    let (sender, receiver) = mpsc::channel();
+    let source = source.to_string();
+    std::thread::spawn(move || drop(sender.send(run_wren_vm(&source))));
+    let outcome = receiver.recv_timeout(Duration::from_secs(20));
+    outcome.unwrap_or_else(|_| Outcome {
+        output: "the VM panicked or did not finish".into(),
+        compiles: true,
+        trace: Vec::new(),
+    })
+}
+
+fn run_wren_vm(source: &str) -> Outcome {
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let out = output.clone();
+    let mut vm = wren_vm::Vm::new(wren_vm::Config {
+        write: Box::new(move |text| out.borrow_mut().extend_from_slice(text)),
+        // Collect often, to find objects that are collected too early.
+        initial_heap_size: 0,
+        min_heap_size: 1 << 16,
+        heap_growth_percent: 10,
+        max_heap_size: 1 << 30,
+        ..wren_vm::Config::default()
+    });
+    let result = vm.interpret("main", source);
+    let mut output = output.borrow().clone();
+    let mut trace = Vec::new();
+    match result {
+        Ok(()) => (),
+        Err(wren_vm::Error::Runtime(error)) => {
+            writeln!(output, "runtime error: {}", error.message).unwrap();
+            let calls = error.trace.iter();
+            trace.extend(calls.map(|call| call.function.clone()));
+        }
+        Err(wren_vm::Error::Compile(_)) => return Outcome::compile_error(),
+    }
+    Outcome {
+        output: String::from_utf8_lossy(&output).into_owned(),
+        compiles: true,
+        trace,
+    }
+}
+
+/// One of the VMs to compare with upstream.
+type Run = fn(&str) -> Outcome;
+
+/// Describes the difference between upstream and `run`, if there is one.
+fn compare(run: Run, source: &str) -> Option<String> {
+    let expected = upstream(source)?;
+    let actual = run(source);
     if expected == actual {
         return None;
     }
-    let difference = expected
-        .output
-        .lines()
-        .zip(actual.output.lines())
-        .find(|(a, b)| a != b);
+    let mut lines = expected.output.lines().zip(actual.output.lines());
+    let difference = lines.find(|(a, b)| a != b);
+    let ends = (expected.output.lines().last(), actual.output.lines().last());
     Some(format!(
-        "{source}\n==> first difference (upstream, wren-core): {difference:?}, compiles: {}, {}\n",
-        expected.compiles, actual.compiles
+        "{source}\n==> upstream and this VM:\nfirst different line: {difference:?}\n\
+         last line: {ends:?}\ncompiles: {}, {}\ncalls: {:?}, {:?}\n",
+        expected.compiles, actual.compiles, expected.trace, actual.trace
     ))
+}
+
+/// Like [`compare`], but leaves out all parts of the script, except the first,
+/// that the difference does not need.
+fn compare_parts(run: Run, mut parts: Vec<String>) -> Option<String> {
+    let mut difference = compare(run, &parts.concat())?;
+    let mut index = parts.len();
+    while index > 1 {
+        index -= 1;
+        let part = parts.remove(index);
+        match compare(run, &parts.concat()) {
+            Some(smaller) => difference = smaller,
+            None => parts.insert(index, part),
+        }
+    }
+    Some(difference)
 }
 
 /// Generates random programs. All of them compile, but they may fail at run
@@ -245,10 +347,56 @@ var c = [1, 2, 3]
 #[test]
 fn random_programs_behave_the_same() {
     for seed in 1..=150 {
-        if let Some(difference) = compare(&Generator { state: seed }.program()) {
+        if let Some(difference) = compare(wren_core, &Generator { state: seed }.program()) {
             panic!("seed {seed}\n{difference}");
         }
     }
+}
+
+/// Compares programs that don't need fibers, maps and imports.
+///
+/// This takes a few seconds. To compare more programs, set
+/// `DIFFERENTIAL_SECONDS` to the time to spend. `prepare` can change each part of a
+/// program first.
+fn compare_simple_programs(run: Run, prepare: fn(String) -> String) {
+    let seconds = std::env::var("DIFFERENTIAL_SECONDS").ok();
+    let seconds = seconds.map(|seconds| seconds.parse().expect("not a number of seconds"));
+    let (count, seconds) = seconds.map_or((400, 20), |seconds| (u64::MAX, seconds));
+    let start = Instant::now();
+    let mut compared = 0;
+    let mut differences = Vec::new();
+    for seed in 1..=count {
+        if start.elapsed() > Duration::from_secs(seconds) || differences.len() == 5 {
+            break;
+        }
+        let parts = Programs::new(seed).program().into_iter();
+        let difference = compare_parts(run, parts.map(prepare).collect());
+        differences.extend(difference.map(|difference| format!("seed {seed}\n{difference}")));
+        compared += 1;
+    }
+    println!("compared {compared} programs");
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn simple_random_programs_behave_the_same_in_wren_core() {
+    // wren-core doesn't print text that is not valid UTF-8, such as half of a
+    // character.
+    compare_simple_programs(wren_core, |part| {
+        let part = part.replace("\\xff", "z").replace("\\u20ac", "z");
+        part.replace(|c: char| !c.is_ascii(), "z")
+    });
+}
+
+#[test]
+fn simple_random_programs_behave_the_same_in_wren_vm() {
+    compare_simple_programs(wren_vm, |part| part);
+}
+
+/// Whether wren-vm has everything that a script uses.
+fn is_simple(source: &str) -> bool {
+    let missing = ["Fiber.new", "{1:", "{}[", "attributes", "import", "Map)"];
+    !missing.iter().any(|feature| source.contains(feature))
 }
 
 const SUPER_CLASSES: &str = "
@@ -275,7 +423,16 @@ System.print(b.log)
 ";
 
 #[test]
-fn super_behaves_the_same() {
+fn super_behaves_the_same_in_wren_core() {
+    compare_super(wren_core);
+}
+
+#[test]
+fn super_behaves_the_same_in_wren_vm() {
+    compare_super(wren_vm);
+}
+
+fn compare_super(run: Run) {
     let cases = [
         // (arguments of the constructor's super call, more members, use)
         ("", "", ""),
@@ -316,15 +473,32 @@ fn super_behaves_the_same() {
             let classes = SUPER_CLASSES
                 .replace("BODY1", constructor)
                 .replace("BODY2", members);
-            compare(&format!("{classes}System.print([{usage}])"))
+            compare(run, &format!("{classes}System.print([{usage}])"))
         })
         .collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 #[test]
-fn edge_cases_behave_the_same() {
-    let sources = [
+fn edge_cases_behave_the_same_in_wren_core() {
+    let differences: Vec<_> = EDGE_CASES
+        .iter()
+        .filter_map(|source| compare(wren_core, source))
+        .collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn edge_cases_behave_the_same_in_wren_vm() {
+    let differences: Vec<_> = EDGE_CASES
+        .iter()
+        .filter(|source| is_simple(source))
+        .filter_map(|source| compare(wren_vm, source))
+        .collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+const EDGE_CASES: &[&str] = &[
         "",
         "\u{feff}System.print(1)",
         "System.print(1) // no newline",
@@ -405,10 +579,7 @@ fn edge_cases_behave_the_same() {
         "#key = 1\nclass A {\n#!skip\n#group(a, b = \"c\")\nfoo { 1 }\n}\nSystem.print(A.attributes.self)\nSystem.print(A.attributes.methods.count)",
         "import \"nope\" for A",
         "import \"random\" for Random\nSystem.print(Random.new(42).int(100))",
-    ];
-    let differences: Vec<_> = sources.iter().filter_map(|s| compare(s)).collect();
-    assert!(differences.is_empty(), "{}", differences.join("\n"));
-}
+];
 
 /// Static fields are local variables around the class, with the same limit.
 #[test]
@@ -431,7 +602,7 @@ fn many_static_fields_behave_the_same() {
             writeln!(source, "System.write(a{i})").unwrap();
         }
         source.push('}');
-        if let Some(difference) = compare(&source) {
+        if let Some(difference) = compare(wren_core, &source) {
             panic!("{locals} locals, {fields} fields\n{difference}");
         }
     }

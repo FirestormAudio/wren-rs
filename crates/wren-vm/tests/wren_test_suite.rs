@@ -250,7 +250,9 @@ impl Expected {
                 let expected = &self.compile_errors;
                 // One mistake can cause more errors than in upstream.
                 if expected.is_empty() || !expected.iter().all(|line| lines.contains(line)) {
-                    return Err(format!("expected errors in lines {expected:?}, got:\n{error}"));
+                    return Err(format!(
+                        "expected errors in lines {expected:?}, got:\n{error}"
+                    ));
                 }
             }
             (Err(Error::Runtime(error)), Some((line, message))) => {
