@@ -308,13 +308,13 @@ pub(crate) struct Function {
     /// Copies of this function for methods of classes with other superclasses. This
     /// does not keep them alive.
     copies: Vec<FunctionId>,
-    /// Only if a debugger was attached when it was loaded.
+    /// Only if it was loaded for a debugger.
     #[cfg(feature = "debugger")]
     pub(crate) names: Option<Box<Names>>,
 }
 
 impl Function {
-    /// Whether a debugger was attached when it was loaded.
+    /// Whether it was loaded for a debugger.
     pub(crate) fn is_debugged(&self) -> bool {
         #[cfg(feature = "debugger")]
         return self.names.is_some();
@@ -584,6 +584,8 @@ impl Vm {
         is_expression: bool,
     ) -> Result<FunctionId, LoadError> {
         let is_debugged = self.is_debugged();
+        #[cfg(feature = "debugger")]
+        let is_debugged = is_debugged || self.config.debug_info;
         let Self {
             program,
             symbols,

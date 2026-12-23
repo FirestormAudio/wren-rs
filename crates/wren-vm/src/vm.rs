@@ -115,6 +115,11 @@ pub struct Config {
     /// for example to the noise of an analog input.
     #[cfg(feature = "random")]
     pub random_seed: Option<u64>,
+    /// Load all code so that a debugger that is attached later knows the variables and
+    /// lines in it. See [`Vm::attach_debugger`]. This needs more memory, and the code is
+    /// slower, also if there never is a debugger.
+    #[cfg(feature = "debugger")]
+    pub debug_info: bool,
     /// Measure with `clock` how long garbage collection takes, for
     /// [`Vm::stats`].
     pub time_collections: bool,
@@ -136,6 +141,8 @@ impl Default for Config {
             max_heap_size: usize::MAX,
             #[cfg(feature = "random")]
             random_seed: None,
+            #[cfg(feature = "debugger")]
+            debug_info: false,
             max_call_depth: 1_000_000,
             max_nested_calls: 20,
             max_code_nesting: 2000,
