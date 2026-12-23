@@ -5,12 +5,11 @@
 
 #[cfg(feature = "budget")]
 use core::cell::Cell;
+#[cfg(any(feature = "budget", feature = "debugger"))]
+use core::mem::take;
 
 use crate::interpreter::{execute as execute_loop, Frame};
 use crate::vm::{Raised, Vm};
-
-/// Whether there is a second instance.
-pub(crate) const IS_POSSIBLE: bool = cfg!(any(feature = "budget", feature = "debugger"));
 
 /// Stands for the line before the first one of a function. No source code has that
 /// many lines, and 0 stands for code that is not from the source.
@@ -24,24 +23,30 @@ pub(crate) struct Watch {
     budget: Cell<Option<u64>>,
     #[cfg(feature = "debugger")]
     pub(crate) debugging: crate::debugger::Debugging,
-    /// Where the other instance of the loop has to continue.
-    continue_at: Option<Frame>,
+    /// Whether the loop that runs is the second instance.
+    is_second: bool,
+    /// Whether that loop ended only for the other one to continue.
+    is_switching: bool,
 }
 
 /// Run the code from `next` on, until a fiber fails or none is left to run.
 #[cfg(any(feature = "budget", feature = "debugger"))]
 pub(crate) fn execute(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
-    loop {
+    let outer = vm.host.watch.is_second;
+    let result = loop {
+        vm.host.watch.is_second = vm.is_watched();
         let result = if vm.is_watched() {
             execute_loop::<true>(vm, next)
         } else {
             execute_loop::<false>(vm, next)
         };
-        match vm.host.watch.continue_at.take() {
-            Some(frame) => next = frame,
-            None => return result,
+        if !take(&mut vm.host.watch.is_switching) {
+            break result;
         }
-    }
+        next = vm.frames.pop().expect("the function that called Rust");
+    };
+    vm.host.watch.is_second = outer;
+    result
 }
 
 #[cfg(not(any(feature = "budget", feature = "debugger")))]
@@ -51,6 +56,7 @@ pub(crate) fn execute(vm: &mut Vm, next: Frame) -> Result<(), Raised> {
 
 impl Vm {
     /// Whether the second instance of the loop has to run.
+    #[cfg(any(feature = "budget", feature = "debugger"))]
     #[inline(always)]
     pub(crate) fn is_watched(&self) -> bool {
         #[cfg(feature = "budget")]
@@ -60,13 +66,15 @@ impl Vm {
         self.is_debugged()
     }
 
-    /// Let the other instance of the loop continue here, after the current one ends.
-    #[cold]
-    pub(crate) fn continue_at(&mut self, _here: Frame) {
+    /// A foreign method can set a budget, or attach a debugger. Then end the loop like
+    /// after an error, so that [`execute`] can go on with the other one.
+    pub(crate) fn check_loop(&mut self) -> Result<(), Raised> {
         #[cfg(any(feature = "budget", feature = "debugger"))]
-        {
-            self.host.watch.continue_at = Some(_here);
+        if self.is_watched() != self.host.watch.is_second {
+            self.host.watch.is_switching = true;
+            return Err(Raised);
         }
+        Ok(())
     }
 
     /// Count a call or an iteration of a loop. An error if there is no budget left.

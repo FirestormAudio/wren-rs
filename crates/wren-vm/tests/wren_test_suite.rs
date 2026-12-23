@@ -142,7 +142,7 @@ impl wren_vm::debugger::Debugger for Looker {
         );
         self.events += 1;
         // Long loops would take too long otherwise.
-        if self.events < 1000 || self.events % 1000 == 0 {
+        if self.events < 1000 || self.events.is_multiple_of(1000) {
             for frame in paused.fibers().take(5).flat_map(|it| it.frames().take(5)) {
                 assert!(!frame.module().is_empty() && !frame.function().is_empty());
                 let variables = frame.locals().chain(frame.upvalues());

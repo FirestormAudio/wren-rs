@@ -667,7 +667,10 @@ impl<'a, 'b> Translator<'a, 'b> {
             let position = positions.get(at as usize).copied();
             index(position.unwrap_or(self.code.len()))
         };
-        let locals = self.function.debug_locals.iter().map(|local| LocalName {
+        // The compiler's own variables have names that scripts can't use.
+        let locals = self.function.debug_locals.iter();
+        let locals = locals.filter(|local| !local.name.ends_with(' '));
+        let locals = locals.map(|local| LocalName {
             name: local.name.clone(),
             slot: self.position(local.slot.into()),
             scope: position(local.start)..position(local.end),

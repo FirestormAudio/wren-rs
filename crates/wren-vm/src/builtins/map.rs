@@ -50,23 +50,31 @@ fn max_count(capacity: usize) -> usize {
 
 /// The index of the entry with a key, or else of the one to put it in.
 #[inline(always)]
-fn probe(entries: &[Entry], hash: u32, is_key: impl Fn(Value) -> bool) -> Result<usize, usize> {
+fn probe(
+    vm: &Vm,
+    entries: &[Entry],
+    hash: u32,
+    is_key: impl Fn(Value) -> bool,
+) -> Result<usize, usize> {
     let mask = entries.len().wrapping_sub(1);
     let mut index = hash as usize & mask;
     let mut removed = None;
-    for _ in 0..entries.len() {
+    for probed in 0..entries.len() {
         let entry = entries[index];
         if is_key(entry.key) {
+            vm.spend_work(probed);
             return Ok(index);
         }
         if entry.key == Value::UNDEFINED {
             if entry == EMPTY {
+                vm.spend_work(probed);
                 return Err(removed.unwrap_or(index));
             }
             removed = removed.or(Some(index));
         }
         index = (index + 1) & mask;
     }
+    vm.spend_work(entries.len());
     Err(removed.unwrap_or_default())
 }
 
@@ -108,7 +116,7 @@ fn find(vm: &mut Vm, map: Id<Map>, key: Value) -> Result<Result<usize, usize>, R
         return find_object(vm, map, key);
     }
     let entries = &vm.heap.map(map).entries;
-    Ok(probe(entries, hash_bits(key.to_bits()), |other| {
+    Ok(probe(vm, entries, hash_bits(key.to_bits()), |other| {
         other == key
     }))
 }
@@ -116,6 +124,7 @@ fn find(vm: &mut Vm, map: Id<Map>, key: Value) -> Result<Result<usize, usize>, R
 #[inline(never)]
 fn find_string(vm: &Vm, map: Id<Map>, key: Id<Str>) -> Result<usize, usize> {
     let string = vm.heap.str(key);
+    vm.spend_work(string.bytes.len());
     let hash = string.hash();
     let is_key = |other: Value| {
         other.as_object::<Str>().is_some_and(|other| {
@@ -125,14 +134,14 @@ fn find_string(vm: &Vm, map: Id<Map>, key: Id<Str>) -> Result<usize, usize> {
             }
         })
     };
-    probe(&vm.heap.map(map).entries, hash, is_key)
+    probe(vm, &vm.heap.map(map).entries, hash, is_key)
 }
 
 /// The value of a key that is a string with these bytes.
 pub(crate) fn get_string(vm: &Vm, map: Id<Map>, key: &[u8]) -> Option<Value> {
     let entries = &vm.heap.map(map).entries;
     let is_key = |other| vm.bytes(other) == Some(key);
-    let index = probe(entries, hash_bytes(key), is_key).ok()?;
+    let index = probe(vm, entries, hash_bytes(key), is_key).ok()?;
     Some(entries[index].value)
 }
 
@@ -142,7 +151,7 @@ fn find_object(vm: &mut Vm, map: Id<Map>, key: Value) -> Result<Result<usize, us
         return vm.raise("Key must be a value type.");
     };
     let entries = &vm.heap.map(map).entries;
-    Ok(probe(entries, hash, |other| vm.same(other, key)))
+    Ok(probe(vm, entries, hash, |other| vm.same(other, key)))
 }
 
 fn new(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
@@ -202,6 +211,7 @@ pub(crate) fn insert(vm: &mut Vm, id: Id<Map>, key: Value, value: Value) -> Resu
 fn resize(vm: &mut Vm, map: Id<Map>, capacity: usize) -> Result<(), Raised> {
     let mut entries: Vec<Entry> = with_capacity(vm, capacity)?;
     entries.resize(capacity, EMPTY);
+    vm.spend_work(capacity);
     for &entry in &vm.heap.map(map).entries {
         let key = entry.key;
         if key == Value::UNDEFINED {
@@ -212,7 +222,7 @@ fn resize(vm: &mut Vm, map: Id<Map>, capacity: usize) -> Result<(), Raised> {
         // equal, but may not have been found because their hashes differ. As in
         // upstream, the count is wrong if one replaces the other here.
         let is_range = key.kind() == Some(Kind::Range);
-        match probe(&entries, hash, |other| is_range && vm.same(other, key)) {
+        match probe(vm, &entries, hash, |other| is_range && vm.same(other, key)) {
             Ok(index) => entries[index].value = entry.value,
             Err(index) => entries[index] = entry,
         }
@@ -275,6 +285,7 @@ fn iterate(vm: &mut Vm, this: Value, iterator: Value, _: Value) -> Result<Value,
         .skip(start)
         .filter(|(_, entry)| entry.key != Value::UNDEFINED);
     let next = used.next();
+    vm.spend_work(next.map_or(0, |(index, _)| index - start));
     Ok(next.map_or(Value::FALSE, |(index, _)| Value::number(index as f64)))
 }
 

@@ -45,6 +45,7 @@ impl Vm {
             }
             op::FOREIGN => {
                 self.stack[first] = self.call_foreign_body(word.d(), closure, base, word.b())?;
+                self.check_loop()?;
             }
             op::CONSTRUCT_FOREIGN => {
                 let class = self.stack[first].as_object::<Class>();

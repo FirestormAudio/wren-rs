@@ -854,11 +854,6 @@ pub(crate) fn execute<const WATCHED: bool>(vm: &mut Vm, start: Frame) -> Result<
                         if let Some(callee) = outside!(vm.run_outside(word, closure, base)) {
                             break 'enter callee;
                         }
-                        // A foreign method can set a budget, or attach a debugger.
-                        if watch::IS_POSSIBLE && vm.is_watched() != WATCHED {
-                            vm.continue_at(here!());
-                            break 'run Ok(());
-                        }
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
