@@ -910,3 +910,42 @@ fn garbage_does_not_keep_a_module_from_loading() {
         assert_eq!(outcomes, [""], "with limit {limit}");
     }
 }
+
+/// Whether a script of upstream's test suite works or runs out of memory, it stays
+/// within the limit.
+#[test]
+fn scripts_of_the_test_suite_are_limited() {
+    let test = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ext/wren/test");
+    let mut directories = vec![std::path::PathBuf::from(test)];
+    let mut problems = Vec::new();
+    let mut count = 0;
+    while let Some(directory) = directories.pop() {
+        // It may be missing in a package.
+        for entry in std::fs::read_dir(directory).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !path.ends_with("benchmark") {
+                    directories.push(path);
+                }
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for limit in [500_000, 800_000] {
+                let before = LIVE.get();
+                let mut vm = Vm::new(config(limit));
+                PEAK.set(LIVE.get());
+                // Errors are fine.
+                let _ = vm.interpret("main", &source);
+                let peak = PEAK.get() - before;
+                if peak > limit + limit / 28 + EXCESS {
+                    problems.push(format!("{} with {limit}: {peak}", path.display()));
+                }
+            }
+            count += 1;
+        }
+    }
+    println!("{count} scripts");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
