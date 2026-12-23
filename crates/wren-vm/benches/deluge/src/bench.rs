@@ -181,6 +181,8 @@ impl Results {
                     min_heap_size: MIN_HEAP_SIZE,
                     heap_growth_percent: HEAP_GROWTH_PERCENT,
                     max_heap_size: MAX_HEAP_SIZE,
+                    clock: || platform::micros() as f64 / 1e6,
+                    time_collections: true,
                     ..wren_vm::Config::default()
                 });
                 created = platform::micros();
@@ -189,8 +191,7 @@ impl Results {
                     .interpret("main", &source)
                     .map_err(|error| error.to_string());
                 finished = platform::micros();
-                // The VM does not tell.
-                pause = None;
+                pause = Some((vm.stats().longest_pause * 1e6) as u32);
             }
         }
         let peak = heap::peak();

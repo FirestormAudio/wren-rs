@@ -44,7 +44,7 @@ To build without a Deluge, use `cargo build-bench`. The image is
 |---|---|
 | `usb-log` | Prints over USB. This is the default. |
 | `rtt` | Prints over RTT, for a debug probe. Use `--no-default-features --features rtt`. |
-| `c-only` | Runs only the C VM. Needed as long as `Vm::interpret` is not implemented, because a panic stops everything. |
+| `c-only` | Runs only the C VM. |
 
 For example, `cargo build-bench --features c-only`, and then `cargo deluge upload`.
 
@@ -55,7 +55,7 @@ For example, `cargo build-bench --features c-only`, and then `cargo deluge uploa
 - **ratio**: the median of Rust divided by that of C. Below 1, Rust is faster.
 - **peak heap**: the most memory the VM had requested at once. For C this leaves out
   16 bytes per allocation that hold its size.
-- **longest GC**: the longest collection. `wren-vm` does not report this.
+- **longest GC**: the longest collection. 0 if there was none.
 - **output**: `same` if all runs of both VMs printed the same. `used SDRAM` means that
   the SRAM was full, and part of the heap was in slower memory.
 - **new VM**: the time to create a VM, and its heap afterwards.
@@ -84,5 +84,5 @@ The same benchmarks run on Linux, or on a PC with `qemu-arm`. The times say noth
 about the Deluge.
 
 ```sh
-cargo run --release --target armv7-unknown-linux-gnueabihf --features c-only
+cargo run --release --target armv7-unknown-linux-gnueabihf
 ```
