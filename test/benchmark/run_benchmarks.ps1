@@ -39,6 +39,8 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
+# Most benchmarks come from upstream Wren.
+$UpstreamDir = Join-Path $RepoRoot "ext/wren/test/benchmark"
 
 # Colors for output
 function Write-Color {
@@ -151,10 +153,18 @@ function Run-Benchmark {
 
 # Get list of available benchmarks
 function Get-AvailableBenchmarks {
-    $wrenFiles = Get-ChildItem -Path $ScriptDir -Filter "*.wren" | 
+    $wrenFiles = Get-ChildItem -Path $ScriptDir, $UpstreamDir -Filter "*.wren" |
         Where-Object { $_.Name -notmatch "^api_" -and $_.Name -notmatch "_gc\.wren$" } |
-        ForEach-Object { $_.BaseName }
+        ForEach-Object { $_.BaseName } |
+        Sort-Object -Unique
     return $wrenFiles
+}
+
+# Path of a benchmark, which is either here or in upstream's directory.
+function Get-BenchmarkFile($Name) {
+    $local = Join-Path $ScriptDir $Name
+    if (Test-Path $local) { return $local }
+    return Join-Path $UpstreamDir $Name
 }
 
 # Main benchmark runner
@@ -200,10 +210,10 @@ function Run-AllBenchmarks {
         
         # Collect file paths for this benchmark
         $files = @{
-            "wren-rs" = Join-Path $ScriptDir "$benchmark.wren"
-            "python"  = Join-Path $ScriptDir "$benchmark.py"
-            "lua"     = Join-Path $ScriptDir "$benchmark.lua"
-            "ruby"    = Join-Path $ScriptDir "$benchmark.rb"
+            "wren-rs" = Get-BenchmarkFile "$benchmark.wren"
+            "python"  = Get-BenchmarkFile "$benchmark.py"
+            "lua"     = Get-BenchmarkFile "$benchmark.lua"
+            "ruby"    = Get-BenchmarkFile "$benchmark.rb"
         }
         
         if ($wrenC) {

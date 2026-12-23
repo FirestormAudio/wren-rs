@@ -1,0 +1,5 @@
+error: a getter cannot have parameters
+ --> tests/fail/getter_with_parameter.rs:9:10
+  |
+9 |     fn a(&self, x: f64) -> f64 { x }
+  |          ^

@@ -6,24 +6,27 @@ Part of the [`wren-rs`](https://github.com/FirestormAudio/wren-rs) workspace.
 
 ## Overview
 
-`wren-analyzer` performs multiple analysis passes over a parsed Wren AST to produce a symbol index and diagnostics:
+- **Symbol index**: all definitions and references in a file, and which definition each reference refers to
+- **Diagnostics**: unused and redeclared variables, unreachable code, misplaced `this`, `super` and `break`, and other mistakes
 
-- **Symbol indexing** — tracks definitions and references for classes, methods, fields, variables, and imports
-- **Scope resolution** — resolves variable and method references to their declarations
-- **Static diagnostics** — reports undefined references, unused variables, and other semantic issues
+Which method a call refers to is only known if the class of the receiver is, as in
+`this.method` and `Class.method`. Other calls are matched by name and number of
+arguments.
 
 ## Usage
 
 ```rust
-use wren_analyzer::Analyzer;
+use wren_analyzer::{analyze, SymbolIndex};
 use wren_syntax::parser::parse;
 
-let result = parse(source);
-let analysis = Analyzer::analyze(&result.module);
+let source = "var used = 1\nvar unused = used";
+let diagnostics = analyze(source);
+assert_eq!(diagnostics.len(), 1);
+assert_eq!(diagnostics[0].message, "Module variable 'unused' is never used");
 
-for diag in &analysis.diagnostics {
-    eprintln!("{:?}", diag);
-}
+let index = SymbolIndex::build(&parse(source).module);
+let symbol = index.symbol_at(4).unwrap();
+assert_eq!(index.occurrences(&symbol).len(), 2);
 ```
 
 ## License

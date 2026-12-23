@@ -1,0 +1,438 @@
+//! Runs the same scripts with upstream Wren and with wren-core, which has its
+//! own compiler, and expects the same behavior.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use wren_core::vm::CWrenVm;
+use wren_core::WrenError;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    /// Printed text, followed by the message of an uncaught runtime error.
+    output: String,
+    compiles: bool,
+}
+
+fn upstream(source: &str) -> Outcome {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wren-reference"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(source.as_bytes()).unwrap();
+    drop(stdin);
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.code().is_some(),
+        "upstream crashed:\n{source}"
+    );
+
+    let output = String::from_utf8(result.stdout)
+        .unwrap()
+        .replace("\r\n", "\n");
+    if output.starts_with("compile error") {
+        return Outcome {
+            output: String::new(),
+            compiles: false,
+        };
+    }
+    Outcome {
+        output,
+        compiles: true,
+    }
+}
+
+fn wren_core(source: &str) -> Outcome {
+    let output = Arc::new(Mutex::new(String::new()));
+    let out = output.clone();
+    let mut vm = CWrenVm::new(move |text| out.lock().unwrap().push_str(text));
+    let result = vm.interpret("main", source);
+    let mut output = output.lock().unwrap().clone();
+    let compiles = !matches!(result, Err(WrenError::Compile(_)));
+    if let Err(WrenError::Runtime(error)) = result {
+        writeln!(output, "runtime error: {}", error.message).unwrap();
+    }
+    Outcome { output, compiles }
+}
+
+/// Describes the difference between the implementations, if there is one.
+fn compare(source: &str) -> Option<String> {
+    let (expected, actual) = (upstream(source), wren_core(source));
+    if expected == actual {
+        return None;
+    }
+    let difference = expected
+        .output
+        .lines()
+        .zip(actual.output.lines())
+        .find(|(a, b)| a != b);
+    Some(format!(
+        "{source}\n==> first difference (upstream, wren-core): {difference:?}, compiles: {}, {}\n",
+        expected.compiles, actual.compiles
+    ))
+}
+
+/// Generates random programs. All of them compile, but they may fail at run
+/// time, in which case the error has to be the same.
+struct Generator {
+    state: u64,
+}
+
+impl Generator {
+    /// A number below `bound` (xorshift64*).
+    fn below(&mut self, bound: usize) -> usize {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        let random = self.state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32;
+        random as usize % bound
+    }
+
+    fn pick(&mut self, choices: &[&str]) -> String {
+        choices[self.below(choices.len())].to_string()
+    }
+
+    fn expression(&mut self, depth: usize) -> String {
+        if depth == 0 || self.below(5) == 0 {
+            return self.pick(&[
+                "0",
+                "1",
+                "2",
+                "-1",
+                "3.5",
+                "255",
+                "-0.0",
+                "1e300",
+                "4294967296",
+                "0x7f",
+                "true",
+                "false",
+                "null",
+                "\"\"",
+                "\"ab\"",
+                "\"é\\0\"",
+                "a",
+                "b",
+                "c",
+                "[]",
+                "{}",
+                "Num",
+            ]);
+        }
+        let next = depth - 1;
+        match self.below(16) {
+            0..=5 => {
+                let operator = self.pick(&[
+                    "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "&", "|", "^", "<<",
+                    ">>", "&&", "||", "is",
+                ]);
+                let (left, right) = (self.expression(next), self.expression(next));
+                // Leaving out the parentheses tests precedence.
+                if self.below(2) == 0 {
+                    format!("({left}) {operator} ({right})")
+                } else {
+                    format!("{left} {operator} {right}")
+                }
+            }
+            6 => {
+                let operator = self.pick(&["-", "!", "~"]);
+                format!("{operator}{}", self.expression(next))
+            }
+            7 => format!(
+                "({} ? {} : {})",
+                self.expression(next),
+                self.expression(next),
+                self.expression(next)
+            ),
+            8 => format!("[{}, {}]", self.expression(next), self.expression(next)),
+            9 => format!("\"<%({})>\"", self.expression(next).replace('"', "\\\"")),
+            10 => {
+                let getter = self.pick(&["abs", "count", "toString", "type", "floor", "isEmpty"]);
+                format!("({}).{getter}", self.expression(next))
+            }
+            11 => format!("({})[{}]", self.expression(next), self.expression(next)),
+            12 => format!("(a = {})", self.expression(next)),
+            13 => format!(
+                "Fn.new {{|c| {} }}.call({})",
+                self.expression(next),
+                self.expression(next)
+            ),
+            14 => format!("Point.new({}).sum", self.expression(next)),
+            _ => format!(
+                "Point.make({}) {{|c| {} }}",
+                self.expression(next),
+                self.expression(next)
+            ),
+        }
+    }
+
+    fn block(&mut self, depth: usize) -> String {
+        let mut block = String::from("{\n");
+        for _ in 0..=self.below(3) {
+            block += &self.statement(depth);
+        }
+        block + "}"
+    }
+
+    fn statement(&mut self, depth: usize) -> String {
+        let value = self.expression(2);
+        if depth == 0 {
+            return format!("System.print({value})\n");
+        }
+        let next = depth - 1;
+        match self.below(9) {
+            0 => format!("a = {value}\n"),
+            1 => format!("{{\nvar b = {value}\nSystem.print(b)\nc = Fn.new {{ b }}.call()\n}}\n"),
+            2 => format!(
+                "if ({value}) {} else {}\n",
+                self.block(next),
+                self.block(next)
+            ),
+            3 => format!(
+                "for (b in 0...3) {{\nvar d = b\nif ({value}) break\nif (d == 1) continue\n{}}}\n",
+                self.statement(next)
+            ),
+            4 => format!(
+                "{{\nvar n = 0\nwhile (n < 4) {{\nn = n + 1\nvar e = n\nif (e == 3) {}\n{}}}\n}}\n",
+                self.pick(&["break", "continue"]),
+                self.statement(next)
+            ),
+            5 => format!("System.print(Fiber.new {}.try())\n", self.block(next)),
+            6 => format!(
+                "c = Fn.new {{\n{}return {value}\n}}.call()\n",
+                self.statement(next)
+            ),
+            _ => format!("System.print({value})\n"),
+        }
+    }
+
+    fn program(&mut self) -> String {
+        let mut program = String::from(
+            "
+class Base {
+  construct new(x) { _x = x }
+  sum { _x }
+  static make(x, f) { f.call(x) }
+}
+class Point is Base {
+  construct new(x) {
+    super(x)
+    _y = 1
+    __count = (__count == null) ? 1 : __count + 1
+  }
+  sum { \"%(super.sum)/%(_y)/%(__count > 0)\" }
+  static make(x, f) { [super(x, f), x] }
+}
+var a = 1
+var b = \"text\"
+var c = [1, 2, 3]
+",
+        );
+        for _ in 0..40 {
+            // An error only ends its own part.
+            let block = self.block(2);
+            writeln!(program, "System.print(Fiber.new {block}.try())").unwrap();
+        }
+        program
+    }
+}
+
+#[test]
+fn random_programs_behave_the_same() {
+    for seed in 1..=150 {
+        if let Some(difference) = compare(&Generator { state: seed }.program()) {
+            panic!("seed {seed}\n{difference}");
+        }
+    }
+}
+
+const SUPER_CLASSES: &str = "
+class A {
+  construct new() { _log = [] }
+  construct new(x) { _log = [x] }
+  log { _log }
+  foo { \"getter\" }
+  foo() { \"no arguments\" }
+  foo(x) { \"one %(x)\" }
+  foo(x, f) { f.call(x) }
+  foo=(v) { _log.add(\"set %(v)\") }
+  [i] { \"at %(i)\" }
+  [i]=(v) { \"set at %(i) %(v)\" }
+  +(x) { \"plus %(x)\" }
+  - { \"minus\" }
+}
+class B is A {
+  construct new() { super(BODY1) }
+  BODY2
+}
+var b = B.new()
+System.print(b.log)
+";
+
+#[test]
+fn super_behaves_the_same() {
+    let cases = [
+        // (arguments of the constructor's super call, more members, use)
+        ("", "", ""),
+        ("5", "", ""),
+        ("5)\nsuper.foo = 1\nSystem.print(super.foo(2)", "", ""),
+        (")\nSystem.print(super.foo", "", ""),
+        (")\nSystem.print(super.foo()", "", ""),
+        ("", "bar { super.foo }", "b.bar"),
+        ("", "bar { super.foo() }", "b.bar"),
+        ("", "bar { super.foo(1) }", "b.bar"),
+        ("", "bar { super.foo(1) {|x| x + 1 } }", "b.bar"),
+        ("", "bar { super.foo = 3 }", "[b.bar, b.log]"),
+        ("", "bar { super.foo.count }", "b.bar"),
+        ("", "bar { super.nope }", "b.bar"),
+        ("", "foo { super }", "b.foo"),
+        ("", "foo { super() }", "b.foo"),
+        ("", "foo { super(4) }", "b.foo"),
+        ("", "foo() { super }", "b.foo()"),
+        ("", "foo() { super() }", "b.foo()"),
+        ("", "foo(x) { super(x) }", "b.foo(2)"),
+        ("", "foo(x) { super }", "b.foo(2)"),
+        ("", "foo(x) { super(x) {|y| y * 2 } }", "b.foo(2)"),
+        ("", "foo(x) { Fn.new { super(x) }.call() }", "b.foo(2)"),
+        ("", "foo=(x) { super(x) }", "[b.foo = 2, b.log]"),
+        ("", "[i] { super(i) }", "b[1]"),
+        ("", "[i] { super[i] }", "b[1]"),
+        ("", "[i]=(v) { super(i, v) }", "b[1] = 2"),
+        ("", "+(x) { super(x) }", "b + 1"),
+        ("", "- { super }", "-b"),
+        ("", "- { super() }", "-b"),
+        ("", "static make { super }", "B.make"),
+        ("", "static make { super.name }", "B.make"),
+        ("", "static make { super.toString }", "B.make"),
+    ];
+    let differences: Vec<_> = cases
+        .iter()
+        .filter_map(|(constructor, members, usage)| {
+            let classes = SUPER_CLASSES
+                .replace("BODY1", constructor)
+                .replace("BODY2", members);
+            compare(&format!("{classes}System.print([{usage}])"))
+        })
+        .collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn edge_cases_behave_the_same() {
+    let sources = [
+        "",
+        "\u{feff}System.print(1)",
+        "System.print(1) // no newline",
+        "#!/usr/bin/wren\nSystem.print(1)",
+        "#!inline\nclass A {}\nSystem.print(A.attributes.self)",
+        "class A {\n construct new(l) {\n _x = l.map {|v|\n return v * 2\n }.toList\n }\n x { _x }\n}\nSystem.print(A.new([1, 2]).x)",
+        "class A {\n construct new() {\n var f = Fn.new {\n return\n }\n System.print(f.call())\n return\n }\n}\nSystem.print(A.new())",
+        "class A {\n construct new() {\n return 1\n }\n}\nA.new()",
+        "class A {\n construct new() {\n class B {\n m() {\n return 1\n }\n }\n System.print(B)\n return\n }\n}\nA.new()",
+        "{\nvar List = 1\nvar Map = 2\nvar Object = 3\nSystem.print([1, 2])\nSystem.print({1: 2})\nSystem.print(\"%(List)\")\nclass A {}\nSystem.print(A.supertype)\n}",
+        "#a = 1\nclass A {}\n{\nvar Map = 1\nvar List = 2\n#!b = 1\nclass B {}\nSystem.print(B.attributes.self)\n}",
+        "var f = Fn.new {|\na,\nb| a + b }\nSystem.print(f.call(1, 2))",
+        "/* a /* nested */ comment */ System.print(1)",
+        "/* unterminated",
+        "System.print(\"unterminated",
+        "System.print(\"%(1 + \"%(2)\")\")",
+        "System.print(\"\"\"\n  raw \\n %(x)\n\"\"\")",
+        "System.print(\"\\x41\\u0042\\U00000043\\e[0m\")",
+        "System.print(\"\\q\")",
+        "System.print(1e)",
+        "System.print(1.)",
+        "System.print(0xffffffffff)",
+        "System.print(1.5e-3)",
+        "a.b",
+        "a = 1",
+        "var a = a",
+        "var a = 1\nvar a = 2",
+        "{\nvar a = 1\nvar a = 2\n}",
+        "System.print(x)\nvar x = 1",
+        "var f = Fn.new { y }\nvar y = 3\nSystem.print(f.call())",
+        "break",
+        "return 1",
+        "Fn.new { break }",
+        "class A { foo { _x } }\nSystem.print(A)",
+        "class A {\nconstruct new() { return 1 }\n}",
+        "class A is Num {}",
+        "class A {\nstatic f(x) { x }\n}\nclass B is A {\nstatic f(x) { super(x) }\n}\nSystem.print(B.f(1))",
+        "class A {\nstatic f(x) { x }\n}\nclass B is A {\nstatic f(x) { super.f(x) }\n}\nSystem.print(B.f(1))",
+        "class A {\nstatic f { 1 }\n}\nclass B is A {\nstatic f { super }\n}\nSystem.print(B.f)",
+        "class A is A {}",
+        "class A is null {}",
+        "class A {\nfoo { 1 }\nfoo { 2 }\n}",
+        "class A {\nstatic foo { _x }\n}",
+        "this",
+        "super.foo",
+        "class A { ==(other) { true } }\nSystem.print(A == A)",
+        "1 + 2 = 3",
+        "class A {\nstatic b=(v) { System.print(v) }\n}\nA.b =\n  3",
+        "var a = 1\na =\n 2\nSystem.print(a)",
+        "var a = [1]\na[0] =\n 2\nSystem.print(a)",
+        "class A {\nfoo { _x =\n 2 }\nbar { __y =\n 3 }\nconstruct new() {}\n}\nSystem.print([A.new().foo, A.new().bar])",
+        "(a) = 1",
+        "[1, 2,]\nSystem.print([1, 2,])",
+        "System.print({1: 2,}[1])",
+        "System.print([\n1,\n2\n])",
+        "System.print(1\n+ 2)",
+        "System.print(1 +\n2)",
+        "[1, 2]\n  .map {|x| x + 1 }\n  .each {|x| System.print(x) }",
+        "if (true) System.print(1) else System.print(2)",
+        "if (true) {\n} else {\n}\nSystem.print(3)",
+        "for (i in 1..3) System.print(i)",
+        "for (i in 1) System.print(i)",
+        "while (false) 1\nSystem.print(4)",
+        "var a = 1\nvar g = Fn.new { a = a + 1 }\ng.call()\nSystem.print(a)",
+        "System.print(1 is Num && !(1 is String))",
+        "System.print(1..2 == (1..2))",
+        "System.print((1...3).toList)",
+        "System.print(true ? false ? 1 : 2 : 3)",
+        "System.print(1 < 2 == true)",
+        "System.print(-2.abs)",
+        "System.print(-(2.abs))",
+        "System.print(!true || true)",
+        "Fiber.abort(\"message\")",
+        "Fiber.abort([1])",
+        "Fiber.new { Fiber.abort(\"inner\") }.call()",
+        "null.foo(1, 2)",
+        "class A {\n[i] { i }\n[i]=(v) { v }\n-  { 5 }\n!  { 6 }\nconstruct n() {}\n}\nvar a = A.n()\nSystem.print([a[1], a[1] = 2, -a, !a])",
+        "#key = 1\nclass A {\n#!skip\n#group(a, b = \"c\")\nfoo { 1 }\n}\nSystem.print(A.attributes.self)\nSystem.print(A.attributes.methods.count)",
+        "import \"nope\" for A",
+        "import \"random\" for Random\nSystem.print(Random.new(42).int(100))",
+    ];
+    let differences: Vec<_> = sources.iter().filter_map(|s| compare(s)).collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// Static fields are local variables around the class, with the same limit.
+#[test]
+fn many_static_fields_behave_the_same() {
+    for (locals, fields) in [(100, 100), (240, 14), (240, 15), (240, 16), (240, 40)] {
+        let mut source = String::from("{\n");
+        for i in 0..locals {
+            writeln!(source, "var a{i} = {i}").unwrap();
+        }
+        source.push_str("class A {\nstatic set() {\n");
+        for i in 0..fields {
+            writeln!(source, "__f{i} = \"f{i}\"").unwrap();
+        }
+        source.push_str("}\nstatic get {\nvar all = []\n");
+        for i in 0..fields {
+            writeln!(source, "all.add(__f{i})").unwrap();
+        }
+        source.push_str("return all\n}\n}\nA.set()\nSystem.print(A.get)\n");
+        for i in 0..locals {
+            writeln!(source, "System.write(a{i})").unwrap();
+        }
+        source.push('}');
+        if let Some(difference) = compare(&source) {
+            panic!("{locals} locals, {fields} fields\n{difference}");
+        }
+    }
+}

@@ -347,6 +347,12 @@ impl<'src> Lexer<'src> {
         true
     }
 
+    /// Skip the rest of the source, so that only `Eof` tokens follow.
+    pub(crate) fn skip_to_end(&mut self) {
+        self.current = self.bytes.len();
+        self.interpolation_parens.clear();
+    }
+
     fn make_token(&self, token_type: TokenType) -> Token {
         let lexeme = &self.source[self.token_start..self.current];
         let line = if token_type == TokenType::Line {
@@ -728,7 +734,9 @@ impl<'src> Lexer<'src> {
             '*' => self.make_token(TokenType::Star),
             '%' => self.make_token(TokenType::Percent),
             '#' => {
-                if self.line == 1 && self.current == 1 && self.peek() == '!' {
+                // `#!key` is an attribute.
+                let is_shebang = self.peek() == '!' && self.peek_next() == '/';
+                if self.line == 1 && is_shebang {
                     while self.peek() != '\n' && self.peek() != '\0' {
                         self.advance_char();
                     }

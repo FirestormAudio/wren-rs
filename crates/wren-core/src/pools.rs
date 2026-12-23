@@ -3,7 +3,7 @@
 //! During compilation, strings are deduplicated in a [`StringPool`] and
 //! function bodies are stored in a [`FunctionPool`].  Both are indexed by
 //! lightweight `Copy` ids ([`StringId`] / [`FunctionId`]) that live inside
-//! [`Value`](crate::value::Value).
+//! [`crate::value::Value`].
 
 use hashbrown::HashMap;
 

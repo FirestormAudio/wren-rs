@@ -19,15 +19,40 @@ extern crate alloc;
 
 pub mod index;
 mod rules;
-mod scope;
 
 pub use index::SymbolIndex;
-pub use rules::analyze;
-pub use scope::SymbolTable;
+pub use rules::{analyze, analyze_parsed};
 pub use wren_syntax::ast::Severity;
 
 use alloc::string::String;
 use wren_syntax::span::Span;
+
+/// The classes that every module can use without importing them.
+pub const CORE_CLASSES: [&str; 23] = [
+    "Bool",
+    "Class",
+    "ClassAttributes",
+    "Fiber",
+    "Fn",
+    "List",
+    "Map",
+    "MapEntry",
+    "MapKeySequence",
+    "MapSequence",
+    "MapValueSequence",
+    "Null",
+    "Num",
+    "Object",
+    "Range",
+    "Sequence",
+    "SkipSequence",
+    "String",
+    "StringByteSequence",
+    "StringCodePointSequence",
+    "System",
+    "TakeSequence",
+    "WhereSequence",
+];
 
 /// A diagnostic message from the analyzer.
 #[derive(Debug, Clone)]
@@ -61,3 +86,8 @@ impl core::fmt::Display for AnalyzerDiagnostic {
         )
     }
 }
+
+/// Compiles and runs the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

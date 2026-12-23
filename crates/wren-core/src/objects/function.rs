@@ -15,20 +15,13 @@ pub enum UpvalueCapture {
     Upvalue(u8),
 }
 
-/// Function object - compiled bytecode and metadata
-///
-/// Functions are compiled Wren code that can be called.
-/// They contain the bytecode, constants, and debug information.
-#[derive(Clone)]
+/// A compiled function.
+#[derive(Clone, Default)]
 pub struct ObjFunction {
-    /// Number of parameters (including `this` for methods)
+    /// Number of parameters, not counting the receiver.
     pub arity: usize,
 
-    /// Number of upvalues this function closes over
-    pub upvalue_count: usize,
-
-    /// Upvalue capture information for each upvalue this function closes over
-    /// Length should match upvalue_count
+    /// The variables this function closes over.
     pub upvalue_captures: Vec<UpvalueCapture>,
 
     /// Bytecode instructions
@@ -37,51 +30,20 @@ pub struct ObjFunction {
     /// Constant pool
     pub constants: Vec<Value>,
 
-    /// Function name (for debugging/errors)
-    pub name: Option<String>,
+    /// Name shown in stack traces.
+    pub name: String,
 
-    /// Source spans for each bytecode instruction (for stack traces)
-    /// source_spans[i] is the source span for bytecode[i]
+    /// The source of each instruction.
     pub source_spans: Vec<Span>,
 
     /// Per-local debug info (empty unless compiled under an attached debugger).
     pub debug_locals: Vec<crate::compiler::types::DebugLocal>,
-}
 
-impl ObjFunction {
-    /// Create a new function
-    pub fn new() -> Self {
-        Self {
-            arity: 0,
-            upvalue_count: 0,
-            upvalue_captures: Vec::new(),
-            instructions: Vec::new(),
-            constants: Vec::new(),
-            name: None,
-            source_spans: Vec::new(),
-            debug_locals: Vec::new(),
-        }
-    }
+    /// The most stack slots in use at any time, including the receiver.
+    pub max_slots: i32,
 
-    /// Create a named function
-    pub fn with_name(name: String) -> Self {
-        Self {
-            arity: 0,
-            upvalue_count: 0,
-            upvalue_captures: Vec::new(),
-            instructions: Vec::new(),
-            constants: Vec::new(),
-            name: Some(name),
-            source_spans: Vec::new(),
-            debug_locals: Vec::new(),
-        }
-    }
-}
-
-impl Default for ObjFunction {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Encoded size of `instructions` in bytes.
+    pub code_size: usize,
 }
 
 impl fmt::Debug for ObjFunction {
@@ -89,9 +51,9 @@ impl fmt::Debug for ObjFunction {
         write!(
             f,
             "ObjFunction({}, arity={}, upvalues={})",
-            self.name.as_deref().unwrap_or("<anonymous>"),
+            self.name,
             self.arity,
-            self.upvalue_count
+            self.upvalue_captures.len()
         )
     }
 }

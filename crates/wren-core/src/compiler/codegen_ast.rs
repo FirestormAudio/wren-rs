@@ -29,21 +29,17 @@ impl Compiler<'_> {
         self.emit_instruction(instruction);
     }
 
-    /// Emit a jump instruction with a span, returning the index for patching.
-    pub(crate) fn emit_jump_at(&mut self, instruction: Instruction, span: Span) -> usize {
-        self.current_span = span;
-        self.emit_jump(instruction)
-    }
-
     // ─── Module / Definitions ─────────────────────────────────────────
 
     /// Top-level entry: compile a parsed [`Module`] into bytecode.
-    pub(crate) fn compile_module_ast(&mut self, module: &Module) -> bool {
+    pub(crate) fn compile_module_ast(&mut self, module: &Module) {
         for def in &module.definitions {
             self.compile_definition_ast(def);
         }
+    }
 
-        // Check for undefined forward-referenced module variables.
+    /// Report module variables that are used but not defined anywhere.
+    pub(crate) fn check_undefined_variables(&mut self) {
         if !self.had_error {
             let undefined_vars: Vec<_> = self
                 .module_variables
@@ -65,8 +61,6 @@ impl Compiler<'_> {
                 );
             }
         }
-
-        !self.had_error
     }
 
     pub(crate) fn compile_definition_ast(&mut self, def: &Definition) {
@@ -176,34 +170,27 @@ impl Compiler<'_> {
                 else_branch,
             } => {
                 self.compile_expr_ast(condition);
-                let if_jump = self.emit_jump_at(Instruction::JumpIf(0xFFFF), span);
+                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
 
                 self.compile_stmt_ast(then_branch);
 
                 if let Some(else_br) = else_branch {
-                    let else_jump = self.emit_jump_at(Instruction::Jump(0xFFFF), span);
-                    self.patch_jump(if_jump);
+                    let else_jump = self.emit_jump(Instruction::Jump(0), span);
+                    self.patch_jump(if_jump, then_branch.span);
                     self.compile_stmt_ast(else_br);
-                    self.patch_jump(else_jump);
+                    self.patch_jump(else_jump, else_br.span);
                 } else {
-                    self.patch_jump(if_jump);
+                    self.patch_jump(if_jump, then_branch.span);
                 }
             }
             StmtKind::While { condition, body } => {
-                let loop_start = self.bytecode.len();
-                self.start_loop(loop_start);
+                self.start_loop();
 
                 self.compile_expr_ast(condition);
                 self.test_exit_loop();
 
-                {
-                    let body_start = self.bytecode.len();
-                    if let Some(ref mut loop_info) = self.current_loop {
-                        loop_info.body = body_start;
-                    }
-                }
                 self.compile_stmt_ast(body);
-                self.end_loop();
+                self.end_loop(body.span);
             }
             StmtKind::For {
                 variable,
@@ -214,10 +201,7 @@ impl Compiler<'_> {
                 self.compile_for_ast(variable, variable_span, sequence, body);
             }
             StmtKind::Return(expr) => {
-                let in_initializer = self
-                    .get_enclosing_class()
-                    .as_ref()
-                    .is_some_and(|c| c.borrow().is_initializer);
+                let in_initializer = self.is_initializer();
 
                 if let Some(return_expr) = expr {
                     if in_initializer {
@@ -237,8 +221,12 @@ impl Compiler<'_> {
                     return;
                 }
                 let scope_depth = self.current_loop.as_ref().unwrap().scope_depth;
+                self.current_span = span;
                 self.discard_locals(scope_depth + 1);
-                self.emit_at(Instruction::Jump(0xFFFF), span);
+                let jump = self.emit_jump(Instruction::Jump(0), span);
+                if let Some(ref mut loop_info) = self.current_loop {
+                    loop_info.breaks.push(jump);
+                }
             }
             StmtKind::Continue => {
                 if self.current_loop.is_none() {
@@ -249,12 +237,10 @@ impl Compiler<'_> {
                     let l = self.current_loop.as_ref().unwrap();
                     (l.scope_depth, l.start)
                 };
+                self.current_span = span;
                 self.discard_locals(scope_depth + 1);
-                let offset = self.bytecode.len() - loop_start + 1;
-                if offset > 0xffff {
-                    self.error_at_span(span, "Loop body too large");
-                } else {
-                    self.emit_at(Instruction::Loop(offset as u16), span);
+                if !self.code.push_loop(loop_start, span) {
+                    self.error_jump_too_far(span);
                 }
             }
             StmtKind::Block(definitions) => {
@@ -289,8 +275,7 @@ impl Compiler<'_> {
         let iter_slot = iter_index.to_stack_slot(self.in_function);
 
         // while (iter_ = seq_.iterate(iter_))
-        let loop_start = self.bytecode.len();
-        self.start_loop(loop_start);
+        self.start_loop();
 
         self.emit_at(Instruction::LoadLocal(seq_slot.as_u8()), span);
         self.emit_at(Instruction::LoadLocal(iter_slot.as_u8()), span);
@@ -307,16 +292,10 @@ impl Compiler<'_> {
         self.add_local(var_name.to_string());
 
         // body
-        {
-            let body_start = self.bytecode.len();
-            if let Some(ref mut loop_info) = self.current_loop {
-                loop_info.body = body_start;
-            }
-        }
         self.compile_stmt_ast(body);
 
         self.end_scope();
-        self.end_loop();
+        self.end_loop(body.span);
         self.end_scope();
     }
 }

@@ -1,17 +1,19 @@
 //! Rich error rendering using ariadne.
 //!
-//! Converts Wren's structured [`Diagnostic`] data into beautifully formatted
+//! Converts Wren's structured diagnostic data into beautifully formatted
 //! error output with source context, underlines, and colors.
 
 use ariadne::{Color, ColorGenerator, Label, Report, ReportKind, Source};
-use wren_syntax::ast::{Diagnostic, Severity};
+use wren_core::CompileError;
+use wren_syntax::ast::Severity;
 
 /// Render compile errors with source context to stderr.
-pub fn render_compile_errors(diagnostics: &[Diagnostic], source: &str, module: &str) {
+pub fn render_compile_error(error: &CompileError) {
+    let (source, module) = (error.source.as_str(), error.module.as_str());
     let mut colors = ColorGenerator::new();
     let src = Source::from(source);
 
-    for diag in diagnostics {
+    for diag in &error.diagnostics {
         let kind = match diag.severity {
             Severity::Error => ReportKind::Error,
             Severity::Warning => ReportKind::Warning,

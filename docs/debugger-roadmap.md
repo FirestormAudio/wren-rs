@@ -17,7 +17,7 @@ per-line change-detection polling of watched slots inside the debug hook. Cost
 scales with the number of watches, not the program.
 
 **`setVariable`.** Writing values back from the client. The evaluator
-(`eval_node` in `crates/wren-core/src/vm/debug.rs`) is deliberately read-only and
+(`eval_node` in `crates/wren-core/src/vm/debug/eval.rs`) is deliberately read-only and
 never re-enters the VM; assignment would need a way to store into a live frame
 slot without running bytecode.
 
@@ -52,8 +52,6 @@ Feature-off builds are byte-identical either way.
 These are consequences of the C VM's data model rather than unfinished work, and
 are unlikely to change:
 
-- **Modules are keyed by file stem**, so two `.wren` files with the same basename
-  in different directories are not distinguished by `setBreakpoints`.
 - **Function names carry no class prefix** (`Foo.bar` and `Bar.bar` both match a
   breakpoint on `bar`), and every anonymous closure is named `<block>`.
 - **Only the current fiber and its caller chain are enumerable** as DAP threads;
@@ -68,5 +66,5 @@ The design specs and implementation plans that guided this work lived in
 history — `git log --diff-filter=D --stat -- docs/superpowers` will find the
 removal commit. Architecture rationale that outlived those documents now
 lives next to the code it explains: the parked-hook / thread-local dispatch model
-at the top of `crates/wren-core/src/vm/debug.rs`, and the build-time C patching
-strategy with its anchor assertions in `crates/wren-core/build.rs`.
+at the top of `crates/wren-core/src/vm/debug/mod.rs`, and the build-time C patching
+in `crates/wren-vm-sys/build.rs`.

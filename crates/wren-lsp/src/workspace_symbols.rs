@@ -13,14 +13,7 @@ pub fn workspace_symbols(documents: &DocumentStore, query: &str) -> Vec<SymbolIn
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
-    for entry in documents.iter() {
-        let uri_str = entry.key();
-        let doc = entry.value();
-        let uri = match Url::parse(uri_str) {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-
+    for (uri, doc) in documents.all() {
         for def in &doc.index.definitions {
             // Skip locals/parameters — only top-level and class-member symbols
             if matches!(

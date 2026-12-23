@@ -1,6 +1,6 @@
 // Tests for the `wren` facade crate re-exports.
 
-use wren::{CBackendError, WrenVm};
+use wren::{WrenError, WrenVm};
 
 #[test]
 fn test_vm_creation() {
@@ -29,8 +29,8 @@ fn test_compile_error() {
 
     assert!(result.is_err());
     match result.unwrap_err() {
-        CBackendError::CompileError { diagnostics, .. } => {
-            assert!(!diagnostics.is_empty());
+        WrenError::Compile(error) => {
+            assert!(!error.diagnostics.is_empty());
         }
         other => panic!("Expected CompileError, got: {other:?}"),
     }
@@ -44,8 +44,8 @@ fn test_runtime_error() {
 
     assert!(result.is_err());
     match result.unwrap_err() {
-        CBackendError::RuntimeError(msg) => {
-            assert!(msg.contains("boom"), "Expected 'boom' in: {msg}");
+        WrenError::Runtime(error) => {
+            assert_eq!(error.message, "boom");
         }
         other => panic!("Expected RuntimeError, got: {other:?}"),
     }
@@ -53,10 +53,15 @@ fn test_runtime_error() {
 
 #[test]
 fn test_version_constants() {
-    assert_eq!(wren::VERSION_MAJOR, 0);
-    assert_eq!(wren::VERSION_MINOR, 4);
-    assert_eq!(wren::VERSION_PATCH, 0);
-    assert_eq!(wren::VERSION_STRING, "0.4.0");
+    let numbers = [
+        wren::VERSION_MAJOR,
+        wren::VERSION_MINOR,
+        wren::VERSION_PATCH,
+    ];
+    assert_eq!(
+        numbers.map(|n| n.to_string()).join("."),
+        wren::VERSION_STRING
+    );
 }
 
 #[test]

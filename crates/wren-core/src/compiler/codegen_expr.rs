@@ -8,6 +8,7 @@ use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
 use crate::compiler::Instruction;
+use crate::objects::UpvalueCapture;
 use crate::value::Value;
 
 use super::types::MethodSignature;
@@ -85,35 +86,19 @@ impl Compiler<'_> {
             } => {
                 self.compile_expr_ast(left);
                 self.compile_expr_ast(right);
-                // For common arithmetic/comparison operators, emit specialized
-                // numeric fast-path instructions that inline the Num case and
-                // fall back to normal method dispatch for non-Num operands.
-                if let Some(fast_instr_fn) = numeric_fast_path_instruction(*op) {
-                    let method_name = binary_op_method(*op);
-                    let sig = MethodSignature::new(
-                        String::from(method_name),
-                        MethodSignatureType::Method,
-                        1,
-                    );
-                    let sig_string = sig.to_signature_string();
-                    let symbol = self.vm.intern_method(&sig_string) as u16;
-                    self.emit_at(fast_instr_fn(symbol), span);
-                } else {
-                    let method_name = binary_op_method(*op);
-                    self.emit_call_ast(1, method_name, false, span);
-                }
+                self.emit_call_ast(1, binary_op_method(*op), false, span);
             }
             ExprKind::LogicalAnd { left, right } => {
                 self.compile_expr_ast(left);
-                let jump = self.emit_jump_at(Instruction::And(0xFFFF), span);
+                let jump = self.emit_jump(Instruction::And(0), span);
                 self.compile_expr_ast(right);
-                self.patch_jump(jump);
+                self.patch_jump(jump, right.span);
             }
             ExprKind::LogicalOr { left, right } => {
                 self.compile_expr_ast(left);
-                let jump = self.emit_jump_at(Instruction::Or(0xFFFF), span);
+                let jump = self.emit_jump(Instruction::Or(0), span);
                 self.compile_expr_ast(right);
-                self.patch_jump(jump);
+                self.patch_jump(jump, right.span);
             }
             ExprKind::Is { value, type_expr } => {
                 self.compile_expr_ast(value);
@@ -126,12 +111,12 @@ impl Compiler<'_> {
                 else_expr,
             } => {
                 self.compile_expr_ast(condition);
-                let if_jump = self.emit_jump_at(Instruction::JumpIf(0xFFFF), span);
+                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
                 self.compile_expr_ast(then_expr);
-                let else_jump = self.emit_jump_at(Instruction::Jump(0xFFFF), span);
-                self.patch_jump(if_jump);
+                let else_jump = self.emit_jump(Instruction::Jump(0), span);
+                self.patch_jump(if_jump, then_expr.span);
                 self.compile_expr_ast(else_expr);
-                self.patch_jump(else_jump);
+                self.patch_jump(else_jump, else_expr.span);
             }
             ExprKind::DotCall {
                 receiver,
@@ -481,6 +466,10 @@ impl Compiler<'_> {
             }
         } else if let Some(ancestor_idx) = self.find_enclosing_class_ancestor() {
             if self.ancestors[ancestor_idx].resolve_local(name).is_none() {
+                if self.ancestors[ancestor_idx].locals.len() >= MAX_LOCALS {
+                    self.error_at_span(span, TOO_MANY_LOCALS);
+                    return;
+                }
                 let depth = self.ancestors[ancestor_idx].scope_depth;
                 self.ancestors[ancestor_idx].locals.push(Local {
                     name: name.to_string(),
@@ -488,9 +477,8 @@ impl Compiler<'_> {
                     is_upvalue: false,
                 });
                 self.ancestors[ancestor_idx]
-                    .bytecode
-                    .push(Instruction::Null);
-                self.ancestors[ancestor_idx].source_spans.push(span);
+                    .code
+                    .push(Instruction::Null, span);
             }
         }
     }
@@ -568,31 +556,13 @@ impl Compiler<'_> {
         let signature =
             MethodSignature::new(String::from(method_name), sig_type, arg_count as usize);
         let signature_string = signature.to_signature_string();
-        let method_symbol = self.vm.intern_method(&signature_string);
+        let method_symbol = self.method_symbol(&signature_string);
 
-        let instruction = match arg_count {
-            0 => Instruction::Call0(method_symbol as u16),
-            1 => Instruction::Call1(method_symbol as u16),
-            2 => Instruction::Call2(method_symbol as u16),
-            3 => Instruction::Call3(method_symbol as u16),
-            4 => Instruction::Call4(method_symbol as u16),
-            5 => Instruction::Call5(method_symbol as u16),
-            6 => Instruction::Call6(method_symbol as u16),
-            7 => Instruction::Call7(method_symbol as u16),
-            8 => Instruction::Call8(method_symbol as u16),
-            9 => Instruction::Call9(method_symbol as u16),
-            10 => Instruction::Call10(method_symbol as u16),
-            11 => Instruction::Call11(method_symbol as u16),
-            12 => Instruction::Call12(method_symbol as u16),
-            13 => Instruction::Call13(method_symbol as u16),
-            14 => Instruction::Call14(method_symbol as u16),
-            15 => Instruction::Call15(method_symbol as u16),
-            16 => Instruction::Call16(method_symbol as u16),
-            _ => {
-                self.error_at_span(span, "Too many arguments");
-                return;
-            }
-        };
+        if arg_count > MAX_ARGUMENTS {
+            self.error_at_span(span, "Too many arguments");
+            return;
+        }
+        let instruction = Instruction::Call(arg_count, method_symbol);
         self.emit_at(instruction, span);
     }
 
@@ -644,179 +614,63 @@ impl Compiler<'_> {
 
     // ─── Super ────────────────────────────────────────────────────────
 
-    fn compile_super_ast(&mut self, super_expr: &SuperExpr, span: Span) {
-        let enclosing_class = self.get_enclosing_class();
-        if enclosing_class.is_none() {
+    fn compile_super_ast(&mut self, call: &SuperExpr, span: Span) {
+        let Some(class) = self.get_enclosing_class() else {
             self.error_at_span(span, "Cannot use 'super' outside of a method.");
-            self.emit_at(Instruction::Null, span);
             return;
-        }
-
-        let class_rc = enclosing_class.as_ref().unwrap();
-        let in_static = class_rc.borrow().in_static;
-
-        if in_static {
-            self.emit_at(Instruction::LoadLocal(0), span);
-            return;
-        }
+        };
 
         // Load 'this'
         let variable = self.resolve_nonmodule("this");
         self.emit_variable_load(variable, span);
 
-        match super_expr {
-            SuperExpr::Named { method, args, .. } => {
-                let mut arg_count: u8 = 0;
-                if let Some(arg_list) = args {
-                    for arg in arg_list {
-                        self.compile_expr_ast(arg);
-                        arg_count += 1;
-                    }
-                }
-                self.emit_super_call_ast(arg_count, method, span);
-            }
-            SuperExpr::Unnamed { args } => {
-                let signature = {
-                    let sig_option = class_rc.borrow().current_signature.clone();
-                    sig_option
-                };
-                let enclosing_sig = match &signature {
-                    Some(sig) => sig.clone(),
-                    None => {
-                        self.error_at_span(span, "super() requires an enclosing method");
-                        return;
-                    }
-                };
-                let mut arg_count: u8 = 0;
-                for arg in args {
-                    self.compile_expr_ast(arg);
-                    arg_count += 1;
-                }
-                // Create a signature with the enclosing method's name and type,
-                // but with the arity from this super call
-                let super_sig = MethodSignature::new(
-                    enclosing_sig.name.clone(),
-                    enclosing_sig.sig_type,
-                    arg_count as usize,
-                );
-                self.emit_super_call_with_signature(arg_count, &super_sig, span);
-            }
-            SuperExpr::Bare => {
-                let is_in_initializer = class_rc.borrow().is_initializer;
-                if is_in_initializer {
-                    self.error_at_span(span, "A constructor must have parentheses.");
-                    return;
-                }
-                let signature = class_rc.borrow().current_signature.clone();
-                let enclosing_sig = match &signature {
-                    Some(sig) => sig.clone(),
-                    None => {
-                        self.error_at_span(span, "super requires an enclosing method");
-                        return;
-                    }
-                };
-                // Bare `super` always calls the getter with the same name (0 arity)
-                let getter_sig = MethodSignature::new(
-                    enclosing_sig.name.clone(),
-                    MethodSignatureType::Getter,
-                    0,
-                );
-                self.emit_super_call_with_signature(0, &getter_sig, span);
-            }
+        for child in call.children() {
+            self.compile_expr_ast(child);
         }
-    }
 
-    /// Emit a Super* instruction using the enclosing method's signature.
-    /// This is used for `super()` and `super` (bare) calls.
-    fn emit_super_call_with_signature(
-        &mut self,
-        arg_count: u8,
-        enclosing_sig: &MethodSignature,
-        span: Span,
-    ) {
-        // Use the enclosing method's signature type for the super call
-        let signature_string = enclosing_sig.to_signature_string();
-        let method_symbol = self.vm.intern_method(&signature_string);
-
-        let instruction = match arg_count {
-            0 => Instruction::Super0(method_symbol as u16, 0xFFFF),
-            1 => Instruction::Super1(method_symbol as u16, 0xFFFF),
-            2 => Instruction::Super2(method_symbol as u16, 0xFFFF),
-            3 => Instruction::Super3(method_symbol as u16, 0xFFFF),
-            4 => Instruction::Super4(method_symbol as u16, 0xFFFF),
-            5 => Instruction::Super5(method_symbol as u16, 0xFFFF),
-            6 => Instruction::Super6(method_symbol as u16, 0xFFFF),
-            7 => Instruction::Super7(method_symbol as u16, 0xFFFF),
-            8 => Instruction::Super8(method_symbol as u16, 0xFFFF),
-            9 => Instruction::Super9(method_symbol as u16, 0xFFFF),
-            10 => Instruction::Super10(method_symbol as u16, 0xFFFF),
-            11 => Instruction::Super11(method_symbol as u16, 0xFFFF),
-            12 => Instruction::Super12(method_symbol as u16, 0xFFFF),
-            13 => Instruction::Super13(method_symbol as u16, 0xFFFF),
-            14 => Instruction::Super14(method_symbol as u16, 0xFFFF),
-            15 => Instruction::Super15(method_symbol as u16, 0xFFFF),
-            16 => Instruction::Super16(method_symbol as u16, 0xFFFF),
-            _ => {
-                self.error_at_span(span, "Too many arguments");
-                return;
-            }
-        };
-        self.emit_at(instruction, span);
-    }
-
-    /// Emit a Super* instruction for named super calls like `super.foo()`.
-    fn emit_super_call_ast(&mut self, arg_count: u8, method_name: &str, span: Span) {
-        let is_in_initializer = self
-            .get_enclosing_class()
-            .as_ref()
-            .is_some_and(|c| c.borrow().is_initializer);
-
-        let sig_type = if is_in_initializer {
-            MethodSignatureType::Initializer
-        } else if arg_count == 0 {
-            MethodSignatureType::Getter
-        } else {
+        let arity = call.children().count();
+        let mut sig_type = if call.value.is_some() {
+            MethodSignatureType::Setter
+        } else if call.args.is_some() || call.block_arg.is_some() {
             MethodSignatureType::Method
+        } else {
+            MethodSignatureType::Getter
         };
-
-        let signature =
-            MethodSignature::new(String::from(method_name), sig_type, arg_count as usize);
-        let signature_string = signature.to_signature_string();
-        let method_symbol = self.vm.intern_method(&signature_string);
-
-        let instruction = match arg_count {
-            0 => Instruction::Super0(method_symbol as u16, 0xFFFF),
-            1 => Instruction::Super1(method_symbol as u16, 0xFFFF),
-            2 => Instruction::Super2(method_symbol as u16, 0xFFFF),
-            3 => Instruction::Super3(method_symbol as u16, 0xFFFF),
-            4 => Instruction::Super4(method_symbol as u16, 0xFFFF),
-            5 => Instruction::Super5(method_symbol as u16, 0xFFFF),
-            6 => Instruction::Super6(method_symbol as u16, 0xFFFF),
-            7 => Instruction::Super7(method_symbol as u16, 0xFFFF),
-            8 => Instruction::Super8(method_symbol as u16, 0xFFFF),
-            9 => Instruction::Super9(method_symbol as u16, 0xFFFF),
-            10 => Instruction::Super10(method_symbol as u16, 0xFFFF),
-            11 => Instruction::Super11(method_symbol as u16, 0xFFFF),
-            12 => Instruction::Super12(method_symbol as u16, 0xFFFF),
-            13 => Instruction::Super13(method_symbol as u16, 0xFFFF),
-            14 => Instruction::Super14(method_symbol as u16, 0xFFFF),
-            15 => Instruction::Super15(method_symbol as u16, 0xFFFF),
-            16 => Instruction::Super16(method_symbol as u16, 0xFFFF),
-            _ => {
-                self.error_at_span(span, "Too many arguments");
+        let name = if let Some((name, _)) = &call.method {
+            name.clone()
+        } else {
+            let enclosing = class.borrow().current_signature.clone();
+            let Some(enclosing) = enclosing else {
+                self.error_at_span(span, "Cannot use 'super' outside of a method.");
                 return;
+            };
+            if enclosing.sig_type == MethodSignatureType::Initializer {
+                if sig_type != MethodSignatureType::Method {
+                    self.error_at_span(
+                        span,
+                        "A superclass constructor must have an argument list.",
+                    );
+                }
+                sig_type = MethodSignatureType::Initializer;
             }
+            enclosing.name
         };
-        self.emit_at(instruction, span);
+
+        if arity > MAX_ARGUMENTS as usize {
+            self.error_at_span(span, "Too many arguments");
+            return;
+        }
+        let symbol =
+            self.method_symbol(&MethodSignature::new(name, sig_type, arity).to_signature_string());
+        // The superclass is filled in when the method is bound. Every super call
+        // in a function has the same one, so they can share a constant.
+        let superclass = self.make_constant(Value::Null);
+        self.emit_at(Instruction::Super(arity as u8, symbol, superclass), span);
     }
 
     // ─── Block / Closure ──────────────────────────────────────────────
 
     fn compile_block_ast(&mut self, block: &BlockExpr, span: Span) {
-        let mut function = crate::objects::ObjFunction::new();
-        function.arity = block.params.len();
-        function.name = Some(String::from("<block>"));
-
         let parent_in_function = self.in_function;
         self.push_scope();
         self.begin_scope();
@@ -848,28 +702,7 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        let mut body_bytecode = child_state.bytecode;
-        let mut body_constants = child_state.constants;
-        let mut body_spans = child_state.source_spans;
-
-        // Run optimization passes on the closure body.
-        if !child_state.had_error {
-            let intern_fn = |name: &str| -> u32 { self.vm.intern_method(name) };
-            super::optimize::optimize_function_body(
-                &mut body_bytecode,
-                &mut body_constants,
-                &mut body_spans,
-                &intern_fn,
-            );
-        }
-
-        function.instructions = body_bytecode;
-        function.constants = body_constants;
-        function.source_spans = body_spans;
-        function.debug_locals = child_state.debug_locals;
-        function.upvalue_count = child_state.num_upvalues;
-
-        function.upvalue_captures = (0..child_state.num_upvalues)
+        let captures: Vec<_> = (0..child_state.num_upvalues)
             .map(|i| {
                 let is_local = child_state.upvalues[i].is_local;
                 let index = child_state.upvalues[i].index;
@@ -879,9 +712,9 @@ impl Compiler<'_> {
                     index
                 };
                 if is_local {
-                    crate::objects::UpvalueCapture::Local(stack_index as u8)
+                    UpvalueCapture::Local(stack_index as u8)
                 } else {
-                    crate::objects::UpvalueCapture::Upvalue(stack_index as u8)
+                    UpvalueCapture::Upvalue(stack_index as u8)
                 }
             })
             .collect();
@@ -896,31 +729,17 @@ impl Compiler<'_> {
             }
         }
 
-        let function_value = self.vm.store_function(function);
-        let constant_index = self.make_constant(function_value);
-        self.emit_at(Instruction::Closure(constant_index), span);
+        self.emit_closure(
+            child_state.code,
+            String::from("<block>"),
+            block.params.len(),
+            captures,
+            span,
+        );
     }
 }
 
 // ─── Utility functions ──────────────────────────────────────────────────────
-
-/// Returns a constructor for the specialized numeric fast-path instruction
-/// for the given binary operator, or `None` if no fast-path exists.
-fn numeric_fast_path_instruction(op: BinaryOp) -> Option<fn(u16) -> Instruction> {
-    match op {
-        BinaryOp::Add => Some(Instruction::AddNumFallback),
-        BinaryOp::Subtract => Some(Instruction::SubNumFallback),
-        BinaryOp::Multiply => Some(Instruction::MulNumFallback),
-        BinaryOp::Divide => Some(Instruction::DivNumFallback),
-        BinaryOp::Modulo => Some(Instruction::ModNumFallback),
-        BinaryOp::LessThan => Some(Instruction::LtNumFallback),
-        BinaryOp::GreaterThan => Some(Instruction::GtNumFallback),
-        BinaryOp::LessEqual => Some(Instruction::LteNumFallback),
-        BinaryOp::GreaterEqual => Some(Instruction::GteNumFallback),
-        // ==, !=, bitwise ops, range ops — no fast path (need special semantics)
-        _ => None,
-    }
-}
 
 /// Map a `BinaryOp` to the Wren method name.
 fn binary_op_method(op: BinaryOp) -> &'static str {

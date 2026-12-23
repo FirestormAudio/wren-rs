@@ -54,7 +54,6 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
     let breakpoints = Breakpoints::new(std::collections::HashSet::new());
     let pause = Pause::new();
     let exc_filters = ExceptionFilters::new();
-    let registry = crate::session::ModuleRegistry::new();
     let detach = wren_core::vm::Detach::new();
     let function_breakpoints = wren_core::vm::FunctionBreakpoints::new();
     let driver = spawn_driver(DriverContext {
@@ -63,7 +62,6 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
         breakpoints: breakpoints.clone(),
         pause: pause.clone(),
         exc_filters: exc_filters.clone(),
-        registry: registry.clone(),
         detach: detach.clone(),
         function_breakpoints: function_breakpoints.clone(),
     });
@@ -119,15 +117,7 @@ pub fn run(mut reader: impl BufRead, writer: impl Write + Send + 'static, mode: 
             "setBreakpoints" => {
                 let args = &message["arguments"];
                 let path = args["source"]["path"].as_str().unwrap_or("");
-                let module = std::path::Path::new(path)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !path.is_empty() && !module.is_empty() {
-                    let abs = std::fs::canonicalize(path)
-                        .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
-                    registry.record(&module, &abs);
-                }
+                let module = crate::session::module_for(path);
                 let specs: std::collections::HashMap<i32, BreakpointSpec> = args["breakpoints"]
                     .as_array()
                     .map(|a| {

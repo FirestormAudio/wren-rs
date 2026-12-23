@@ -1,0 +1,5 @@
+error: a foreign class can only have one constructor
+  --> tests/fail/two_constructors.rs:11:5
+   |
+11 |     fn b() -> Self { Self }
+   |     ^^

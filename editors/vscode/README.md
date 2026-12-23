@@ -109,9 +109,7 @@ continue/step buttons advance the whole VM (all fibers), not a single fiber.
 
 **Multi-file programs**: `import`ed modules run under the debugger. Set
 breakpoints in any imported `.wren` file; the call stack shows the correct
-source file for each frame. Note: modules are identified by file **stem** (the
-filename without `.wren`), so two files with the same basename in different
-directories are not distinguished. Flat project layouts are unaffected.
+source file for each frame.
 
 **TCP attach / `--inspect` mode**: run `wren --inspect[=PORT] script.wren` in a
 terminal to start the Wren script under a DAP TCP server (default port 4711).

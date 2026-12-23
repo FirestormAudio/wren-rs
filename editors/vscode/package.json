@@ -2,7 +2,7 @@
   "name": "wren-language",
   "displayName": "Wren Language",
   "description": "Full Wren language support: syntax highlighting, diagnostics, go-to-definition, find references, rename, hover, completion, signature help, semantic tokens, formatting, code actions, code lens, call hierarchy, inlay hints, and more — powered by the Wren LSP server.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "wren-lang",
   "license": "MIT",
   "repository": {

@@ -7,8 +7,10 @@ use wren_syntax::ast::Diagnostic;
 use wren_syntax::span::Span;
 
 use crate::compiler::Instruction;
+use crate::objects::UpvalueCapture;
 use crate::value::Value;
 
+use super::code::{Code, Jump};
 use super::types::*;
 use super::Compiler;
 
@@ -45,68 +47,60 @@ impl Compiler<'_> {
 
     /// Emit an instruction
     pub(crate) fn emit_instruction(&mut self, instruction: Instruction) {
-        self.bytecode.push(instruction);
-        self.source_spans.push(self.current_span);
+        self.code.push(instruction, self.current_span);
     }
 
     /// Add a constant to the constant table
     pub(crate) fn make_constant(&mut self, value: Value) -> u16 {
-        // Deduplicate constants: check if this value already exists
-        for (i, existing) in self.constants.iter().enumerate() {
-            match (&value, existing) {
-                (Value::Number(a), Value::Number(b))
-                    if a.to_bits() == b.to_bits() => {
-                        return i as u16;
-                    }
-                (Value::Null, Value::Null)
-                | (Value::True, Value::True)
-                | (Value::False, Value::False) => {
-                    return i as u16;
-                }
-                (Value::String(a), Value::String(b))
-                    // StringIds are deduped — same id means same content.
-                    if a == b => {
-                        return i as u16;
-                    }
-                (Value::Function(_), Value::Function(_)) => {
-                    // Functions are not deduped — never merge.
-                }
-                _ => {}
-            }
-        }
-
-        if self.constants.len() >= 0x10000 {
-            self.error("Too many constants in one chunk");
-            return 0;
-        }
-
-        self.constants.push(value);
-        (self.constants.len() - 1) as u16
+        self.code.constant(value).unwrap_or_else(|| {
+            self.error("A function may only contain 65536 unique constants.");
+            0
+        })
     }
 
-    /// Emit a jump instruction and return its location for later patching
-    /// Returns the offset of the jump's placeholder operand
-    pub(crate) fn emit_jump(&mut self, instruction: Instruction) -> usize {
-        self.bytecode.push(instruction);
-        self.source_spans.push(self.current_span);
-        self.bytecode.len() - 1
+    /// The symbol of a method, given its full signature.
+    pub(crate) fn method_symbol(&mut self, signature: &str) -> u16 {
+        let symbol = self.vm.intern_method(signature);
+        u16::try_from(symbol).unwrap_or_else(|_| {
+            self.error("Too many different method names.");
+            0
+        })
     }
 
-    /// Patch a previously emitted jump instruction
-    pub(crate) fn patch_jump(&mut self, index: usize) {
-        let jump = self.bytecode.len() - index - 1;
-        if jump > 0xffff {
-            self.error("Too much code to jump over");
-            return;
-        }
+    /// Emit a forward jump, to be completed by [`patch_jump`](Self::patch_jump).
+    pub(crate) fn emit_jump(&mut self, instruction: Instruction, span: Span) -> Jump {
+        self.current_span = span;
+        self.code.push_jump(instruction, span)
+    }
 
-        self.bytecode[index] = match self.bytecode[index] {
-            Instruction::JumpIf(_) => Instruction::JumpIf(jump as u16),
-            Instruction::Jump(_) => Instruction::Jump(jump as u16),
-            Instruction::Or(_) => Instruction::Or(jump as u16),
-            Instruction::And(_) => Instruction::And(jump as u16),
-            _ => panic!("Expected jump instruction"),
-        };
+    /// Make `jump` go to the next instruction. `skipped` is the code that is
+    /// jumped over.
+    pub(crate) fn patch_jump(&mut self, jump: Jump, skipped: Span) {
+        if !self.code.patch_jump(jump) {
+            self.error_jump_too_far(skipped);
+        }
+    }
+
+    /// Report the error where `skipped` ends.
+    pub(crate) fn error_jump_too_far(&mut self, skipped: Span) {
+        let end = Span::new(skipped.end.saturating_sub(1), skipped.end);
+        self.error_at_span(end, "Too much code to jump over.");
+    }
+
+    /// Emit a closure over a function that was just compiled.
+    pub(crate) fn emit_closure(
+        &mut self,
+        code: Code,
+        name: String,
+        arity: usize,
+        captures: Vec<UpvalueCapture>,
+        span: Span,
+    ) {
+        let capture_count = captures.len();
+        let function = code.into_function(name, arity, captures);
+        let constant = self.make_constant(self.vm.store_function(function));
+        self.current_span = span;
+        self.code.push_closure(constant, capture_count, span);
     }
 
     /// Begin a new scope
@@ -117,7 +111,7 @@ impl Compiler<'_> {
     /// End current scope
     pub(crate) fn end_scope(&mut self) {
         #[cfg(feature = "debug")]
-        let scope_end_ip = self.bytecode.len() as u32;
+        let scope_end_ip = self.code.len() as u32;
 
         self.scope_depth -= 1;
 
@@ -128,9 +122,14 @@ impl Compiler<'_> {
             {
                 // After pop, self.locals.len() == the slot index of the popped local.
                 let slot = self.locals.len() as u8;
-                if let Some(pos) = self.open_locals.iter().rposition(|(_, s, _)| *s == slot) {
-                    let (name, slot, start) = self.open_locals.remove(pos);
-                    self.debug_locals.push(DebugLocal {
+                if let Some(pos) = self
+                    .code
+                    .open_locals
+                    .iter()
+                    .rposition(|(_, s, _)| *s == slot)
+                {
+                    let (name, slot, start) = self.code.open_locals.remove(pos);
+                    self.code.debug_locals.push(DebugLocal {
                         name,
                         slot,
                         start,
@@ -147,82 +146,41 @@ impl Compiler<'_> {
         }
     }
 
-    /// Discard locals at or above the given depth (for break/continue)
-    /// Emits runtime instructions but doesn't modify the locals array -
-    /// the locals will be properly removed by end_scope()
+    /// Pop the locals at or above the given depth before a `break` or
+    /// `continue`. They stay in scope for the code after it.
     pub(crate) fn discard_locals(&mut self, depth: i32) {
-        // Iterate over locals that need to be discarded, but don't remove them yet
-        let mut _count = 0;
-        for i in (0..self.locals.len()).rev() {
-            if self.locals[i].depth >= depth {
-                _count += 1;
-                // If this local is captured as an upvalue, close it
-                if self.locals[i].is_upvalue {
-                    self.emit_instruction(Instruction::CloseUpvalue);
-                } else {
-                    self.emit_instruction(Instruction::Pop);
-                }
-            } else {
+        for local in self.locals.iter().rev() {
+            if local.depth < depth {
                 break;
             }
+            let instruction = if local.is_upvalue {
+                Instruction::CloseUpvalue
+            } else {
+                Instruction::Pop
+            };
+            self.code.push_untracked(instruction, self.current_span);
         }
     }
 
     /// Call a method with given arity
     pub(crate) fn call_method(&mut self, arg_count: usize, signature: &str) {
-        let symbol = self.vm.intern_method(signature);
-        let opcode = match arg_count {
-            0 => Instruction::Call0(symbol as u16),
-            1 => Instruction::Call1(symbol as u16),
-            2 => Instruction::Call2(symbol as u16),
-            3 => Instruction::Call3(symbol as u16),
-            4 => Instruction::Call4(symbol as u16),
-            5 => Instruction::Call5(symbol as u16),
-            6 => Instruction::Call6(symbol as u16),
-            7 => Instruction::Call7(symbol as u16),
-            8 => Instruction::Call8(symbol as u16),
-            9 => Instruction::Call9(symbol as u16),
-            10 => Instruction::Call10(symbol as u16),
-            11 => Instruction::Call11(symbol as u16),
-            12 => Instruction::Call12(symbol as u16),
-            13 => Instruction::Call13(symbol as u16),
-            14 => Instruction::Call14(symbol as u16),
-            15 => Instruction::Call15(symbol as u16),
-            16 => Instruction::Call16(symbol as u16),
-            _ => {
-                self.error("Too many arguments to method call");
-                return;
-            }
-        };
-        self.emit_instruction(opcode);
+        let symbol = self.method_symbol(signature);
+        if arg_count > MAX_ARGUMENTS as usize {
+            self.error("Too many arguments to method call");
+            return;
+        }
+        self.emit_instruction(Instruction::Call(arg_count as u8, symbol));
     }
 
-    /// Load a core library variable (List, Map, String, etc.)
+    /// Load a class that is built into every module, such as `List`. The code
+    /// that uses it does not name it, so local variables do not matter.
     pub(crate) fn load_core_variable(&mut self, name: &str) {
-        // Core variables like List and Map are defined in core.wren
-        // They should be available as module-level variables
-        let var = self.resolve_nonmodule(name);
-
-        match var {
-            Variable::Local(index) => {
-                let slot = index.to_stack_slot(self.in_function);
-                self.emit_instruction(Instruction::LoadLocal(slot.as_u8()));
-            }
-            Variable::Upvalue(index) => {
-                // Upvalues use direct indexing (no adjustment needed)
-                self.emit_instruction(Instruction::LoadUpvalue(index as u8));
-            }
-            Variable::Module => {
-                // Look up or declare as module variable
-                let line = self.line_for_span(self.current_span);
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    // Forward reference
-                    module_index = self.declare_module_variable(name, line, self.current_span);
-                }
-                self.emit_instruction(Instruction::LoadModuleVar(module_index as u16));
-            }
+        let mut index = self.find_module_variable(name);
+        if index == -1 {
+            let line = self.line_for_span(self.current_span);
+            index = self.declare_module_variable(name, line, self.current_span);
         }
+        self.emit_instruction(Instruction::LoadModuleVar(index as u16));
     }
 
     /// Add local variable
@@ -245,9 +203,8 @@ impl Compiler<'_> {
         }
 
         // Check if we've exceeded the maximum number of locals
-        // Slot 0 is reserved for closure/receiver, so we can have at most 255 user locals
-        if self.locals.len() >= 256 {
-            self.error("Cannot have more than 255 local variables in scope");
+        if self.locals.len() >= MAX_LOCALS {
+            self.error(TOO_MANY_LOCALS);
             return;
         }
 
@@ -262,8 +219,9 @@ impl Compiler<'_> {
         {
             if crate::vm::debug::is_attached() {
                 let name = self.locals.last().unwrap().name.clone();
-                self.open_locals
-                    .push((name, slot, self.bytecode.len() as u32));
+                self.code
+                    .open_locals
+                    .push((name, slot, self.code.len() as u32));
             }
         }
     }
@@ -468,11 +426,11 @@ impl Compiler<'_> {
     // ── Loop management ──────────────────────────────────────────────
 
     /// Start tracking a new loop
-    pub(crate) fn start_loop(&mut self, loop_start: usize) {
+    pub(crate) fn start_loop(&mut self) {
         let new_loop = Loop {
-            start: loop_start,
-            exit_jump: 0, // Will be set by test_exit_loop
-            body: 0,      // Will be set when compiling loop body
+            start: self.code.label(),
+            exit_jump: None, // Set by test_exit_loop
+            breaks: Vec::new(),
             scope_depth: self.scope_depth,
             enclosing: self.current_loop.take(),
         };
@@ -481,34 +439,21 @@ impl Compiler<'_> {
 
     /// Emit test to exit loop and track the jump
     pub(crate) fn test_exit_loop(&mut self) {
-        let exit_jump = self.emit_jump(Instruction::JumpIf(0xFFFF));
+        let exit_jump = self.emit_jump(Instruction::JumpIf(0), self.current_span);
         if let Some(ref mut loop_info) = self.current_loop {
-            loop_info.exit_jump = exit_jump;
+            loop_info.exit_jump = Some(exit_jump);
         }
     }
 
-    /// End the current loop and patch all jumps
-    pub(crate) fn end_loop(&mut self) {
+    /// End the current loop and patch all jumps. `body` is its last part.
+    pub(crate) fn end_loop(&mut self, body: Span) {
         if let Some(loop_info) = self.current_loop.take() {
-            // Emit loop instruction to jump back to start
-            let offset = self.bytecode.len() - loop_info.start + 1;
-            if offset > 0xffff {
-                self.error("Loop body too large");
-            } else {
-                self.emit_instruction(Instruction::Loop(offset as u16));
+            let mut reaches = self.code.push_loop(loop_info.start, self.current_span);
+            for jump in loop_info.exit_jump.into_iter().chain(loop_info.breaks) {
+                reaches &= self.code.patch_jump(jump);
             }
-
-            // Patch the exit jump
-            self.patch_jump(loop_info.exit_jump);
-
-            // Find and patch all break statements (Jump(0xFFFF) placeholders)
-            let mut i = loop_info.body;
-            while i < self.bytecode.len() {
-                if matches!(self.bytecode[i], Instruction::Jump(0xFFFF)) {
-                    // Patch the break jump to exit the loop
-                    self.patch_jump(i);
-                }
-                i += 1;
+            if !reaches {
+                self.error_jump_too_far(body);
             }
 
             // Restore enclosing loop

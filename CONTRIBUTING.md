@@ -6,15 +6,15 @@ Thank you for your interest in contributing to the Rust implementation of Wren! 
 
 ### Prerequisites
 
-- **Rust 1.75+** (stable) — install via [rustup](https://rustup.rs/)
-- **Git** — for version control
+- **Rust 1.88+** (stable) — install via [rustup](https://rustup.rs/)
+- **A C compiler** — for the C VM
 
 ### Building
 
 ```sh
-# Clone the repository
-git clone https://github.com/wren-lang/wren.git
-cd wren
+# Clone the repository, with the C sources in the ext/wren submodule
+git clone --recurse-submodules https://github.com/FirestormAudio/wren-rs.git
+cd wren-rs
 
 # Build all crates
 cargo build --workspace
@@ -33,11 +33,18 @@ cargo test --workspace
 cargo test -p wren-core --test wren_test_suite
 
 # Run tests for a specific crate
-cargo test -p wren-core
-cargo test -p wren-cli
-cargo test -p wren-c-api
-cargo test -p wren-macros
-cargo test -p wren
+cargo test -p wren-lsp
+
+# Run the tests of the debugger, which is an optional feature
+cargo test -p wren-core --features debug
+
+# Compare with upstream Wren on random programs
+cargo test -p wren-reference
+
+# Check the C code. The first enables its assertions, the second needs nightly.
+CFLAGS=-DDEBUG cargo test -p wren-core --features debug --tests
+RUSTFLAGS=-Zsanitizer=address CFLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+    cargo +nightly test -p wren-core --features debug --tests --target x86_64-unknown-linux-gnu
 ```
 
 ### Formatting & Linting
@@ -57,23 +64,35 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 | Crate | Description |
 |---|---|
-| `wren-core` | Core VM — compiler, bytecode, GC, runtime (`no_std` compatible) |
-| `wren-cli` | Command-line interpreter for running `.wren` scripts |
-| `wren-c-api` | C FFI bindings (`cdylib`/`staticlib`) for embedding from C/C++ |
-| `wren-macros` | Proc-macro helpers (`#[wren_methods]`, `#[derive(WrenForeign)]`) |
+| `wren-syntax` | Lexer, parser and AST, and how imports are resolved (`no_std`) |
+| `wren-core` | Compiler, and safe access to the VM: foreign classes, slots, the debugger |
+| `wren-vm-sys` | The C VM from `ext/wren`, with a shim and raw bindings |
+| `wren-macros` | Proc macros (`#[wren_methods]`, `#[derive(WrenForeign)]`) |
 | `wren` | High-level Rust embedding API (re-exports core + macros) |
+| `wren-analyzer` | Symbol index and diagnostics (`no_std`) |
+| `wren-lsp` | Language server |
+| `wren-dap` | Debug adapter |
+| `wren-cli` | The `wren` command |
+| `wren-reference` | Upstream Wren including its compiler, to compare against in tests |
+
+The VS Code extension is in `editors/vscode`.
+
+`ext/wren` is a submodule with upstream Wren, and is never modified. The few
+changes to the VM are made in a copy when it is compiled, by
+`crates/wren-vm-sys/build.rs`. `ext/wren/test` is run as part of the tests. Files
+in `test` add to it, or replace the file with the same path.
 
 ## How to Contribute
 
 ### Reporting Bugs
 
-- Use the [GitHub Issues](https://github.com/wren-lang/wren/issues) tracker
+- Use the [GitHub Issues](https://github.com/FirestormAudio/wren-rs/issues) tracker
 - Include a minimal reproduction case
 - Mention your OS, Rust version, and the crate/version involved
 
 ### Suggesting Features
 
-- Open a [GitHub Issue](https://github.com/wren-lang/wren/issues) with the "enhancement" label
+- Open a [GitHub Issue](https://github.com/FirestormAudio/wren-rs/issues) with the "enhancement" label
 - For significant changes, please discuss before writing code — Wren tries hard to stay minimal
 
 ### Pull Requests
@@ -103,13 +122,19 @@ Examples help users understand how to use Wren. When adding examples:
 
 ## Architecture Overview
 
-The Rust port aims for complete feature parity with the original C implementation:
+1. `wren-syntax` parses source code into an AST. All tools share this parser. It
+   limits how deeply code can nest, because everything after it is recursive.
+2. `wren-core::compiler` turns the AST into instructions, and resolves variables
+   like upstream's compiler does.
+3. `wren-core::vm::serialize` encodes them as the bytecode of the C VM, and
+   `wren-core::vm` builds C function objects from that.
+4. The C VM runs them. It calls back into Rust for foreign methods, imports,
+   output, errors and compiling code at runtime.
 
-- **Single-pass compiler** — compiles Wren source to bytecode in one pass
-- **Stack-based VM** — executes bytecode with a compact instruction set
-- **Mark-and-sweep GC** — automatic memory management with finalizer support
-- **Fiber-based concurrency** — lightweight cooperative coroutines
-- **`no_std` core** — the VM core (`wren-core`) has no dependency on `std`
+The C VM trusts its caller: its assertions are compiled out, so a wrong slot,
+type, or stack size corrupts memory. `wren-core` has to check everything that
+scripts or safe Rust code can influence. The behavior should be the same as
+upstream's, which `wren-reference` tests.
 
 ## License
 

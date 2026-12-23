@@ -6,14 +6,10 @@ This crate is a facade that combines the low-level VM (`wren-core`) with ergonom
 
 ## Features
 
-- **Complete VM**: Full Wren language support — classes, fibers, closures, GC
-- **C-style FFI API**: Low-level slot-based API compatible with the original Wren C API
-- **Rust-Idiomatic Traits**: `WrenForeign`, `ToSlot`, `FromSlot`, `TypedSlot` for type-safe FFI
-- **Proc Macros**: `#[derive(WrenForeign)]`, `#[wren_methods]` with automatic code generation
-- **Type-Safe Conversions**: Automatic argument extraction and return value handling
-- **Method Registry**: `ForeignMethodRegistry` and `ForeignClassRegistry` for clean bindings
-- **Garbage Collection**: Automatic memory management with finalizer support
-- **Auto-Generated Wren Declarations**: Call `to_wren()` on foreign types to generate Wren class code
+- **All of Wren**: classes, fibers, closures, modules. The VM is the original one, written in C, and the compiler is written in Rust
+- **Macros**: `#[derive(WrenForeign)]` and `#[wren_methods]` make Rust types available in Wren, and generate the Wren declarations for them
+- **Slot API**: `WrenSlotApi` is like the C API of Wren, but reading a slot that has another type is an error instead of undefined behavior
+- **Errors**: compile errors with positions, and runtime errors with stack traces
 
 ## Quick Start
 
@@ -21,7 +17,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-wren = { git = "https://github.com/wren-lang/wren.git" }
+wren = { git = "https://github.com/FirestormAudio/wren-rs.git" }
 ```
 
 ### Basic VM Usage
@@ -30,48 +26,44 @@ wren = { git = "https://github.com/wren-lang/wren.git" }
 use wren::prelude::*;
 
 fn main() {
-    let config = WrenConfig::default();
-    let vm = WrenVm::new(config);
+    let mut vm = WrenVm::new(|text| print!("{text}"));
+    vm.interpret("main", r#"System.print("Hello from Wren!")"#).unwrap();
 
-    vm.interpret("main", r#"
-        System.print("Hello from Wren!")
-    "#).unwrap();
+    match vm.interpret("main", "1.foo") {
+        Err(WrenError::Runtime(error)) => {
+            assert_eq!(error.message, "Num does not implement 'foo'.");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 ```
 
-### Foreign Functions (Manual C-style API)
+`WrenVm::with_files` also loads the modules that a script imports.
+
+### Foreign Functions (Slot API)
 
 ```rust
 use wren::prelude::*;
-use wren::{WrenResult, WrenError, ForeignMethodFn};
 
-#[derive(Default)]
-struct Counter {
-    value: f64,
-}
-
-impl WrenForeign for Counter {
-    fn allocate(_vm: &dyn WrenSlotApi) -> WrenResult<Self> {
-        Ok(Counter { value: 0.0 })
-    }
-}
-
-fn counter_increment(vm: &dyn WrenSlotApi) -> WrenResult<()> {
-    unsafe {
-        let counter_ptr = vm.get_slot_foreign(0);
-        let counter = &mut *(counter_ptr as *mut Counter);
-        let amount = f64::from_slot(vm, 1)?;
-        counter.value += amount;
-    }
+/// Slot 0 has the receiver and gets the result. The arguments follow it.
+fn add(vm: &dyn WrenSlotApi) -> WrenResult<()> {
+    let sum = vm.get_slot_double(1)? + vm.get_slot_double(2)?;
+    vm.set_slot_double(0, sum);
     Ok(())
 }
 
 fn main() {
-    let mut registry = ForeignMethodRegistry::new();
-    registry.register("main", "Counter", false, "increment(_)",
-        ForeignMethodFn::Plain(counter_increment));
+    let mut methods = ForeignMethodRegistry::new();
+    methods.register("main", "Math", true, "add(_,_)", ForeignMethodFn::Plain(add));
 
-    // Configure VM with the registry and run scripts...
+    let classes = ForeignClassRegistry::new();
+    let mut vm = WrenVm::with_foreign(|text| print!("{text}"), None, None, methods, classes);
+    vm.interpret("main", r#"
+        class Math {
+            foreign static add(a, b)
+        }
+        System.print(Math.add(1, 2))  // 3
+    "#).unwrap();
 }
 ```
 
@@ -79,70 +71,50 @@ fn main() {
 
 ```rust
 use wren::prelude::*;
-use wren_macros::{WrenForeign, wren, wren_methods};
 
-#[derive(Default, WrenForeign)]
-struct Counter {
-    #[wren(getter)]
-    value: f64,
-}
+#[derive(WrenForeign)]
+struct Counter { value: f64 }
 
 #[wren_methods]
 impl Counter {
-    #[wren]
-    fn increment(&mut self, amount: f64) {
-        self.value += amount;
-    }
+    #[wren(constructor)]
+    fn new(start: f64) -> Self { Counter { value: start } }
 
     #[wren]
-    fn reset(&mut self) {
-        self.value = 0.0;
-    }
+    fn increment(&mut self, amount: f64) { self.value += amount; }
+
+    #[wren(getter)]
+    fn value(&self) -> f64 { self.value }
 }
 
 fn main() {
-    let mut class_registry = ForeignClassRegistry::new();
-    let mut method_registry = ForeignMethodRegistry::new();
-    Counter::register(&mut class_registry, &mut method_registry);
+    let mut methods = ForeignMethodRegistry::new();
+    let mut classes = ForeignClassRegistry::new();
+    Counter::register(&mut classes, &mut methods);
 
-    let config = WrenConfig::builder()
-        .bind_foreign_method_registry(method_registry)
-        .bind_foreign_class_registry(class_registry)
-        .build();
-
-    let vm = WrenVm::new(config);
-
-    // Auto-generate the Wren class declaration
-    let wren_code = Counter::to_wren();
-
-    let script = format!(r#"
-        {}
-        var c = Counter.new()
+    let mut vm = WrenVm::with_foreign(
+        |text| print!("{text}"),
+        None, None, methods, classes,
+    );
+    // Declares the class: foreign class Counter { ... }
+    vm.interpret("main", &Counter::to_wren()).unwrap();
+    vm.interpret("main", r#"
+        var c = Counter.new(1)
         c.increment(5)
-        System.print(c.value)  // 5
-    "#, wren_code);
-
-    vm.interpret("main", &script).unwrap();
+        System.print(c.value)  // 6
+    "#).unwrap();
 }
 ```
 
-## Architecture
+## Limits
 
-This crate re-exports:
-- **`wren-core`** — Core VM implementation (`no_std` compatible)
-- **`wren-macros`** — Proc macros for ergonomic FFI
+Scripts can only reach what you register or let them import. They are not limited
+in time or memory though: a script can loop forever or allocate until the process
+is killed. The VM is C code that was not written to run hostile bytecode or
+scripts, so run those in a separate process.
 
-### Prelude
-
-Use the prelude for convenient imports:
-
-```rust
-use wren::prelude::*;
-```
-
-This imports: `WrenVm`, `WrenConfig`, `WrenType`, `Value`, `WrenForeign`,
-`FromSlot`, `ToSlot`, `TypedSlot`, `ForeignMethodRegistry`, `ForeignClassRegistry`,
-`ForeignMethodFn`, `ForeignClassMethods`, and the proc macros.
+Code can nest about a hundred closures or several hundred parentheses deep.
+Beyond that, it is a compile error.
 
 ## Examples
 

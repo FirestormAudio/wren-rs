@@ -8,14 +8,11 @@
 //! - Intern strings and store functions in constant pools
 //! - Intern method names (forwarded to the C VM's symbol table)
 //! - Manage module variables (forwarded to the C VM's module)
-//! - Resolve foreign methods
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CString;
 
 use crate::compiler::CompilationContext;
-use crate::objects::ForeignMethodFn;
 use crate::pools::{FunctionPool, StringPool};
 use crate::value::Value;
 
@@ -108,9 +105,12 @@ impl CompilationContext for CBackendContext {
             return idx;
         }
 
-        let c_name = CString::new(name).unwrap();
         let idx = unsafe {
-            ffi::shimEnsureMethodSymbol(self.vm, c_name.as_ptr(), name.len() as std::os::raw::c_int)
+            ffi::shimEnsureMethodSymbol(
+                self.vm,
+                name.as_ptr().cast(),
+                name.len() as std::os::raw::c_int,
+            )
         };
         let idx = idx as u32;
         cache.insert(name.to_string(), idx);
@@ -125,12 +125,11 @@ impl CompilationContext for CBackendContext {
             }
         }
 
-        let c_name = CString::new(name).unwrap();
         let idx = unsafe {
             ffi::shimFindVariable(
                 self.vm,
                 self.module,
-                c_name.as_ptr(),
+                name.as_ptr().cast(),
                 name.len() as std::os::raw::c_int,
             )
         };
@@ -151,12 +150,11 @@ impl CompilationContext for CBackendContext {
             return idx;
         }
 
-        let c_name = CString::new(name).unwrap();
         let idx = unsafe {
             ffi::shimDefineVariable(
                 self.vm,
                 self.module,
-                c_name.as_ptr(),
+                name.as_ptr().cast(),
                 name.len() as std::os::raw::c_int,
             )
         };
@@ -176,27 +174,10 @@ impl CompilationContext for CBackendContext {
         }
     }
 
-    fn current_module_name(&self) -> Option<String> {
-        None
-    }
-
-    fn resolve_foreign_method(
-        &self,
-        _module: &str,
-        _class: &str,
-        _is_static: bool,
-        _signature: &str,
-    ) -> Option<ForeignMethodFn> {
-        None
-    }
-
-    fn register_foreign_method(
-        &self,
-        _module: &str,
-        _class: &str,
-        _is_static: bool,
-        _signature: &str,
-        _function: ForeignMethodFn,
-    ) {
+    fn module_name(&self) -> String {
+        // SAFETY: the module is alive, and its name is NUL-terminated.
+        unsafe { std::ffi::CStr::from_ptr(ffi::shimModuleName(self.module)) }
+            .to_string_lossy()
+            .into_owned()
     }
 }

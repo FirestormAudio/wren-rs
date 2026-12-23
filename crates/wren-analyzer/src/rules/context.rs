@@ -4,6 +4,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use wren_syntax::ast::*;
+use wren_syntax::span::Span;
 use wren_syntax::visitor::SyntaxVisitor;
 
 use crate::AnalyzerDiagnostic;
@@ -27,6 +28,17 @@ impl ContextChecker {
             in_constructor: false,
             loop_depth: 0,
         }
+    }
+
+    /// Separate from the visitor methods to keep their stack frames small, since
+    /// they recurse deeply.
+    fn report(&mut self, severity: Severity, message: &str, span: Span) {
+        self.diagnostics.push(AnalyzerDiagnostic {
+            message: message.to_string(),
+            span,
+            severity,
+            related: None,
+        });
     }
 }
 
@@ -129,79 +141,61 @@ impl SyntaxVisitor for ContextChecker {
         match &expr.kind {
             ExprKind::This => {
                 if !self.in_method {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "'this' cannot be used outside of a method".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
-                } else if self.in_static_method {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "'this' cannot be used in a static method".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
+                    self.report(
+                        Severity::Error,
+                        "'this' cannot be used outside of a method",
+                        expr.span,
+                    );
                 }
             }
             ExprKind::Super(super_expr) => {
                 if !self.in_method {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "'super' cannot be used outside of a method".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
+                    self.report(
+                        Severity::Error,
+                        "'super' cannot be used outside of a method",
+                        expr.span,
+                    );
                 } else if self.in_static_method {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "'super' cannot be used in a static method".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
+                    self.report(
+                        Severity::Warning,
+                        "'super' in a static method refers to 'Class', not to the \
+                                  superclass",
+                        expr.span,
+                    );
                 }
-                // super.name without arg list in constructor
-                if self.in_constructor {
-                    if let SuperExpr::Named {
-                        args: None,
-                        method_span,
-                        ..
-                    } = super_expr
-                    {
-                        self.diagnostics.push(AnalyzerDiagnostic {
-                            message: "A superclass constructor must have an argument list"
-                                .to_string(),
-                            span: *method_span,
-                            severity: Severity::Error,
-                            related: None,
-                        });
-                    }
+                if self.in_constructor
+                    && super_expr.method.is_none()
+                    && super_expr.args.is_none()
+                    && super_expr.block_arg.is_none()
+                {
+                    self.report(
+                        Severity::Error,
+                        "A superclass constructor must have an argument list",
+                        expr.span,
+                    );
                 }
             }
             ExprKind::Field(_) => {
                 if !self.in_method {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "Instance fields can only be used inside a method".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
+                    self.report(
+                        Severity::Error,
+                        "Instance fields can only be used inside a method",
+                        expr.span,
+                    );
                 } else if self.in_static_method {
-                    self.diagnostics.push(AnalyzerDiagnostic {
-                        message: "Instance fields cannot be used in a static method".to_string(),
-                        span: expr.span,
-                        severity: Severity::Error,
-                        related: None,
-                    });
+                    self.report(
+                        Severity::Error,
+                        "Instance fields cannot be used in a static method",
+                        expr.span,
+                    );
                 }
             }
             ExprKind::StaticField(_) if !self.in_class => {
-                self.diagnostics.push(AnalyzerDiagnostic {
-                    message: "Static fields can only be used inside a class".to_string(),
-                    span: expr.span,
-                    severity: Severity::Error,
-                    related: None,
-                });
+                self.report(
+                    Severity::Error,
+                    "Static fields can only be used inside a class",
+                    expr.span,
+                );
             }
             _ => {}
         }

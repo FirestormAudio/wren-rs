@@ -1,0 +1,17 @@
+[package]
+name = "wren-reference"
+description = "The upstream Wren compiler and VM, to compare wren-core against. Test only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+wren-core = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+
+[lints]
+workspace = true

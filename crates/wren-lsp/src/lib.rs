@@ -40,6 +40,7 @@ mod implementation;
 mod imports;
 mod inlay_hints;
 mod on_type_format;
+mod program;
 mod references;
 mod rename;
 mod selection_range;

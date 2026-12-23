@@ -14,18 +14,16 @@
 //!
 //! ## Foreign Functions with Macros
 //!
-//! ```ignore
-//! use wren::{WrenVm, WrenForeign, ForeignMethodRegistry, ForeignClassRegistry};
-//! use wren_macros::{WrenForeign, wren_class, wren_methods};
+//! ```
+//! use wren::prelude::*;
 //!
-//! #[derive(Default, WrenForeign)]
-//! #[wren_class(name = "Counter")]
+//! #[derive(WrenForeign)]
 //! struct Counter { value: f64 }
 //!
 //! #[wren_methods]
 //! impl Counter {
 //!     #[wren(constructor)]
-//!     fn new() -> Self { Counter { value: 0.0 } }
+//!     fn new(start: f64) -> Self { Counter { value: start } }
 //!
 //!     #[wren]
 //!     fn increment(&mut self, amount: f64) { self.value += amount; }
@@ -34,39 +32,42 @@
 //!     fn value(&self) -> f64 { self.value }
 //! }
 //!
-//! fn main() {
-//!     let mut methods = ForeignMethodRegistry::new();
-//!     let mut classes = ForeignClassRegistry::new();
-//!     Counter::register_methods(&mut methods);
-//!     Counter::register_class(&mut classes);
+//! let mut methods = ForeignMethodRegistry::new();
+//! let mut classes = ForeignClassRegistry::new();
+//! Counter::register(&mut classes, &mut methods);
 //!
-//!     let mut vm = WrenVm::with_foreign(
-//!         |text| print!("{}", text),
-//!         None, None, methods, classes,
-//!     );
-//!     vm.interpret("main", r#"
-//!         foreign class Counter {
-//!             construct new() {}
-//!             foreign increment(amount)
-//!             foreign value
-//!         }
-//!         var c = Counter.new()
-//!         c.increment(5)
-//!         System.print(c.value)  // 5
-//!     "#).unwrap();
-//! }
+//! let mut vm = WrenVm::with_foreign(
+//!     |text| print!("{text}"),
+//!     None, None, methods, classes,
+//! );
+//! // Declares the class: foreign class Counter { ... }
+//! vm.interpret("main", &Counter::to_wren()).unwrap();
+//! vm.interpret("main", r#"
+//!     var c = Counter.new(1)
+//!     c.increment(5)
+//!     System.print(c.value)  // 6
+//! "#).unwrap();
 //! ```
 
 // Re-export everything from wren-core (compiler, foreign traits, types, VM, etc.)
 pub use wren_core::*;
 
 // Re-export proc macros
-pub use wren_macros::{wren_class, wren_methods, WrenForeign};
+pub use wren_macros::{wren, wren_methods, WrenForeign};
 
 // Re-export the C-backend VM as the primary VM type
-pub use wren_core::vm::CBackendError;
 pub use wren_core::vm::CWrenVm as WrenVm;
-pub use wren_core::vm::Result as WrenVmResult;
+
+/// Compiles and runs the examples in the READMEs.
+#[cfg(doctest)]
+mod readmes {
+    #[doc = include_str!("../README.md")]
+    struct Wren;
+    #[doc = include_str!("../../wren-macros/README.md")]
+    struct Macros;
+    #[doc = include_str!("../../../README.md")]
+    struct Workspace;
+}
 
 /// Prelude module for convenient imports
 pub mod prelude {
@@ -76,6 +77,6 @@ pub mod prelude {
     };
     pub use crate::objects::ForeignMethodFn;
     pub use crate::value::Value;
-    pub use crate::{CBackendError, WrenVm};
-    pub use wren_macros::{wren_class, wren_methods, WrenForeign};
+    pub use crate::{WrenError, WrenResult, WrenVm};
+    pub use wren_macros::{wren, wren_methods, WrenForeign};
 }

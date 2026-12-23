@@ -15,7 +15,8 @@ use rustyline::error::ReadlineError;
 use rustyline::history::FileHistory;
 use rustyline::{Config, Editor};
 
-use wren_core::vm::{CBackendError, CWrenVm};
+use wren_core::vm::CWrenVm;
+use wren_core::{modules, WrenError};
 
 use crate::diagnostics;
 
@@ -151,23 +152,12 @@ pub struct Repl {
 impl Repl {
     pub fn new() -> Self {
         // VM with stdout output and filesystem module loading.
-        let vm = CWrenVm::with_modules(
+        let vm = CWrenVm::with_files(
             |text| {
                 print!("{text}");
                 let _ = std::io::stdout().flush();
             },
-            |importer: &str, name: &str| {
-                if name.starts_with("./") || name.starts_with("../") {
-                    let base = Path::new(importer)
-                        .parent()
-                        .and_then(|p| p.to_str())
-                        .unwrap_or(".");
-                    Some(format!("{base}/{name}"))
-                } else {
-                    Some(name.to_string())
-                }
-            },
-            |module_name: &str| fs::read_to_string(format!("{module_name}.wren")).ok(),
+            "repl",
         );
 
         let config = Config::builder()
@@ -253,10 +243,10 @@ impl Repl {
     fn load_file(&mut self, filename: &str) {
         match fs::read_to_string(filename) {
             Ok(source) => {
-                let module = filename.strip_suffix(".wren").unwrap_or(filename);
-                match self.vm.interpret(module, &source) {
+                let module = modules::module_name(filename);
+                match self.vm.interpret(&module, &source) {
                     Ok(()) => eprintln!("Loaded {filename}."),
-                    Err(e) => self.print_error(e, &source, filename),
+                    Err(e) => self.print_error(e),
                 }
             }
             Err(e) => eprintln!("Cannot read `{filename}`: {e}"),
@@ -279,9 +269,9 @@ impl Repl {
                 Ok(()) => return,
                 // Compile error means it wasn't a valid single expression —
                 // fall through to direct interpret below.
-                Err(CBackendError::CompileError { .. }) => {}
+                Err(WrenError::Compile(_)) => {}
                 Err(e) => {
-                    self.print_error(e, trimmed, "repl");
+                    self.print_error(e);
                     return;
                 }
             }
@@ -289,21 +279,18 @@ impl Repl {
 
         match self.vm.interpret("repl", trimmed) {
             Ok(()) => {}
-            Err(e) => self.print_error(e, trimmed, "repl"),
+            Err(e) => self.print_error(e),
         }
     }
 
-    fn print_error(&self, error: CBackendError, _source: &str, module: &str) {
+    fn print_error(&self, error: WrenError) {
         match error {
-            CBackendError::CompileError {
-                diagnostics,
-                source: src,
-                ..
-            } => {
+            WrenError::Compile(error) => {
+                let src = &error.source;
                 // For single-line REPL input, show a compact inline error.
                 // For multi-line (file loads) use the rich ariadne renderer.
                 if src.lines().count() <= 3 {
-                    for diag in &diagnostics {
+                    for diag in &error.diagnostics {
                         let byte = diag.span.start.min(src.len());
                         let col = src[..byte].chars().rev().take_while(|&c| c != '\n').count() + 1;
                         eprintln!(
@@ -316,14 +303,17 @@ impl Repl {
                         eprintln!("  {}\x1b[31m^\x1b[0m", " ".repeat(col.saturating_sub(1)));
                     }
                 } else {
-                    diagnostics::render_compile_errors(&diagnostics, &src, module);
+                    diagnostics::render_compile_error(&error);
                 }
             }
-            CBackendError::RuntimeError(msg) => {
-                eprintln!("  \x1b[1;31mRuntime error\x1b[0m: {msg}");
+            WrenError::Runtime(mut error) => {
+                for error in std::mem::take(&mut error.compile_errors) {
+                    diagnostics::render_compile_error(&error);
+                }
+                eprintln!("  \x1b[1;31mRuntime error\x1b[0m: {}", error.message);
             }
             e => {
-                eprintln!("  \x1b[1;31mError\x1b[0m: {e:?}");
+                eprintln!("  \x1b[1;31mError\x1b[0m: {e}");
             }
         }
         // Ensure prompt appears on a fresh line

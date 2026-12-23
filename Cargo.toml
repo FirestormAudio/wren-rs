@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/wren-vm-sys",
     "crates/wren-core",
     "crates/wren-cli",
     "crates/wren-macros",
@@ -8,11 +9,12 @@ members = [
     "crates/wren-lsp",
     "crates/wren",
     "crates/wren-dap",
+    "crates/wren-reference",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Wren Contributors"]
 edition = "2021"
 rust-version = "1.88"
@@ -42,11 +44,13 @@ debug = 1
 inherits = "release"
 
 [workspace.dependencies]
-wren-syntax  = { path = "crates/wren-syntax",  version = "0.4.0" }
-wren-core    = { path = "crates/wren-core",    version = "0.4.0" }
-wren-macros  = { path = "crates/wren-macros",  version = "0.4.0" }
-wren-analyzer = { path = "crates/wren-analyzer", version = "0.4.0" }
-wren-dap     = { path = "crates/wren-dap",     version = "0.4.0" }
+cc = "1"
+wren-syntax  = { path = "crates/wren-syntax",  version = "0.5.0" }
+wren-vm-sys  = { path = "crates/wren-vm-sys",  version = "0.5.0" }
+wren-core    = { path = "crates/wren-core",    version = "0.5.0" }
+wren-macros  = { path = "crates/wren-macros",  version = "0.5.0" }
+wren-analyzer = { path = "crates/wren-analyzer", version = "0.5.0" }
+wren-dap     = { path = "crates/wren-dap",     version = "0.5.0" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -55,6 +59,9 @@ unused_qualifications = "deny"
 [workspace.lints.clippy]
 # Enable pedantic by default
 pedantic = { level = "deny", priority = -1 }
+
+# The suggested `assert_eq!(x, [] as [T; 0])` is harder to read.
+assert_is_empty = "allow"
 
 # Correctness
 enum_glob_use = "deny"

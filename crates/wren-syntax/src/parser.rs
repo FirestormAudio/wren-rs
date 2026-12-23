@@ -38,20 +38,20 @@ pub fn parse(source: &str) -> ParseResult {
     }
 }
 
-/// Parse a single expression. Returns the `Expr` AST, or an error message on a
-/// parse failure or trailing input. Used by the debugger's `evaluate`.
-pub fn parse_expression(source: &str) -> Result<Expr, String> {
+/// Parse a single expression, with nothing after it.
+pub fn parse_expression(source: &str) -> Result<Expr, Vec<Diagnostic>> {
     let mut parser = Parser::new(source);
+    parser.ignore_newlines();
     let expr = parser.expression();
-    if let Some(diag) = parser.diagnostics.first() {
-        return Err(diag.message.clone());
+    // The parser stops at the first token that can't continue the expression.
+    if !parser.check(TokenType::Eof) {
+        parser.error_at_current("Expected end of expression");
     }
-    // The pratt parser stops at the first token it can't consume; if that isn't
-    // EOF, there was trailing input.
-    if parser.current.token_type != TokenType::Eof {
-        return Err("unexpected trailing input after expression".to_string());
+    if parser.diagnostics.is_empty() {
+        Ok(expr)
+    } else {
+        Err(parser.diagnostics)
     }
-    Ok(expr)
 }
 
 // ---- Precedence ----
@@ -137,7 +137,30 @@ struct Parser<'src> {
     panic_mode: bool,
     /// Whether we're currently inside a class body (for implicit this calls).
     in_class: bool,
+    /// Cost of the constructs around the current token. See [`MAX_DEPTH`].
+    depth: usize,
+    /// Highest `depth` reached so far within the current expression.
+    deepest: usize,
+    /// Set once the code turned out to be nested too deeply to parse.
+    gave_up: bool,
 }
+
+/// How deep the AST may get.
+///
+/// The parser, the compiler, every AST visitor and `Drop` all recurse over the
+/// tree, so its depth decides how much stack they need. Constructs count
+/// according to the stack they take per level. One unit is about 1.4 KB in an
+/// unoptimized build, so the deepest tree allowed fits a 2 MB thread stack.
+const MAX_DEPTH: usize = 1000;
+/// One more operator, call or subscript applied to an expression.
+const CHAIN_COST: usize = 1;
+const EXPRESSION_COST: usize = 2;
+/// Being inside the right-hand side of an infix operator, or inside an
+/// argument list, on top of what the expression there costs itself.
+const OPERAND_COST: usize = 2;
+const STATEMENT_COST: usize = 3;
+const BLOCK_ARGUMENT_COST: usize = 3;
+const CLASS_COST: usize = 7;
 
 impl<'src> Parser<'src> {
     fn new(source: &'src str) -> Self {
@@ -152,6 +175,9 @@ impl<'src> Parser<'src> {
             had_error: false,
             panic_mode: false,
             in_class: false,
+            depth: 0,
+            deepest: 0,
+            gave_up: false,
         }
     }
 
@@ -222,6 +248,29 @@ impl<'src> Parser<'src> {
         }
     }
 
+    // ---- Nesting depth ----
+
+    /// Enter a construct that adds `cost` levels, to be left with `self.depth -= cost`.
+    /// Returns false if that is too deep, after which only EOF is left to parse.
+    fn enter(&mut self, cost: usize) -> bool {
+        self.depth += cost;
+        self.deepest = self.deepest.max(self.depth);
+        self.check_depth()
+    }
+
+    fn check_depth(&mut self) -> bool {
+        if self.deepest <= MAX_DEPTH {
+            return true;
+        }
+        // Skip the rest of the source, so that every caller unwinds.
+        let span = self.current.span;
+        self.error_at_span(span, "Code is nested too deeply.");
+        self.gave_up = true;
+        self.lexer.skip_to_end();
+        self.current = self.lexer.scan_token();
+        false
+    }
+
     // ---- Error handling ----
 
     fn error(&mut self, message: &str) {
@@ -229,14 +278,13 @@ impl<'src> Parser<'src> {
         self.error_at_span(span, message);
     }
 
-    #[allow(dead_code)]
     fn error_at_current(&mut self, message: &str) {
         let span = self.current.span;
         self.error_at_span(span, message);
     }
 
     fn error_at_span(&mut self, span: Span, message: &str) {
-        if self.panic_mode {
+        if self.panic_mode || self.gave_up {
             return;
         }
         self.panic_mode = true;
@@ -247,7 +295,7 @@ impl<'src> Parser<'src> {
     /// Report an error without entering panic mode.
     /// Still respects existing panic mode to avoid cascading errors.
     fn error_at_span_cascaded(&mut self, span: Span, message: &str) {
-        if self.panic_mode {
+        if self.panic_mode || self.gave_up {
             return;
         }
         self.had_error = true;
@@ -335,7 +383,7 @@ impl<'src> Parser<'src> {
         }
 
         if self.match_token(TokenType::Class) {
-            let class = self.class_declaration(false);
+            let class = self.nested_class(false);
             let end = self.previous.span.end;
             Definition {
                 attributes,
@@ -344,7 +392,7 @@ impl<'src> Parser<'src> {
             }
         } else if self.match_token(TokenType::Foreign) {
             self.consume(TokenType::Class, "Expect 'class' after 'foreign'.");
-            let class = self.class_declaration(true);
+            let class = self.nested_class(true);
             let end = self.previous.span.end;
             Definition {
                 attributes,
@@ -420,6 +468,20 @@ impl<'src> Parser<'src> {
     // ---- Statements ----
 
     fn statement(&mut self) -> Stmt {
+        let start = self.current.span.start;
+        let stmt = if self.enter(STATEMENT_COST) {
+            self.statement_inner()
+        } else {
+            Stmt {
+                kind: StmtKind::Block(Vec::new()),
+                span: Span::point(start),
+            }
+        };
+        self.depth -= STATEMENT_COST;
+        stmt
+    }
+
+    fn statement_inner(&mut self) -> Stmt {
         log::trace!(
             "parser: statement at byte {} (token={:?})",
             self.current.span.start,
@@ -678,6 +740,14 @@ impl<'src> Parser<'src> {
     }
 
     // ---- Classes ----
+
+    fn nested_class(&mut self, is_foreign: bool) -> ClassDecl {
+        // Going too deep leaves only EOF, so this is safe to continue with.
+        self.enter(CLASS_COST);
+        let class = self.class_declaration(is_foreign);
+        self.depth -= CLASS_COST;
+        class
+    }
 
     fn class_declaration(&mut self, is_foreign: bool) -> ClassDecl {
         log::trace!("parser: class_declaration is_foreign={is_foreign}");
@@ -1259,6 +1329,23 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_precedence(&mut self, precedence: Precedence) -> Expr {
+        // Measure this expression alone: only what is inside it gets deeper
+        // when an infix operator wraps it.
+        let outer_deepest = core::mem::replace(&mut self.deepest, 0);
+        let expr = if self.enter(EXPRESSION_COST) {
+            self.parse_precedence_inner(precedence)
+        } else {
+            Expr {
+                kind: ExprKind::Null,
+                span: Span::point(self.current.span.start),
+            }
+        };
+        self.depth -= EXPRESSION_COST;
+        self.deepest = self.deepest.max(outer_deepest);
+        expr
+    }
+
+    fn parse_precedence_inner(&mut self, precedence: Precedence) -> Expr {
         self.advance();
 
         let can_assign = precedence as u8 <= Precedence::Conditional as u8;
@@ -1293,7 +1380,7 @@ impl<'src> Parser<'src> {
             TokenType::Field => self.field_expr(can_assign),
             TokenType::StaticField => self.static_field_expr(can_assign),
             TokenType::This => self.this_expr(),
-            TokenType::Super => self.super_expr(),
+            TokenType::Super => self.super_expr(can_assign),
             TokenType::LeftParen => self.grouping_expr(),
             TokenType::LeftBracket => self.list_literal(),
             TokenType::LeftBrace => self.map_literal(),
@@ -1313,7 +1400,12 @@ impl<'src> Parser<'src> {
 
         // Parse infix
         while precedence <= get_precedence(self.current.token_type) {
+            self.deepest += CHAIN_COST;
+            if !self.check_depth() {
+                break;
+            }
             self.advance();
+            self.depth += OPERAND_COST;
             left = match self.previous.token_type {
                 TokenType::Plus
                 | TokenType::Minus
@@ -1340,8 +1432,9 @@ impl<'src> Parser<'src> {
                 TokenType::Dot => self.dot_expr(left, can_assign),
                 TokenType::LeftParen => self.call_expr(left),
                 TokenType::LeftBracket => self.subscript_expr(left, can_assign),
-                _ => break,
+                _ => unreachable!("every token with a precedence is an infix operator"),
             };
+            self.depth -= OPERAND_COST;
         }
 
         left
@@ -1539,44 +1632,42 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn super_expr(&mut self) -> Expr {
+    fn super_expr(&mut self, can_assign: bool) -> Expr {
         let start = self.previous.span.start;
 
-        if self.match_token(TokenType::Dot) {
-            // super.method(args) or super.method
+        let method = if self.match_token(TokenType::Dot) {
             self.consume(TokenType::Name, "Expected method name after 'super.'");
-            let method = self.previous.lexeme.clone();
-            let method_span = self.previous.span;
-
-            let args = if self.match_token(TokenType::LeftParen) {
-                Some(self.parse_argument_list())
-            } else {
-                None
-            };
-            let end = self.previous.span.end;
-            Expr {
-                kind: ExprKind::Super(SuperExpr::Named {
-                    method,
-                    method_span,
-                    args,
-                }),
-                span: Span::new(start, end),
-            }
-        } else if self.match_token(TokenType::LeftParen) {
-            // super(args)
-            let args = self.parse_argument_list();
-            let end = self.previous.span.end;
-            Expr {
-                kind: ExprKind::Super(SuperExpr::Unnamed { args }),
-                span: Span::new(start, end),
-            }
+            Some((self.previous.lexeme.clone(), self.previous.span))
         } else {
-            // bare super
-            let end = self.previous.span.end;
-            Expr {
-                kind: ExprKind::Super(SuperExpr::Bare),
-                span: Span::new(start, end),
+            None
+        };
+        let named = method.is_some();
+
+        let mut expr = SuperExpr {
+            method,
+            args: None,
+            block_arg: None,
+            value: None,
+        };
+        if named && can_assign && self.match_token(TokenType::Eq) {
+            self.ignore_newlines();
+            expr.value = Some(Box::new(self.expression()));
+        } else {
+            if self.match_token(TokenType::LeftParen) {
+                expr.args = Some(self.parse_argument_list());
             }
+            if self.match_token(TokenType::LeftBrace) {
+                expr.block_arg = Some(Box::new(self.block_argument()));
+            }
+        }
+
+        let span = Span::new(start, self.previous.span.end);
+        if named {
+            self.allow_line_before_dot();
+        }
+        Expr {
+            kind: ExprKind::Super(expr),
+            span,
         }
     }
 
@@ -1823,6 +1914,7 @@ impl<'src> Parser<'src> {
             self.allow_line_before_dot();
             expr
         } else if can_assign && self.match_token(TokenType::Eq) {
+            self.ignore_newlines();
             let value = self.expression();
             let end = value.span.end;
             Expr {
@@ -1916,6 +2008,13 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_argument_list(&mut self) -> Vec<Expr> {
+        self.depth += OPERAND_COST;
+        let args = self.parse_argument_list_inner();
+        self.depth -= OPERAND_COST;
+        args
+    }
+
+    fn parse_argument_list_inner(&mut self) -> Vec<Expr> {
         let mut args = Vec::new();
         self.ignore_newlines();
         if !self.check(TokenType::RightParen) {
@@ -1938,11 +2037,25 @@ impl<'src> Parser<'src> {
     }
 
     fn block_argument(&mut self) -> Expr {
+        let expr = if self.enter(BLOCK_ARGUMENT_COST) {
+            self.block_argument_inner()
+        } else {
+            Expr {
+                kind: ExprKind::Null,
+                span: self.previous.span,
+            }
+        };
+        self.depth -= BLOCK_ARGUMENT_COST;
+        expr
+    }
+
+    fn block_argument_inner(&mut self) -> Expr {
         let start = self.previous.span.start;
 
         // Parse parameters: { |a, b| body }
         let mut params = Vec::new();
         if self.match_token(TokenType::Pipe) {
+            while self.match_token(TokenType::Line) {}
             while !self.check(TokenType::Pipe) && !self.check(TokenType::Eof) {
                 self.consume(TokenType::Name, "Expected parameter name");
                 params.push(Param {
@@ -1955,6 +2068,7 @@ impl<'src> Parser<'src> {
                 }
                 if !self.check(TokenType::Pipe) {
                     self.consume(TokenType::Comma, "Expected ',' between parameters");
+                    while self.match_token(TokenType::Line) {}
                 }
             }
             self.consume(TokenType::Pipe, "Expected '|' after block parameters");

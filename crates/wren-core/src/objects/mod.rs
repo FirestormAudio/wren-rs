@@ -72,10 +72,7 @@ impl fmt::Debug for ForeignMethodFn {
     }
 }
 
-/// Foreign class finalizer function pointer
+/// Called with the data of a foreign object when it is garbage collected.
 ///
-/// Called when a foreign object is garbage collected.
-/// Receives a pointer to the foreign data for cleanup.
-///
-/// Note: Uses Rc for shared ownership.
-pub type FinalizerFn = std::rc::Rc<dyn Fn(*mut u8)>;
+/// It must not use the VM. A panic in it aborts the process.
+pub type FinalizerFn = unsafe extern "C" fn(*mut std::ffi::c_void);

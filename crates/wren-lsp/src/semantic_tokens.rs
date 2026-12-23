@@ -69,7 +69,7 @@ pub fn semantic_tokens(index: &SymbolIndex, module: &Module, source: &str) -> Ve
     // Emit tokens for references from the index
     for r in &index.references {
         // Try to resolve the kind from definitions
-        let token_type = if let Some(def) = index.find_definition(&r.name) {
+        let token_type = if let Some(def) = index.definitions_of(r).first() {
             match def.kind {
                 SymKind::Class => 1,
                 SymKind::Method | SymKind::StaticMethod | SymKind::Setter => 2,

@@ -1,7 +1,7 @@
 //! Inlay hints provider — shows parameter names at call sites.
 
 use tower_lsp::lsp_types::*;
-use wren_analyzer::index::{SymKind, SymbolIndex};
+use wren_analyzer::index::SymbolIndex;
 use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 use wren_syntax::visitor::SyntaxVisitor;
@@ -48,28 +48,20 @@ impl HintCollector<'_, '_> {
 
     /// Try to find parameter names for a method call, and emit hints.
     /// `receiver_class` is `Some("System")` for `System.print(x)`, etc.
-    fn emit_param_hints(&mut self, receiver_class: Option<&str>, method_name: &str, args: &[Expr]) {
+    fn emit_param_hints(
+        &mut self,
+        receiver_class: Option<&str>,
+        method_name: &str,
+        method_span: Span,
+        args: &[Expr],
+    ) {
         if args.is_empty() {
             return;
         }
 
-        // Search for matching method definitions in the file index
-        let defs: Vec<_> = self
-            .index
-            .definitions
-            .iter()
-            .filter(|d| {
-                d.name == method_name
-                    && matches!(
-                        d.kind,
-                        SymKind::Method
-                            | SymKind::StaticMethod
-                            | SymKind::Constructor
-                            | SymKind::Setter
-                    )
-                    && d.params.len() == args.len()
-            })
-            .collect();
+        // The definition in the file, if there is one
+        let reference = self.index.reference_at(method_span.start);
+        let defs = reference.map_or(Vec::new(), |r| self.index.definitions_of(r));
 
         // If we found a definition in the file, use its param names.
         // Otherwise, try built-in signatures.
@@ -124,6 +116,7 @@ impl SyntaxVisitor for HintCollector<'_, '_> {
             ExprKind::DotCall {
                 receiver,
                 method,
+                method_span,
                 args: Some(args),
                 block_arg,
                 ..
@@ -139,7 +132,7 @@ impl SyntaxVisitor for HintCollector<'_, '_> {
                     None
                 };
                 self.visit_expr(receiver);
-                self.emit_param_hints(receiver_class, method, args);
+                self.emit_param_hints(receiver_class, method, *method_span, args);
                 for a in args {
                     self.visit_expr(a);
                 }
@@ -150,11 +143,12 @@ impl SyntaxVisitor for HintCollector<'_, '_> {
             }
             ExprKind::ImplicitThisCall {
                 method,
+                method_span,
                 args: Some(args),
                 block_arg,
                 ..
             } => {
-                self.emit_param_hints(None, method, args);
+                self.emit_param_hints(None, method, *method_span, args);
                 for a in args {
                     self.visit_expr(a);
                 }
@@ -163,16 +157,10 @@ impl SyntaxVisitor for HintCollector<'_, '_> {
                 }
                 return;
             }
-            ExprKind::Super(SuperExpr::Named {
-                method,
-                args: Some(args),
-                ..
-            }) => {
-                self.emit_param_hints(None, method, args);
-                for a in args {
-                    self.visit_expr(a);
+            ExprKind::Super(call) => {
+                if let (Some((method, span)), Some(args)) = (&call.method, &call.args) {
+                    self.emit_param_hints(None, method, *span, args);
                 }
-                return;
             }
             _ => {}
         }

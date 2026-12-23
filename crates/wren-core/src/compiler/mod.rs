@@ -3,16 +3,13 @@
 //! This module implements a two-pass compiler that first parses Wren source code
 //! into an AST (via `wren-syntax`) and then walks the AST to emit bytecode.
 
+mod code;
 mod codegen_ast;
 mod codegen_class;
 mod codegen_expr;
 mod context;
 mod emit;
-pub(crate) mod escape_analysis;
 mod instruction;
-pub(crate) mod optimize;
-mod optimize_fold;
-mod scalar_replacement;
 pub(crate) mod types;
 
 pub use instruction::Instruction;
@@ -23,24 +20,26 @@ mod tests;
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use wren_syntax::ast::Diagnostic;
+use wren_syntax::ast::{Diagnostic, Severity};
+use wren_syntax::parser::{parse, parse_expression};
 use wren_syntax::span::Span;
 
-use crate::error::{WrenError, WrenResult};
-use crate::value::Value;
+use crate::error::CompileError;
+use crate::objects::ObjFunction;
 pub use context::CompilationContext;
 
+use code::Code;
 use types::*;
 
-/// What a successful [`Compiler::compile`] yields: the bytecode, the constant
-/// pool, a span per instruction, and the debug local / class tables.
-pub type CompiledUnit = (
-    Vec<Instruction>,
-    Vec<Value>,
-    Vec<Span>,
-    Vec<DebugLocal>,
-    Vec<DebugClass>,
-);
+/// What a successful [`Compiler::compile`] yields.
+#[derive(Debug)]
+pub struct CompiledUnit {
+    /// The top-level code of the module.
+    pub function: ObjFunction,
+    /// Debug info of the module's classes (empty unless compiled under an
+    /// attached debugger).
+    pub debug_classes: Vec<DebugClass>,
+}
 
 /// Parser and compiler
 ///
@@ -73,11 +72,8 @@ pub struct Compiler<'src> {
     /// First error location (for reporting)
     pub(crate) first_error_line: usize,
 
-    /// Bytecode being generated
-    pub(crate) bytecode: Vec<Instruction>,
-
-    /// Constant table
-    pub(crate) constants: Vec<Value>,
+    /// Code of the current function
+    pub(crate) code: Code,
 
     /// Local variables
     pub(crate) locals: Vec<Local>,
@@ -99,15 +95,6 @@ pub struct Compiler<'src> {
 
     /// Module-level variables (only in root compiler)
     pub(crate) module_variables: Vec<ModuleVariable>,
-
-    /// Source spans for each bytecode instruction
-    pub(crate) source_spans: Vec<Span>,
-
-    /// Per-local debug info accumulated for the current function.
-    pub(crate) debug_locals: Vec<DebugLocal>,
-
-    /// Currently-open locals: (name, slot, start_ip) awaiting a scope close.
-    pub(crate) open_locals: Vec<(String, u8, u32)>,
 
     /// Module-wide debug info for classes (accumulated across all classes, not swapped on push/pop).
     pub(crate) debug_classes: Vec<DebugClass>,
@@ -140,8 +127,7 @@ impl<'src> Compiler<'src> {
             diagnostics: Vec::new(),
             had_error: false,
             first_error_line: 0,
-            bytecode: Vec::new(),
-            constants: Vec::new(),
+            code: Code::default(),
             locals: vec![reserved_local],
             scope_depth: -1,
             upvalues: [CompilerUpvalue {
@@ -152,9 +138,6 @@ impl<'src> Compiler<'src> {
             enclosing_class: None,
             current_loop: None,
             module_variables: Vec::new(),
-            source_spans: Vec::new(),
-            debug_locals: Vec::new(),
-            open_locals: Vec::new(),
             debug_classes: Vec::new(),
             in_function: false,
             num_attributes: 0,
@@ -175,11 +158,7 @@ impl<'src> Compiler<'src> {
         );
 
         let parent_state = CompilerState {
-            bytecode: core::mem::take(&mut self.bytecode),
-            constants: core::mem::take(&mut self.constants),
-            source_spans: core::mem::take(&mut self.source_spans),
-            debug_locals: core::mem::take(&mut self.debug_locals),
-            open_locals: core::mem::take(&mut self.open_locals),
+            code: core::mem::take(&mut self.code),
             locals: core::mem::take(&mut self.locals),
             scope_depth: self.scope_depth,
             upvalues: self.upvalues,
@@ -202,11 +181,6 @@ impl<'src> Compiler<'src> {
             depth: -1,
             is_upvalue: false,
         };
-        self.bytecode = Vec::new();
-        self.constants = Vec::new();
-        self.source_spans = Vec::new();
-        self.debug_locals = Vec::new();
-        self.open_locals = Vec::new();
         self.locals = vec![reserved_local];
         self.scope_depth = -1;
         self.upvalues = [CompilerUpvalue {
@@ -230,27 +204,12 @@ impl<'src> Compiler<'src> {
     /// the child's compiled state so the caller can extract bytecode, constants,
     /// upvalue info, and error state.
     pub(crate) fn pop_scope(&mut self) -> CompilerState<'src> {
-        // Flush any still-open locals (params + function-body scope) before
-        // capturing child state.  End ip = current bytecode length.
+        // Parameters and the locals of the function body are still open.
         #[cfg(feature = "debug")]
-        {
-            let end = self.bytecode.len() as u32;
-            for (name, slot, start) in core::mem::take(&mut self.open_locals) {
-                self.debug_locals.push(DebugLocal {
-                    name,
-                    slot,
-                    start,
-                    end,
-                });
-            }
-        }
+        self.code.close_locals();
 
         let child_state = CompilerState {
-            bytecode: core::mem::take(&mut self.bytecode),
-            constants: core::mem::take(&mut self.constants),
-            source_spans: core::mem::take(&mut self.source_spans),
-            debug_locals: core::mem::take(&mut self.debug_locals),
-            open_locals: core::mem::take(&mut self.open_locals),
+            code: core::mem::take(&mut self.code),
             locals: core::mem::take(&mut self.locals),
             scope_depth: self.scope_depth,
             upvalues: self.upvalues,
@@ -271,11 +230,7 @@ impl<'src> Compiler<'src> {
             .ancestors
             .pop()
             .expect("pop_scope called without matching push_scope");
-        self.bytecode = parent_state.bytecode;
-        self.constants = parent_state.constants;
-        self.source_spans = parent_state.source_spans;
-        self.debug_locals = parent_state.debug_locals;
-        self.open_locals = parent_state.open_locals;
+        self.code = parent_state.code;
         self.locals = parent_state.locals;
         self.scope_depth = parent_state.scope_depth;
         self.upvalues = parent_state.upvalues;
@@ -298,6 +253,17 @@ impl<'src> Compiler<'src> {
             return true;
         }
         self.ancestors.iter().any(|a| a.enclosing_class.is_some())
+    }
+
+    /// Whether this is the body of a constructor itself, and not that of a
+    /// function inside of it.
+    pub(crate) fn is_initializer(&self) -> bool {
+        // The class belongs to the scope around its methods.
+        let class = match self.ancestors.last() {
+            Some(parent) => parent.enclosing_class.as_ref(),
+            None => None,
+        };
+        class.is_some_and(|class| class.borrow().is_initializer)
     }
 
     /// Walk up the ancestor chain to find the enclosing class info.
@@ -330,63 +296,23 @@ impl<'src> Compiler<'src> {
         None
     }
 
-    /// Compile source code
+    /// Compile the source code of a module.
     pub fn compile(
         vm: &'src dyn CompilationContext,
         source: &'src str,
-    ) -> WrenResult<CompiledUnit> {
-        use wren_syntax::parser::parse;
-
-        log::debug!("Starting compile, source length = {} bytes", source.len());
-
-        // Phase 1: parse source → AST
-        let parse_result = parse(source);
-
-        let has_parse_errors = parse_result
+    ) -> Result<CompiledUnit, CompileError> {
+        let parsed = parse(source);
+        // Warnings alone don't stop the compilation.
+        if parsed
             .diagnostics
             .iter()
-            .any(|d| d.severity == wren_syntax::ast::Severity::Error);
-
-        if has_parse_errors {
-            let module_name = vm
-                .current_module_name()
-                .unwrap_or_else(|| String::from("main"));
-            return Err(WrenError::Compile {
-                diagnostics: parse_result.diagnostics,
-                source: String::from(source),
-                module: module_name,
-            });
+            .any(|d| d.severity == Severity::Error)
+        {
+            return Err(compile_error(vm, source, parsed.diagnostics));
         }
 
-        // Phase 2: AST → bytecode
         let mut compiler = Compiler::new(vm, source);
-
-        let success = compiler.compile_module_ast(&parse_result.module);
-
-        // Register module variables with VM
-        let vm_count = vm.module_variable_count();
-        for var in &compiler.module_variables {
-            vm.define_module_variable(&var.name);
-        }
-        vm.init_module_variables(vm_count + compiler.module_variables.len());
-
-        // Phase 3: Bytecode optimization passes (constant folding, peephole, DCE)
-        // Run before appending the EndModule/Null/Return trailer so the optimizer
-        // only sees user code.
-        if success && !compiler.had_error {
-            let intern_fn = |name: &str| -> u32 { vm.intern_method(name) };
-            optimize::optimize(
-                &mut compiler.bytecode,
-                &mut compiler.constants,
-                &mut compiler.source_spans,
-                &intern_fn,
-            );
-            log::debug!(
-                "compile: optimized to {} instructions, {} constants",
-                compiler.bytecode.len(),
-                compiler.constants.len()
-            );
-        }
+        compiler.compile_module_ast(&parsed.module);
 
         // Use usize::MAX as a sentinel span for synthetic trailer instructions so
         // that the debug-hook line table maps them to 0 (skipped by the hook),
@@ -394,40 +320,58 @@ impl<'src> Compiler<'src> {
         compiler.emit_at(Instruction::EndModule, Span::point(usize::MAX));
         compiler.emit_at(Instruction::Null, Span::point(usize::MAX));
         compiler.emit_at(Instruction::Return, Span::point(usize::MAX));
+        compiler.finish(parsed.diagnostics)
+    }
 
-        if !success || compiler.had_error {
-            // Merge parse diagnostics with codegen diagnostics
-            let mut all_diagnostics = parse_result.diagnostics;
-            all_diagnostics.extend(compiler.diagnostics);
+    /// Compile a single expression to a function that returns its value.
+    pub fn compile_expression(
+        vm: &'src dyn CompilationContext,
+        source: &'src str,
+    ) -> Result<CompiledUnit, CompileError> {
+        let expr = parse_expression(source).map_err(|d| compile_error(vm, source, d))?;
 
-            let module_name = vm
-                .current_module_name()
-                .unwrap_or_else(|| String::from("main"));
-            Err(WrenError::Compile {
-                diagnostics: all_diagnostics,
-                source: String::from(source),
-                module: module_name,
-            })
-        } else {
-            #[cfg(feature = "debug")]
-            {
-                let end = compiler.bytecode.len() as u32;
-                for (name, slot, start) in core::mem::take(&mut compiler.open_locals) {
-                    compiler.debug_locals.push(DebugLocal {
-                        name,
-                        slot,
-                        start,
-                        end,
-                    });
-                }
-            }
-            Ok((
-                compiler.bytecode,
-                compiler.constants,
-                compiler.source_spans,
-                core::mem::take(&mut compiler.debug_locals),
-                core::mem::take(&mut compiler.debug_classes),
-            ))
+        let mut compiler = Compiler::new(vm, source);
+        compiler.compile_expr_ast(&expr);
+        compiler.emit_at(Instruction::Return, expr.span);
+        compiler.finish(Vec::new())
+    }
+
+    /// Finish the top-level code.
+    fn finish(mut self, mut diagnostics: Vec<Diagnostic>) -> Result<CompiledUnit, CompileError> {
+        self.check_undefined_variables();
+
+        // Register module variables with VM
+        let vm_count = self.vm.module_variable_count();
+        for var in &self.module_variables {
+            self.vm.define_module_variable(&var.name);
         }
+        self.vm
+            .init_module_variables(vm_count + self.module_variables.len());
+
+        if self.had_error {
+            diagnostics.extend(self.diagnostics);
+            return Err(compile_error(self.vm, self.source, diagnostics));
+        }
+
+        #[cfg(feature = "debug")]
+        self.code.close_locals();
+        Ok(CompiledUnit {
+            function: self
+                .code
+                .into_function(String::from("(script)"), 0, Vec::new()),
+            debug_classes: self.debug_classes,
+        })
+    }
+}
+
+fn compile_error(
+    vm: &dyn CompilationContext,
+    source: &str,
+    diagnostics: Vec<Diagnostic>,
+) -> CompileError {
+    CompileError {
+        diagnostics,
+        source: source.to_string(),
+        module: vm.module_name(),
     }
 }

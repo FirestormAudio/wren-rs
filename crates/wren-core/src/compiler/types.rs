@@ -5,11 +5,15 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use crate::compiler::Instruction;
+use super::code::{Code, Jump, Label};
 use crate::value::Value;
 use wren_syntax::ast::Diagnostic;
 
-// ─── Types formerly in lexer.rs ──────────────────────────────────────────────
+// ─── Variable slots ───────────────────────────────────────────────────────
+
+/// How many locals a function can have. The first is the receiver.
+pub(crate) const MAX_LOCALS: usize = 256;
+pub(crate) const TOO_MANY_LOCALS: &str = "Cannot have more than 255 local variables in scope";
 
 /// Index into the compiler's locals array (compile-time)
 #[derive(Debug, Clone, Copy)]
@@ -148,6 +152,9 @@ pub(crate) struct CompilerUpvalue {
 
 pub(crate) const MAX_UPVALUES: usize = 256;
 
+/// The most arguments a method can take: the C VM has opcodes for 0 to 16.
+pub(crate) const MAX_ARGUMENTS: u8 = 16;
+
 /// Where a class variable is stored (matching C wren's Variable struct)
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ClassVariable {
@@ -240,7 +247,6 @@ impl AttributeMap {
 
 /// Class compilation context
 pub(crate) struct ClassInfo {
-    pub(crate) name: String,
     pub(crate) fields: Vec<String>,
     pub(crate) is_foreign: bool,
     pub(crate) class_variable: ClassVariable,
@@ -254,9 +260,8 @@ pub(crate) struct ClassInfo {
 }
 
 impl ClassInfo {
-    pub(crate) fn new(name: String, class_variable: ClassVariable) -> Self {
+    pub(crate) fn new(class_variable: ClassVariable) -> Self {
         ClassInfo {
-            name,
             fields: Vec::new(),
             is_foreign: false,
             class_variable,
@@ -269,9 +274,8 @@ impl ClassInfo {
         }
     }
 
-    pub(crate) fn new_foreign(name: String, class_variable: ClassVariable) -> Self {
+    pub(crate) fn new_foreign(class_variable: ClassVariable) -> Self {
         ClassInfo {
-            name,
             fields: Vec::new(),
             class_variable,
             is_foreign: true,
@@ -321,9 +325,10 @@ impl ClassInfo {
 
 /// Loop tracking information for break/continue statements
 pub(crate) struct Loop {
-    pub(crate) start: usize,
-    pub(crate) exit_jump: usize,
-    pub(crate) body: usize,
+    pub(crate) start: Label,
+    /// The jump out of the loop when its condition is false.
+    pub(crate) exit_jump: Option<Jump>,
+    pub(crate) breaks: Vec<Jump>,
     pub(crate) scope_depth: i32,
     pub(crate) enclosing: Option<Box<Loop>>,
 }
@@ -346,12 +351,7 @@ pub(crate) struct ModuleVariable {
 /// restored. This replaces the old `parent: *mut Compiler` raw pointer chain
 /// with a fully safe, index-based approach.
 pub(crate) struct CompilerState<'src> {
-    pub(crate) bytecode: Vec<Instruction>,
-    pub(crate) constants: Vec<Value>,
-    pub(crate) source_spans: Vec<wren_syntax::span::Span>,
-    pub(crate) debug_locals: Vec<DebugLocal>,
-    /// Currently-open locals: (name, slot, start_ip) awaiting a scope close.
-    pub(crate) open_locals: Vec<(String, u8, u32)>,
+    pub(crate) code: Code,
     pub(crate) locals: Vec<Local>,
     pub(crate) scope_depth: i32,
     pub(crate) upvalues: [CompilerUpvalue; MAX_UPVALUES],

@@ -12,8 +12,10 @@ mod scope;
 
 use alloc::vec::Vec;
 
+use wren_syntax::parser::ParseResult;
 use wren_syntax::visitor::SyntaxVisitor;
 
+use crate::index::SymbolIndex;
 use crate::AnalyzerDiagnostic;
 
 // ---- Wren limits (matching the C compiler) ----
@@ -34,23 +36,26 @@ const MAX_METHOD_NAME: usize = 64;
 /// Returns parse diagnostics plus analyzer diagnostics.
 pub fn analyze(source: &str) -> Vec<AnalyzerDiagnostic> {
     let result = wren_syntax::parser::parse(source);
+    let index = SymbolIndex::build(&result.module);
+    analyze_parsed(&result, &index)
+}
 
+/// Like [`analyze`], for code that was already parsed and indexed.
+pub fn analyze_parsed(result: &ParseResult, index: &SymbolIndex) -> Vec<AnalyzerDiagnostic> {
     // Convert parse diagnostics
     let mut diagnostics: Vec<AnalyzerDiagnostic> = result
         .diagnostics
-        .into_iter()
+        .iter()
         .map(|d| AnalyzerDiagnostic {
-            message: d.message,
+            message: d.message.clone(),
             span: d.span,
             severity: d.severity,
             related: None,
         })
         .collect();
 
-    // Pass 1: Scope / name resolution + unused detection
-    let mut checker = scope::ScopeChecker::new();
-    checker.visit_module(&result.module);
-    diagnostics.extend(checker.finish());
+    // Pass 1: Redeclared and unused variables
+    diagnostics.extend(scope::check(index));
 
     // Pass 2: Context checks (this/super/break/continue/field/return)
     let mut ctx_checker = context::ContextChecker::new();
@@ -196,6 +201,53 @@ mod tests {
             w.iter().any(|d| d.message.contains("'x' is never used")),
             "Expected unused param hint: {w:?}"
         );
+    }
+
+    #[test]
+    fn locals_used_in_methods_are_used() {
+        for body in ["x", "x = 1", "Fn.new { x }"] {
+            let found = analyze(&format!("class A {{\n  foo(x) {{ {body} }}\n}}"));
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn module_variables_follow_the_rules_of_the_compiler() {
+        let errors = |source: &str| {
+            let diagnostics = analyze(source);
+            let errors = diagnostics.iter().filter(|d| d.severity == Severity::Error);
+            errors.count()
+        };
+        for source in [
+            "var System = 1\nSystem",
+            "class List {}",
+            "Fn.new { a }\nvar a = 1",
+            "var a = Fn.new { a }",
+        ] {
+            assert_eq!(errors(source), 1, "{source}");
+        }
+        for source in [
+            "{\n  var List = 1\n  List\n}",
+            "Fn.new { A }\nvar A = 1",
+            "var A = Fn.new { A }",
+            "var a = 1\nFn.new { a }",
+            "class a {\n  static b { a }\n}",
+            "class A {\n  b { c }\n  c { 1 }\n}\nvar c = 1\nc",
+        ] {
+            assert_eq!(errors(source), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn redeclaring_a_module_variable_is_an_error() {
+        assert_eq!(errors("var x = 1\nvar x = x").len(), 1);
+        assert_eq!(errors("class A {}\nimport \"a\" for A").len(), 1);
+        assert_eq!(errors("var x = 1\n{\n  var x = x\n}").len(), 0);
+    }
+
+    #[test]
+    fn this_in_a_static_method_is_the_class() {
+        assert_eq!(errors("class A {\n  static a { this.b }\n}").len(), 0);
     }
 
     #[test]
@@ -423,7 +475,7 @@ mod tests {
 
     #[test]
     fn test_super_without_args_in_constructor() {
-        let src = "class Bar {}\nclass Foo is Bar {\n  construct new() {\n    super.new\n  }\n}";
+        let src = "class Bar {}\nclass Foo is Bar {\n  construct new() {\n    super\n  }\n}";
         let e = errors(src);
         assert!(
             e.iter()

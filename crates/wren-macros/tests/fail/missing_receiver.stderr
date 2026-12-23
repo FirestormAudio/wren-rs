@@ -1,0 +1,5 @@
+error: without a `self` parameter this has to be `#[wren(static)]` or `#[wren(constructor)]`
+ --> tests/fail/missing_receiver.rs:9:5
+  |
+9 |     fn a(_x: f64) {}
+  |     ^^

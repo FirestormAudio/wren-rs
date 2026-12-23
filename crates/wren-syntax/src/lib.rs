@@ -18,6 +18,7 @@ extern crate alloc;
 
 pub mod ast;
 pub mod lexer;
+pub mod modules;
 pub mod parser;
 pub mod span;
 pub mod visitor;
@@ -30,3 +31,8 @@ pub use visitor::SyntaxVisitor;
 
 // Re-export diagnostic types for convenience
 pub use ast::{Diagnostic, Label, Severity, Suggestion};
+
+/// Compiles and runs the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

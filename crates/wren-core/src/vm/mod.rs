@@ -10,8 +10,7 @@
 //! .wren source
 //!   → wren-syntax (lexer + parser → AST)
 //!   → Compiler::compile() (AST → Vec<Instruction>)
-//!   → optimize() (constant fold, peephole, DCE)
-//!   → serialize.rs (defuse superinstrs, remap jumps, encode bytes)
+//!   → serialize.rs (remap jumps, encode bytes)
 //!   → shim.c (construct ObjFn, populate code/constants)
 //!   → wrenCall() (execute on C VM with computed gotos)
 //! ```
@@ -26,11 +25,12 @@
 //! assert!(result.is_ok());
 //! ```
 
+/// The C VM. Its handles are part of the slot API.
+pub use wren_vm_sys as ffi;
+
 mod context;
 #[cfg(feature = "debug")]
 pub mod debug;
-#[allow(missing_docs, non_camel_case_types)]
-pub mod ffi;
 #[allow(missing_docs)]
 pub mod opcodes;
 pub mod serialize;
@@ -41,79 +41,26 @@ pub use self::debug::{
 };
 mod trampolines;
 
-use self::trampolines::{register_c_finalizer, register_c_foreign_method, release_vm_slots};
+use self::trampolines::{call_foreign, BoundMethod, BoundMethods, BuiltIn};
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
-use std::sync::{Arc, Mutex};
 
-use crate::compiler::{Compiler, Instruction};
-use crate::foreign::{ForeignClassRegistry, ForeignMethodRegistry, WrenSlotApi, WrenType};
-use crate::objects::ObjFunction;
+use crate::compiler::Compiler;
+use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
+use crate::foreign::{
+    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi, WrenType,
+};
+use crate::objects::{FinalizerFn, ForeignMethodFn, ObjFunction};
 use crate::value::Value;
-use wren_syntax::ast::Diagnostic;
-use wren_syntax::Span;
+
+use wren_syntax::modules;
 
 use self::context::CBackendContext;
 use self::ffi::WrenInterpretResult;
 use self::serialize::SerializedFunction;
-
-// ── Error type ─────────────────────────────────────────────────────────
-
-/// Errors that can occur in the C backend pipeline.
-#[derive(Debug)]
-pub enum CBackendError {
-    /// The Rust compiler failed to compile the source.
-    CompileError {
-        /// Human-readable error message.
-        message: String,
-        /// Structured diagnostics from the compiler.
-        diagnostics: Vec<Diagnostic>,
-        /// The source code that failed to compile.
-        source: String,
-    },
-    /// The C VM returned a runtime error.
-    RuntimeError(String),
-    /// FFI / null pointer error.
-    NullPointer(&'static str),
-}
-
-impl std::fmt::Display for CBackendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CompileError { message, .. } => write!(f, "compile error: {message}"),
-            Self::RuntimeError(msg) => write!(f, "runtime error: {msg}"),
-            Self::NullPointer(ctx) => write!(f, "null pointer: {ctx}"),
-        }
-    }
-}
-
-impl std::error::Error for CBackendError {}
-
-impl From<crate::error::WrenError> for CBackendError {
-    fn from(e: crate::error::WrenError) -> Self {
-        match e {
-            crate::error::WrenError::Compile {
-                diagnostics,
-                source,
-                ..
-            } => Self::CompileError {
-                message: diagnostics
-                    .iter()
-                    .map(|d| d.message.clone())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                diagnostics,
-                source,
-            },
-            crate::error::WrenError::Runtime { message } => Self::RuntimeError(message),
-            crate::error::WrenError::Foreign(msg) => Self::RuntimeError(msg),
-        }
-    }
-}
-
-/// Result type for C backend operations.
-pub type Result<T> = std::result::Result<T, CBackendError>;
 
 // ── Type aliases ───────────────────────────────────────────────────────
 
@@ -125,8 +72,8 @@ type LoadModuleFn = Option<Box<dyn Fn(&str) -> Option<String>>>;
 /// User-provided write function stored as user data on the C VM.
 struct UserData {
     write_fn: Box<dyn Fn(&str)>,
-    /// Captured runtime error messages from the C VM error callback.
-    runtime_errors: Arc<Mutex<Vec<String>>>,
+    /// What went wrong since the last [`UserData::take_errors`].
+    errors: RefCell<RuntimeError>,
     /// Optional module name resolver.
     resolve_module_fn: ResolveModuleFn,
     /// Optional module source loader.
@@ -135,14 +82,37 @@ struct UserData {
     method_registry: Option<ForeignMethodRegistry>,
     /// Optional Rust foreign class registry.
     class_registry: Option<ForeignClassRegistry>,
-    /// Raw pointer to the C VM (for slot API dispatch in foreign calls).
-    /// Set after wrenNewVM returns.
-    vm_ptr: std::cell::Cell<*mut ffi::WrenVM>,
-    /// Trampoline indices registered by this VM's methods; returned to the
-    /// free-list when the VM is dropped so they can be reused.
-    registered_method_indices: std::cell::RefCell<Vec<usize>>,
-    /// Finalizer trampoline indices; returned to the free-list on VM drop.
-    registered_finalizer_indices: std::cell::RefCell<Vec<usize>>,
+    /// Foreign methods the C VM refers to.
+    bound_methods: RefCell<BoundMethods>,
+    /// Modules that are not the built-in ones, although they have such a name.
+    replaced_modules: RefCell<HashSet<String>>,
+}
+
+impl UserData {
+    /// Note that the host provides the code for `module`.
+    fn provides(&self, module: &str) {
+        if modules::BUILT_IN.contains(&module) {
+            let mut replaced = self.replaced_modules.borrow_mut();
+            replaced.insert(module.to_string());
+        }
+    }
+
+    fn is_built_in(&self, module: &str) -> bool {
+        modules::BUILT_IN.contains(&module) && !self.replaced_modules.borrow().contains(module)
+    }
+
+    /// Take the errors reported during a call into the VM that just ended.
+    fn take_errors(&self) -> RuntimeError {
+        self.errors.take()
+    }
+
+    /// The errors of a call into the VM that succeeded are not returned to the
+    /// host. These come from using the "meta" module.
+    fn log_errors(&self) {
+        for error in self.take_errors().compile_errors {
+            log::error!("{error}");
+        }
+    }
 }
 
 unsafe extern "C" fn write_trampoline(vm: *mut ffi::WrenVM, text: *const c_char) {
@@ -163,49 +133,38 @@ unsafe extern "C" fn error_trampoline(
     line: c_int,
     message: *const c_char,
 ) {
-    let msg = if message.is_null() {
-        "(null)"
-    } else {
-        unsafe { CStr::from_ptr(message) }
-            .to_str()
-            .unwrap_or("(invalid utf8)")
-    };
+    unsafe fn text(text: *const c_char) -> String {
+        if text.is_null() {
+            return "?".to_string();
+        }
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    }
 
+    let message = unsafe { text(message) };
+    let user_data = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
+    let mut errors = user_data.errors.borrow_mut();
     match error_type {
-        ffi::WrenErrorType::Compile => {
-            let module_name = if module.is_null() {
-                "?"
-            } else {
-                unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("?")
-            };
-            log::error!("[{module_name} line {line}] [Error] {msg}");
-        }
+        // The Rust compiler reports its errors itself.
+        ffi::WrenErrorType::Compile => {}
         ffi::WrenErrorType::Runtime => {
-            // Capture the runtime error message for structured error reporting.
-            let user_data = unsafe { ffi::wrenGetUserData(vm) };
-            if !user_data.is_null() {
-                let ud = unsafe { &*(user_data as *const UserData) };
-                ud.runtime_errors.lock().unwrap().push(msg.to_string());
-            }
-            log::error!("[Runtime Error] {msg}");
+            errors.message = message;
+            errors.trace.clear();
         }
-        ffi::WrenErrorType::StackTrace => {
-            let module_name = if module.is_null() {
-                "?"
-            } else {
-                unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("?")
-            };
-            log::error!("  [{module_name} line {line}] in {msg}");
-        }
+        ffi::WrenErrorType::StackTrace => errors.trace.push(StackFrame {
+            module: unsafe { text(module) },
+            line: line.try_into().unwrap_or(0),
+            function: message,
+        }),
     }
 }
 
 // ── Module resolution trampolines ──────────────────────────────────────
 
 /// C callback for `WrenResolveModuleFn`. Delegates to the Rust closure
-/// stored in `UserData`. The returned `*const c_char` is allocated via
-/// `CString::into_raw()` and intentionally leaked — the C VM copies it
-/// immediately and our version of Wren does not free the original.
+/// stored in `UserData`. The C VM copies the returned name and then frees it
+/// with its own allocator, so it has to come from there too.
 unsafe extern "C" fn resolve_module_trampoline(
     vm: *mut ffi::WrenVM,
     importer: *const c_char,
@@ -233,15 +192,11 @@ unsafe extern "C" fn resolve_module_trampoline(
     };
 
     match resolve_fn(importer_str, name_str) {
-        Some(resolved) => {
-            // Leak the CString — the C VM copies it via wrenNewStringLength
-            // and our version of Wren does NOT free the original. The leak
-            // is bounded by the number of unique module imports.
-            match CString::new(resolved) {
-                Ok(c_str) => c_str.into_raw().cast_const(),
-                Err(_) => std::ptr::null(),
-            }
-        }
+        // The C API is NUL-terminated, so such a name cannot be represented.
+        Some(resolved) if resolved.contains('\0') => std::ptr::null(),
+        Some(resolved) => unsafe {
+            ffi::shimNewHostString(vm, resolved.as_ptr().cast(), resolved.len())
+        },
         None => std::ptr::null(),
     }
 }
@@ -277,11 +232,14 @@ unsafe extern "C" fn load_module_trampoline(
 
     match load_fn(name_str) {
         Some(source) => match CString::new(source) {
-            Ok(c_str) => ffi::WrenLoadModuleResult {
-                source: c_str.into_raw().cast_const(),
-                on_complete: Some(load_module_complete),
-                user_data: std::ptr::null_mut(),
-            },
+            Ok(c_str) => {
+                ud.provides(name_str);
+                ffi::WrenLoadModuleResult {
+                    source: c_str.into_raw().cast_const(),
+                    on_complete: Some(load_module_complete),
+                    user_data: std::ptr::null_mut(),
+                }
+            }
             Err(_) => empty,
         },
         None => empty,
@@ -302,17 +260,14 @@ unsafe extern "C" fn load_module_complete(
 
 // ── Compile-module trampoline ──────────────────────────────────────────
 
-/// C callback that replaces the C compiler for imported modules.
-///
-/// Called by `compileInModule()` when `vm->compileModuleFn` is set.
-/// Receives the VM, the already-created C module (with core vars imported),
-/// and the module source text. Compiles the source through the Rust
-/// `Compiler::compile()` pipeline, serializes the bytecode, constructs the
-/// `ObjFn` tree via the shim layer, and returns the root `ObjFn*`.
-unsafe extern "C" fn compile_module_trampoline(
+/// Implements `wrenCompile` with the Rust compiler. The VM calls this for
+/// imported modules and for the "meta" module.
+unsafe extern "C" fn compile_trampoline(
     vm: *mut ffi::WrenVM,
     c_module: *mut ffi::ObjModule,
     source: *const c_char,
+    is_expression: bool,
+    print_errors: bool,
 ) -> *mut ffi::ObjFn {
     // Recover the source string.
     let source_str = if source.is_null() {
@@ -324,70 +279,44 @@ unsafe extern "C" fn compile_module_trampoline(
         }
     };
 
-    log::debug!(
-        "compile_module_trampoline: source_len={} bytes",
-        source_str.len()
-    );
-
-    // Create a compilation context targeting this C module.
-    let ctx = unsafe { CBackendContext::new(vm, c_module) };
-
-    // Compile with the Rust compiler.
-    let (instructions, constants, spans, debug_locals, _debug_classes) =
-        match Compiler::compile(&ctx, source_str) {
-            Ok(result) => result,
-            Err(e) => {
-                log::error!("Rust compile error in imported module: {e}");
-                return std::ptr::null_mut();
-            }
-        };
-
-    log::debug!(
-        "compile_module_trampoline: compile ok, {} instructions, {} constants",
-        instructions.len(),
-        constants.len()
-    );
-
-    // Build the ObjFunction IR.
-    let function = ObjFunction {
-        arity: 0,
-        upvalue_count: 0,
-        upvalue_captures: vec![],
-        instructions,
-        constants,
-        name: None,
-        source_spans: spans,
-        debug_locals,
-    };
-
-    // Serialize to C bytecode with correct source line numbers.
-    // Using LineTable::new(source_str) ensures shimDebugCurrentLine returns
-    // meaningful line numbers for imported modules, enabling breakpoints there.
-    let function_pool = ctx.function_pool_inner();
-    let serialized = serialize::serialize(
-        &function,
-        &function_pool,
-        &serialize::LineTable::new(source_str),
-    );
-
-    // Build the C ObjFn tree.
-    let string_pool = ctx.string_pool_inner();
-    match unsafe {
-        build_c_function_static(
-            vm,
-            c_module,
-            &function,
-            &serialized,
-            &string_pool,
-            &function_pool,
-        )
-    } {
+    match unsafe { compile_source(vm, c_module, source_str, is_expression) } {
         Ok(c_fn) => c_fn,
-        Err(e) => {
-            log::error!("Failed to build C function for imported module: {e}");
+        Err(error) => {
+            if print_errors {
+                let user_data = unsafe { ffi::wrenGetUserData(vm) } as *const UserData;
+                let mut errors = unsafe { (*user_data).errors.borrow_mut() };
+                errors.compile_errors.push(error);
+            }
             std::ptr::null_mut()
         }
     }
+}
+
+/// Compile `source`, which is either the top-level code of `c_module` or an
+/// expression to evaluate in it. The result is not rooted.
+unsafe fn compile_source(
+    vm: *mut ffi::WrenVM,
+    c_module: *mut ffi::ObjModule,
+    source: &str,
+    is_expression: bool,
+) -> Result<*mut ffi::ObjFn, CompileError> {
+    let ctx = unsafe { CBackendContext::new(vm, c_module) };
+    let unit = if is_expression {
+        Compiler::compile_expression(&ctx, source)?
+    } else {
+        Compiler::compile(&ctx, source)?
+    };
+
+    #[cfg(feature = "debug")]
+    debug::register_class_fields(unit.debug_classes);
+
+    let serialized = serialize::serialize(
+        &unit.function,
+        &ctx.function_pool_inner(),
+        &serialize::LineTable::new(source),
+    );
+    let string_pool = ctx.string_pool_inner();
+    Ok(unsafe { build_c_function_static(vm, c_module, &unit.function, &serialized, &string_pool) })
 }
 
 /// Build a C `ObjFn` tree from serialized bytecode (free function version).
@@ -395,36 +324,55 @@ unsafe extern "C" fn compile_module_trampoline(
 /// This is the same logic as `CWrenVm::build_c_function()` but callable as
 /// a standalone function so the compile-module trampoline can use it without
 /// requiring a `CWrenVm` reference.
-#[allow(clippy::only_used_in_recursion)]
 unsafe fn build_c_function_static(
     vm: *mut ffi::WrenVM,
     c_module: *mut ffi::ObjModule,
     function: &ObjFunction,
     serialized: &SerializedFunction,
     string_pool: &crate::pools::StringPool,
-    function_pool: &crate::pools::FunctionPool,
-) -> Result<*mut ffi::ObjFn> {
-    let c_fn = unsafe {
+) -> *mut ffi::ObjFn {
+    unsafe {
+        let c_fn = new_c_function(vm, c_module, function, serialized);
+        // The C VM has room for only eight temporary roots, so this is the only
+        // one taken here: nested functions are reachable through their parent.
+        ffi::shimPushRoot(vm, c_fn);
+        fill_c_function(vm, c_module, c_fn, function, serialized, string_pool);
+        ffi::shimPopRoot(vm);
+        c_fn
+    }
+}
+
+/// Allocate an empty, unrooted C `ObjFn` for `function`.
+unsafe fn new_c_function(
+    vm: *mut ffi::WrenVM,
+    c_module: *mut ffi::ObjModule,
+    function: &ObjFunction,
+    serialized: &SerializedFunction,
+) -> *mut ffi::ObjFn {
+    unsafe {
         ffi::shimNewFunction(
             vm,
             c_module,
             serialized.max_slots,
             function.arity as c_int,
-            function.upvalue_count as c_int,
+            function.upvalue_captures.len() as c_int,
         )
-    };
-    if c_fn.is_null() {
-        return Err(CBackendError::NullPointer("shimNewFunction"));
     }
+}
 
-    unsafe { ffi::shimPushRoot(vm, c_fn) };
-
+/// Fill in `c_fn`, which must be reachable by the garbage collector.
+unsafe fn fill_c_function(
+    vm: *mut ffi::WrenVM,
+    c_module: *mut ffi::ObjModule,
+    c_fn: *mut ffi::ObjFn,
+    function: &ObjFunction,
+    serialized: &SerializedFunction,
+    string_pool: &crate::pools::StringPool,
+) {
     // Set debug name.
-    if let Some(ref name) = function.name {
-        let c_name = CString::new(name.as_str()).unwrap();
-        unsafe {
-            ffi::shimSetFunctionName(vm, c_fn, c_name.as_ptr(), name.len() as c_int);
-        }
+    let name = &function.name;
+    unsafe {
+        ffi::shimSetFunctionName(vm, c_fn, name.as_ptr().cast(), name.len() as c_int);
     }
 
     // Add constants.
@@ -435,25 +383,22 @@ unsafe fn build_c_function_static(
             .find(|(idx, _, _)| *idx == const_idx as u16);
 
         if let Some((_idx, nested_serialized, nested_fn)) = is_nested_fn {
-            let nested_c_fn = unsafe {
-                build_c_function_static(
+            unsafe {
+                // Attach the child before filling it in, so that it is reachable.
+                let nested = new_c_function(vm, c_module, nested_fn, nested_serialized);
+                ffi::shimAddFnConstant(vm, c_fn, nested);
+                fill_c_function(
                     vm,
                     c_module,
+                    nested,
                     nested_fn,
                     nested_serialized,
                     string_pool,
-                    function_pool,
-                )?
-            };
-            unsafe { ffi::shimAddFnConstant(vm, c_fn, nested_c_fn) };
+                );
+            }
         } else {
             unsafe { add_constant_to_c_fn_static(vm, c_fn, value, string_pool) };
         }
-    }
-
-    // Extra NULL constants for super-call placeholder slots.
-    for _ in 0..serialized.extra_null_constants {
-        unsafe { ffi::shimAddNullConstant(vm, c_fn) };
     }
 
     // Emit bytecode.
@@ -496,9 +441,6 @@ unsafe fn build_c_function_static(
             debug::register_debug_info(c_fn as usize, serialized.debug_locals.clone());
         }
     }
-
-    unsafe { ffi::shimPopRoot(vm) };
-    Ok(c_fn)
 }
 
 /// Add a Rust `Value` as a constant in a C function's constant pool (free function version).
@@ -537,113 +479,126 @@ unsafe fn add_constant_to_c_fn_static(
     }
 }
 
-// ── Built-in optional module binding trampolines ───────────────────────
+// ── Binding foreign methods and classes ────────────────────────────────
 
-/// C callback for `WrenBindForeignMethodFn`. Routes user-registered
-/// foreign methods first, then falls back to built-in optional modules.
-unsafe extern "C" fn bind_foreign_method_trampoline(
-    vm: *mut ffi::WrenVM,
-    module: *const c_char,
-    class_name: *const c_char,
-    is_static: bool,
-    signature: *const c_char,
-) -> ffi::WrenForeignMethodFn {
-    let module_str = if module.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("")
-    };
-    let class_str = if class_name.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(class_name) }.to_str().unwrap_or("")
-    };
-    let sig_str = if signature.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(signature) }.to_str().unwrap_or("")
-    };
-
-    // Check user-registered methods first.
-    let user_data = unsafe { ffi::wrenGetUserData(vm) };
-    if !user_data.is_null() {
-        let ud = unsafe { &*(user_data as *const UserData) };
-        if let Some(ref registry) = ud.method_registry {
-            if let Some(method_fn) = registry.bind(module_str, class_str, is_static, sig_str) {
-                match register_c_foreign_method(method_fn) {
-                    Some((c_fn, idx)) => {
-                        ud.registered_method_indices.borrow_mut().push(idx);
-                        return Some(c_fn);
-                    }
-                    None => return None,
-                }
-            }
-        }
+/// The text of a name passed by the C VM.
+unsafe fn name<'a>(text: *const c_char) -> &'a str {
+    if text.is_null() {
+        return "";
     }
-
-    // Fall back to built-in optional modules.
-    match module_str {
-        "random" => unsafe {
-            ffi::wrenRandomBindForeignMethod(vm, class_name, is_static, signature)
-        },
-        "meta" => unsafe { ffi::wrenMetaBindForeignMethod(vm, class_name, is_static, signature) },
-        _ => None,
-    }
+    unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
 }
 
-/// C callback for `WrenBindForeignClassFn`. Routes user-registered
-/// foreign classes first, then falls back to built-in optional modules.
+/// C callback for `WrenBindForeignMethodFn`. Looks for methods registered by
+/// the host first, and then in the built-in optional modules.
+unsafe extern "C" fn bind_foreign_method_trampoline(
+    vm: *mut ffi::WrenVM,
+    c_module: *const c_char,
+    c_class: *const c_char,
+    is_static: bool,
+    c_signature: *const c_char,
+) -> ffi::WrenForeignMethodFn {
+    let (module, class, signature) = unsafe { (name(c_module), name(c_class), name(c_signature)) };
+    let ud = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
+
+    let registered = || {
+        let registry = ud.method_registry.as_ref()?;
+        let method = registry.bind(module, class, is_static, signature)?;
+        Some(BoundMethod::Rust(method))
+    };
+    let is_built_in = ud.is_built_in(module);
+    let built_in = || {
+        // SAFETY: the names are from the VM.
+        let (function, slots, rest) = match (module, class) {
+            _ if !is_built_in => return None,
+            ("random", "Random") if !is_static => {
+                let function = unsafe {
+                    ffi::wrenRandomBindForeignMethod(vm, c_class, is_static, c_signature)
+                };
+                (function, &[WrenType::Foreign][..], Some(WrenType::Num))
+            }
+            ("meta", "Meta") if is_static => {
+                let function =
+                    unsafe { ffi::wrenMetaBindForeignMethod(vm, c_class, is_static, c_signature) };
+                let slots = &[WrenType::Unknown, WrenType::String][..];
+                (function, slots, Some(WrenType::Bool))
+            }
+            _ => return None,
+        };
+        Some(BoundMethod::BuiltIn(BuiltIn {
+            function: function?,
+            slots,
+            rest,
+            needs_caller: signature.starts_with("compile_("),
+        }))
+    };
+    let key = (
+        module.to_string(),
+        class.to_string(),
+        is_static,
+        Some(signature.to_string()),
+        is_built_in,
+    );
+    let mut bound = ud.bound_methods.borrow_mut();
+    bound.bind(key, || registered().or_else(built_in))
+}
+
+/// C callback for `WrenBindForeignClassFn`. Looks for classes registered by the
+/// host first, and then in the built-in optional modules.
 unsafe extern "C" fn bind_foreign_class_trampoline(
     vm: *mut ffi::WrenVM,
-    module: *const c_char,
-    class_name: *const c_char,
+    c_module: *const c_char,
+    c_class: *const c_char,
 ) -> ffi::WrenForeignClassMethods {
-    let module_str = if module.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("")
-    };
-    let class_str = if class_name.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(class_name) }.to_str().unwrap_or("")
-    };
+    let (module, class) = unsafe { (name(c_module), name(c_class)) };
+    let ud = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
 
-    // Check user-registered classes first.
-    let user_data = unsafe { ffi::wrenGetUserData(vm) };
-    if !user_data.is_null() {
-        let ud = unsafe { &*(user_data as *const UserData) };
-        if let Some(ref registry) = ud.class_registry {
-            if let Some(class_methods) = registry.bind(module_str, class_str) {
-                let Some((allocate_fn, allocate_idx)) =
-                    register_c_foreign_method(class_methods.allocate)
-                else {
-                    return ffi::WrenForeignClassMethods {
-                        allocate: None,
-                        finalize: None,
-                    };
-                };
-                ud.registered_method_indices.borrow_mut().push(allocate_idx);
-                let finalize = class_methods.finalize.and_then(|fin| {
-                    let (c_fn, idx) = register_c_finalizer(fin)?;
-                    ud.registered_finalizer_indices.borrow_mut().push(idx);
-                    Some(c_fn)
-                });
-                return ffi::WrenForeignClassMethods {
-                    allocate: Some(allocate_fn),
-                    finalize,
-                };
-            }
+    let registered = ud
+        .class_registry
+        .as_ref()
+        .and_then(|registry| registry.bind(module, class));
+    let is_built_in = ud.is_built_in(module);
+    let (allocate, finalize) = match registered {
+        Some(methods) => {
+            let finalize = match methods.finalize {
+                Finalizer::None => None,
+                Finalizer::DropValue => Some(ffi::shimTypedFinalizer as FinalizerFn),
+                Finalizer::Raw(finalizer) => Some(finalizer),
+            };
+            (Some(BoundMethod::Rust(methods.allocate)), finalize)
         }
-    }
-
-    // Fall back to built-in optional modules.
-    match module_str {
-        "random" => unsafe { ffi::wrenRandomBindForeignClass(vm, module, class_name) },
-        _ => ffi::WrenForeignClassMethods {
-            allocate: None,
-            finalize: None,
-        },
+        None if is_built_in && (module, class) == ("random", "Random") => {
+            // SAFETY: the names are from the VM.
+            let methods = unsafe { ffi::wrenRandomBindForeignClass(vm, c_module, c_class) };
+            let allocate = methods.allocate.map(|function| {
+                BoundMethod::BuiltIn(BuiltIn {
+                    function,
+                    // The arguments are for the constructor.
+                    slots: &[],
+                    rest: None,
+                    needs_caller: false,
+                })
+            });
+            (allocate, methods.finalize)
+        }
+        // The VM would call a null pointer to create an object.
+        None => {
+            let message = format!("there is no foreign class '{class}' in module '{module}'");
+            let allocate = move |_: &dyn WrenSlotApi| Err(WrenError::Foreign(message.clone()));
+            let allocate = ForeignMethodFn::Closure(std::rc::Rc::new(allocate));
+            (Some(BoundMethod::Rust(allocate)), None)
+        }
+    };
+    let key = (
+        module.to_string(),
+        class.to_string(),
+        true,
+        None,
+        is_built_in,
+    );
+    ffi::WrenForeignClassMethods {
+        allocate: ud.bound_methods.borrow_mut().bind(key, || allocate),
+        finalize,
     }
 }
 
@@ -653,10 +608,8 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
 /// executes the resulting bytecode on the C Wren VM.
 pub struct CWrenVm {
     vm: *mut ffi::WrenVM,
-    /// Boxed user data kept alive for the lifetime of the VM.
-    _user_data: Box<UserData>,
-    /// Shared error log — populated by the error callback.
-    runtime_errors: Arc<Mutex<Vec<String>>>,
+    /// Only used through the C VM's user data pointer, but owned here.
+    user_data: Box<UserData>,
 }
 
 impl CWrenVm {
@@ -688,6 +641,24 @@ impl CWrenVm {
         )
     }
 
+    /// Create a new `CWrenVm` that loads imported modules from files.
+    ///
+    /// `program` is the name of the module that will be interpreted. See
+    /// [`modules`] for how it should be named and how imports are resolved.
+    pub fn with_files(write_fn: impl Fn(&str) + 'static, program: &str) -> Self {
+        let program = program.to_string();
+        Self::with_modules(
+            write_fn,
+            move |importer, name| Some(modules::resolve_import(&program, importer, name)),
+            |module| {
+                if modules::BUILT_IN.contains(&module) {
+                    return None;
+                }
+                std::fs::read_to_string(modules::module_file(module)).ok()
+            },
+        )
+    }
+
     /// Create a new `CWrenVm` with Rust foreign method & class registries.
     ///
     /// This enables using `#[derive(WrenForeign)]` and `#[wren_methods]`
@@ -715,22 +686,22 @@ impl CWrenVm {
         method_registry: Option<ForeignMethodRegistry>,
         class_registry: Option<ForeignClassRegistry>,
     ) -> Self {
+        static SET_CALLBACKS: std::sync::Once = std::sync::Once::new();
+
         let has_resolve = resolve_fn.is_some();
         let has_load = load_fn.is_some();
         log::debug!(
             "CWrenVm::new_internal: starting (has_load={has_load}, has_resolve={has_resolve})"
         );
-        let runtime_errors = Arc::new(Mutex::new(Vec::new()));
         let user_data = Box::new(UserData {
             write_fn: Box::new(write_fn),
-            runtime_errors: runtime_errors.clone(),
+            errors: RefCell::default(),
             resolve_module_fn: resolve_fn,
             load_module_fn: load_fn,
             method_registry,
             class_registry,
-            vm_ptr: std::cell::Cell::new(std::ptr::null_mut()),
-            registered_method_indices: std::cell::RefCell::new(Vec::new()),
-            registered_finalizer_indices: std::cell::RefCell::new(Vec::new()),
+            bound_methods: RefCell::default(),
+            replaced_modules: RefCell::default(),
         });
 
         unsafe {
@@ -752,17 +723,16 @@ impl CWrenVm {
             config.bind_foreign_method_fn = Some(bind_foreign_method_trampoline);
             config.bind_foreign_class_fn = Some(bind_foreign_class_trampoline);
 
-            // Install the Rust compile callback BEFORE wrenNewVM because the
+            // Install the callbacks BEFORE wrenNewVM because the
             // core module is compiled inside wrenNewVM → wrenInitializeCore.
-            ffi::shimSetCompileModuleFn(Some(compile_module_trampoline));
+            SET_CALLBACKS.call_once(|| {
+                ffi::shimSetCompileFn(Some(compile_trampoline));
+                ffi::shimSetCallForeignFn(Some(call_foreign));
+            });
 
             let vm = ffi::wrenNewVM(&raw mut config);
             assert!(!vm.is_null(), "wrenNewVM returned null");
             log::debug!("CWrenVm::new_internal: wrenNewVM returned, initialising core");
-
-            // Store the VM pointer in user data so trampolines can access it.
-            let ud_ref = std::ptr::addr_of!(*user_data);
-            (*ud_ref).vm_ptr.set(vm);
 
             // The C VM needs to be initialized with the core module first.
             // We do this by interpreting an empty string, which triggers
@@ -772,11 +742,7 @@ impl CWrenVm {
             ffi::wrenInterpret(vm, module.as_ptr(), source.as_ptr());
             log::debug!("CWrenVm::new_internal: core init done");
 
-            Self {
-                vm,
-                _user_data: user_data,
-                runtime_errors,
-            }
+            Self { vm, user_data }
         }
     }
 
@@ -784,142 +750,21 @@ impl CWrenVm {
     ///
     /// Uses the Rust compiler frontend to produce bytecode, serializes it
     /// to C format, and executes on the C VM.
-    pub fn interpret(&mut self, module_name: &str, source: &str) -> Result<()> {
+    pub fn interpret(&mut self, module_name: &str, source: &str) -> WrenResult<()> {
         // 1. Create or get the C module.
-        let c_module_name = CString::new(module_name).unwrap();
+        let c_module_name = CString::new(module_name)
+            .map_err(|_| WrenError::InvalidModuleName(module_name.to_string()))?;
         let c_module = unsafe { ffi::shimGetOrCreateModule(self.vm, c_module_name.as_ptr()) };
-        if c_module.is_null() {
-            return Err(CBackendError::NullPointer("shimGetOrCreateModule"));
-        }
 
-        // 2. Create a compilation context targeting the C VM.
-        let ctx = unsafe { CBackendContext::new(self.vm, c_module) };
+        self.user_data.provides(module_name);
 
-        // 3. Compile with the Rust frontend.
-        #[allow(unused_variables)]
-        let (instructions, constants, spans, debug_locals, debug_classes) =
-            Compiler::compile(&ctx, source).map_err(|e| {
-                // Preserve structured diagnostics when available.
-                if let crate::WrenError::Compile {
-                    diagnostics,
-                    source: src,
-                    ..
-                } = e
-                {
-                    CBackendError::CompileError {
-                        message: diagnostics
-                            .iter()
-                            .map(|d| d.message.clone())
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                        diagnostics,
-                        source: src,
-                    }
-                } else {
-                    CBackendError::CompileError {
-                        message: format!("{e}"),
-                        diagnostics: Vec::new(),
-                        source: source.to_string(),
-                    }
-                }
-            })?;
+        // 2. Compile with the Rust frontend.
+        let c_fn = unsafe { compile_source(self.vm, c_module, source, false)? };
 
-        // 4. Build a temporary ObjFunction for serialization.
-        #[cfg(feature = "debug")]
-        debug::register_class_fields(debug_classes);
-
-        let function = ObjFunction {
-            arity: 0,
-            upvalue_count: 0,
-            upvalue_captures: vec![],
-            instructions,
-            constants,
-            name: Some(module_name.to_string()),
-            source_spans: spans,
-            debug_locals,
-        };
-
-        // 5. Serialize to C bytecode with real source line numbers.
-        let function_pool = ctx.function_pool_inner();
-        let line_table = serialize::LineTable::new(source);
-        let serialized = serialize::serialize(&function, &function_pool, &line_table);
-
-        // 6. Load into the C VM and execute.
-        let string_pool = ctx.string_pool_inner();
-        self.load_and_execute(
-            c_module,
-            &function,
-            &serialized,
-            &string_pool,
-            &function_pool,
-        )
-    }
-
-    /// Execute pre-compiled Rust IR on the C VM.
-    pub fn interpret_bytecode(
-        &mut self,
-        module_name: &str,
-        instructions: Vec<Instruction>,
-        constants: Vec<Value>,
-        spans: Vec<Span>,
-        string_pool: &crate::pools::StringPool,
-        function_pool: &crate::pools::FunctionPool,
-    ) -> Result<()> {
-        let c_module_name = CString::new(module_name).unwrap();
-        let c_module = unsafe { ffi::shimGetOrCreateModule(self.vm, c_module_name.as_ptr()) };
-        if c_module.is_null() {
-            return Err(CBackendError::NullPointer("shimGetOrCreateModule"));
-        }
-
-        let function = ObjFunction {
-            arity: 0,
-            upvalue_count: 0,
-            upvalue_captures: vec![],
-            instructions,
-            constants,
-            name: Some(module_name.to_string()),
-            source_spans: spans,
-            debug_locals: Vec::new(),
-        };
-
-        let serialized =
-            serialize::serialize(&function, function_pool, &serialize::LineTable::empty());
-        self.load_and_execute(c_module, &function, &serialized, string_pool, function_pool)
-    }
-
-    /// Load serialized bytecode into the C VM and execute it.
-    fn load_and_execute(
-        &mut self,
-        c_module: *mut ffi::ObjModule,
-        function: &ObjFunction,
-        serialized: &SerializedFunction,
-        string_pool: &crate::pools::StringPool,
-        function_pool: &crate::pools::FunctionPool,
-    ) -> Result<()> {
+        // 3. Execute on the C VM.
         unsafe {
-            let c_fn =
-                self.build_c_function(c_module, function, serialized, string_pool, function_pool)?;
-
             let result = ffi::shimRunClosure(self.vm, c_fn);
-
-            match result {
-                WrenInterpretResult::Success => Ok(()),
-                WrenInterpretResult::CompileError => Err(CBackendError::CompileError {
-                    message: "C VM compile error".into(),
-                    diagnostics: Vec::new(),
-                    source: String::new(),
-                }),
-                WrenInterpretResult::RuntimeError => {
-                    let msg = self
-                        .runtime_errors
-                        .lock()
-                        .unwrap()
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| "unknown runtime error".to_string());
-                    Err(CBackendError::RuntimeError(msg))
-                }
-            }
+            finish_run(self.vm, result)
         }
     }
 
@@ -934,200 +779,38 @@ impl CWrenVm {
     pub fn detach_debugger(&mut self) {
         debug::uninstall();
     }
-
-    /// Recursively build C `ObjFn` objects from serialized bytecode.
-    ///
-    /// # Safety
-    /// Caller ensures `c_module` is valid.
-    unsafe fn build_c_function(
-        &self,
-        c_module: *mut ffi::ObjModule,
-        function: &ObjFunction,
-        serialized: &SerializedFunction,
-        string_pool: &crate::pools::StringPool,
-        function_pool: &crate::pools::FunctionPool,
-    ) -> Result<*mut ffi::ObjFn> {
-        unsafe {
-            build_c_function_static(
-                self.vm,
-                c_module,
-                function,
-                serialized,
-                string_pool,
-                function_pool,
-            )
-        }
-    }
 }
 
 // ── WrenSlotApi implementation for CWrenVm ─────────────────────────────
 
-// The handle-taking methods cannot be `unsafe fn`: their signatures come from
-// the trait. The contract for the `WrenHandle` pointers they dereference is
-// documented on `WrenSlotApi` itself.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-impl WrenSlotApi for CWrenVm {
-    fn get_slot_count(&self) -> usize {
-        unsafe { ffi::wrenGetSlotCount(self.vm) as usize }
+impl RawVm for CWrenVm {
+    fn raw_vm(&self) -> *mut ffi::WrenVM {
+        self.vm
     }
+}
 
-    fn ensure_slots(&self, count: usize) {
-        unsafe { ffi::wrenEnsureSlots(self.vm, count as c_int) };
-    }
+impl WrenSlotApi for CWrenVm {}
 
-    fn get_slot_bool(&self, slot: usize) -> crate::error::WrenResult<bool> {
-        Ok(unsafe { ffi::wrenGetSlotBool(self.vm, slot as c_int) })
+/// Turn the result of running code on `vm` into the errors reported meanwhile.
+///
+/// # Safety
+/// `vm` must have been created by [`CWrenVm`].
+pub(crate) unsafe fn finish_run(
+    vm: *mut ffi::WrenVM,
+    result: WrenInterpretResult,
+) -> WrenResult<()> {
+    let user_data = unsafe { &*(ffi::wrenGetUserData(vm) as *const UserData) };
+    if result == WrenInterpretResult::Success {
+        user_data.log_errors();
+        return Ok(());
     }
-
-    fn get_slot_double(&self, slot: usize) -> crate::error::WrenResult<f64> {
-        Ok(unsafe { ffi::wrenGetSlotDouble(self.vm, slot as c_int) })
-    }
-
-    fn get_slot_string(&self, slot: usize) -> crate::error::WrenResult<String> {
-        let ptr = unsafe { ffi::wrenGetSlotString(self.vm, slot as c_int) };
-        if ptr.is_null() {
-            return Err(crate::error::WrenError::Foreign(
-                "null string in slot".to_string(),
-            ));
-        }
-        Ok(unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .unwrap_or("")
-            .to_string())
-    }
-
-    fn get_list_count(&self, slot: usize) -> usize {
-        unsafe { ffi::wrenGetListCount(self.vm, slot as c_int) as usize }
-    }
-
-    fn get_list_element(&self, list_slot: usize, index: usize, elem_slot: usize) {
-        unsafe {
-            ffi::wrenGetListElement(
-                self.vm,
-                list_slot as c_int,
-                index as c_int,
-                elem_slot as c_int,
-            );
-        };
-    }
-
-    fn set_slot_bool(&self, slot: usize, value: bool) {
-        unsafe { ffi::wrenSetSlotBool(self.vm, slot as c_int, value) };
-    }
-
-    fn set_slot_double(&self, slot: usize, value: f64) {
-        unsafe { ffi::wrenSetSlotDouble(self.vm, slot as c_int, value) };
-    }
-
-    fn set_slot_null(&self, slot: usize) {
-        unsafe { ffi::wrenSetSlotNull(self.vm, slot as c_int) };
-    }
-
-    fn set_slot_string(&self, slot: usize, value: &str) {
-        let c_str = CString::new(value).unwrap_or_default();
-        unsafe { ffi::wrenSetSlotString(self.vm, slot as c_int, c_str.as_ptr()) };
-    }
-
-    fn get_slot_type(&self, slot: usize) -> WrenType {
-        let t = unsafe { ffi::wrenGetSlotType(self.vm, slot as c_int) };
-        match t {
-            ffi::CWrenType::Bool => WrenType::Bool,
-            ffi::CWrenType::Num => WrenType::Num,
-            ffi::CWrenType::Foreign => WrenType::Foreign,
-            ffi::CWrenType::List => WrenType::List,
-            ffi::CWrenType::Map => WrenType::Map,
-            ffi::CWrenType::Null => WrenType::Null,
-            ffi::CWrenType::String => WrenType::String,
-            ffi::CWrenType::Unknown => WrenType::Unknown,
-        }
-    }
-
-    unsafe fn set_slot_new_foreign(&self, slot: usize, class_slot: usize, size: usize) -> *mut u8 {
-        unsafe {
-            ffi::wrenSetSlotNewForeign(self.vm, slot as c_int, class_slot as c_int, size) as *mut u8
-        }
-    }
-
-    unsafe fn get_slot_foreign(&self, slot: usize) -> *mut u8 {
-        unsafe { ffi::wrenGetSlotForeign(self.vm, slot as c_int) as *mut u8 }
-    }
-
-    fn get_variable(&self, module: &str, name: &str, slot: usize) {
-        let module_c = CString::new(module).unwrap_or_default();
-        let name_c = CString::new(name).unwrap_or_default();
-        unsafe { ffi::wrenGetVariable(self.vm, module_c.as_ptr(), name_c.as_ptr(), slot as c_int) };
-    }
-
-    fn abort_fiber(&self, slot: usize) {
-        unsafe { ffi::wrenAbortFiber(self.vm, slot as c_int) };
-    }
-
-    fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
-        let sig = CString::new(signature).unwrap_or_default();
-        unsafe { ffi::wrenMakeCallHandle(self.vm, sig.as_ptr()) }
-    }
-
-    fn call(&self, method: *mut ffi::WrenHandle) -> crate::error::WrenResult<()> {
-        // Safe here: `CWrenVm` is the host handle, so callers invoke this from
-        // top-level context (no foreign-method frames active). See the trait
-        // doc on `WrenSlotApi::call` for the reentrancy constraint.
-        match unsafe { ffi::wrenCall(self.vm, method) } {
-            WrenInterpretResult::Success => Ok(()),
-            WrenInterpretResult::CompileError => Err(crate::error::WrenError::Foreign(
-                "wrenCall: compile error".to_string(),
-            )),
-            WrenInterpretResult::RuntimeError => {
-                let msg = self
-                    .runtime_errors
-                    .lock()
-                    .unwrap()
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "wrenCall: runtime error".to_string());
-                Err(crate::error::WrenError::Foreign(msg))
-            }
-        }
-    }
-
-    fn get_slot_handle(&self, slot: usize) -> *mut ffi::WrenHandle {
-        unsafe { ffi::wrenGetSlotHandle(self.vm, slot as c_int) }
-    }
-
-    fn set_slot_handle(&self, slot: usize, handle: *mut ffi::WrenHandle) {
-        unsafe { ffi::wrenSetSlotHandle(self.vm, slot as c_int, handle) };
-    }
-
-    fn release_handle(&self, handle: *mut ffi::WrenHandle) {
-        if !handle.is_null() {
-            unsafe { ffi::wrenReleaseHandle(self.vm, handle) };
-        }
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
+    Err(user_data.take_errors().into())
 }
 
 impl Drop for CWrenVm {
     fn drop(&mut self) {
-        // Collect owned indices before freeing the VM.
-        let method_indices: Vec<usize> = self._user_data.registered_method_indices.borrow().clone();
-        let finalizer_indices: Vec<usize> = self
-            ._user_data
-            .registered_finalizer_indices
-            .borrow()
-            .clone();
-
-        // Free the C VM first — no trampolines will fire after this point.
-        if !self.vm.is_null() {
-            unsafe {
-                ffi::wrenFreeVM(self.vm);
-            }
-            self.vm = std::ptr::null_mut();
-        }
-
-        // Return trampoline slots to the free-lists so they can be reused
-        // by subsequent VMs created on the same thread.
-        release_vm_slots(method_indices, finalizer_indices);
+        // `user_data` is dropped after this: finalizers run here, and the VM
+        // refers to the bound methods.
+        unsafe { ffi::wrenFreeVM(self.vm) };
     }
 }

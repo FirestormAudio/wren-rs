@@ -1,10 +1,8 @@
 //! Wren Language Test Suite — C Backend
 //!
-//! Auto-generated `#[test]` functions that run `.wren` test files through the
-//! C-backend VM (Rust frontend compiler → C VM executor) and validate
-//! output/error expectations. Tests are generated from `test/language/`,
-//! `test/core/`, `test/regression/`, `test/limit/`, `test/meta/`, and
-//! `test/random/` directories.
+//! Runs each `.wren` file in the test directories of upstream and of this
+//! repository as a test, and compares its output and errors with the
+//! expectations in its comments.
 //!
 //! ## Annotation Format
 //!
@@ -15,103 +13,72 @@
 //! - `// skip: <reason>` — test is skipped
 //! - `// nontest` — file is not a test
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use wren_core::vm::{CBackendError, CWrenVm};
 
-/// The root directory of the Wren project (workspace root).
-fn wren_root() -> std::path::PathBuf {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .parent() // crates/
-        .and_then(|p| p.parent()) // project root
-        .unwrap_or(manifest)
-        .to_path_buf()
-}
+use libtest_mimic::{Arguments, Trial};
+use wren_core::{modules, CWrenVm, WrenError};
 
-/// Return the effective root for module path computation given a test file.
-///
-/// Tests sourced from the upstream `ext/wren/` submodule were written to run
-/// with `ext/wren/` as the root, so their expected error messages contain
-/// paths like `./test/language/...`. For workspace-local tests the project
-/// root is used instead, producing the same `./test/...` prefix.
-fn effective_root(test_path: &str) -> std::path::PathBuf {
-    let workspace = wren_root();
-    let ext_wren = workspace.join("ext").join("wren");
+/// The parts of the test directories that this runs.
+const CATEGORIES: [&str; 6] = ["core", "language", "limit", "meta", "random", "regression"];
 
-    let abs = std::path::Path::new(test_path)
-        .canonicalize()
-        .unwrap_or_else(|_| std::path::Path::new(test_path).to_path_buf());
-    let ext_canon = ext_wren.canonicalize().unwrap_or(ext_wren.clone());
+fn main() -> std::process::ExitCode {
+    let arguments = Arguments::from_args();
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let upstream = workspace.join("ext/wren");
+    assert!(
+        upstream.join("test").exists(),
+        "the ext/wren submodule is missing. Run: git submodule update --init"
+    );
 
-    if abs.starts_with(&ext_canon) {
-        ext_wren
-    } else {
-        workspace
-    }
-}
-
-/// Resolve a module import path relative to the importer's directory.
-///
-/// The returned canonical name uses forward slashes and is relative to `root`,
-/// prefixed with `./` (e.g. `./test/language/module/simple_import/module`).
-/// Bare module names (no `.` or `..` prefix) are returned unchanged — they may
-/// be built-in modules like "random" or "meta".
-fn resolve_module(
-    root: &std::path::Path,
-    test_file: &str,
-    importer: &str,
-    imported: &str,
-) -> Option<String> {
-    // Bare module names (not relative paths) are left unchanged so the C VM
-    // can resolve them as built-in modules (meta, random, etc.).
-    if !imported.starts_with('.') {
-        return Some(imported.to_string());
-    }
-
-    // Determine the directory of the importer.
-    let importer_dir = if importer.starts_with("./") || importer.starts_with("../") {
-        let abs = root.join(importer.trim_start_matches("./"));
-        abs.parent().unwrap_or(root).to_path_buf()
-    } else {
-        std::path::Path::new(test_file)
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .to_path_buf()
-    };
-
-    let resolved = importer_dir.join(imported);
-    let canonical = normalise_path(&resolved);
-
-    let rel = canonical.strip_prefix(root).unwrap_or(&canonical);
-    let mut name = String::from("./");
-    name.push_str(&rel.to_string_lossy().replace('\\', "/"));
-
-    if name.to_ascii_lowercase().ends_with(".wren") {
-        name.truncate(name.len() - 5);
-    }
-    Some(name)
-}
-
-/// Poor-man's path normalisation (no symlink resolution).
-fn normalise_path(p: &std::path::Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in p.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
+    // Files in this repository replace the ones from upstream with the same path.
+    let mut files = BTreeMap::new();
+    for root in [&upstream, &workspace] {
+        for category in CATEGORIES {
+            find_files(root, &format!("test/{category}"), &mut files);
         }
     }
-    out
+    let tests = files
+        .into_iter()
+        .filter_map(|(name, root)| make_test(name, root))
+        .collect();
+    libtest_mimic::run(&arguments, tests).exit_code()
 }
 
-/// Load a module's source from disk given a resolved module name.
-fn load_module(root: &std::path::Path, name: &str) -> Option<String> {
-    let rel = name.trim_start_matches("./");
-    let path = root.join(rel).with_extension("wren");
-    std::fs::read_to_string(&path).ok()
+/// Add all `.wren` files in `directory` of `root`, by their path in `root`.
+fn find_files(root: &Path, directory: &str, files: &mut BTreeMap<String, PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        let name = format!("{directory}/{}", entry.file_name().to_str().unwrap());
+        if entry.file_type().unwrap().is_dir() {
+            find_files(root, &name, files);
+        } else if Path::new(&name).extension().is_some_and(|e| e == "wren") {
+            files.insert(name, root.to_path_buf());
+        }
+    }
+}
+
+/// The test for a file, or nothing if it is only used by others.
+fn make_test(name: String, root: PathBuf) -> Option<Trial> {
+    // Some files have invalid UTF-8, found by fuzzing. Those bytes are replaced
+    // by a character that is not valid in Wren code either.
+    let source = std::fs::read(root.join(&name)).unwrap();
+    let source = String::from_utf8_lossy(&source).into_owned();
+    let mut lines = source.lines().map(str::trim);
+    if lines.clone().any(|line| line == "// nontest") {
+        return None;
+    }
+    let is_skipped = lines.any(|line| line.starts_with("// skip:"));
+    let path = name.clone();
+    let test = Trial::test(name, move || {
+        run_wren_test(&path, &root, &source);
+        Ok(())
+    });
+    Some(test.with_ignored_flag(is_skipped))
 }
 
 /// Expectation types parsed from `.wren` test file annotations.
@@ -183,13 +150,9 @@ fn parse_expectations(source: &str) -> Vec<Expectation> {
     expectations
 }
 
-/// Run a single `.wren` test file and validate expectations.
-fn run_wren_test(path: &str) {
-    let source = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        panic!("Could not read test file {path}: {e}");
-    });
-
-    let expectations = parse_expectations(&source);
+/// Run the test file at `path` in `root` and validate expectations.
+fn run_wren_test(path: &str, root: &Path, source: &str) {
+    let expectations = parse_expectations(source);
 
     let has_output = expectations
         .iter()
@@ -207,13 +170,9 @@ fn run_wren_test(path: &str) {
     let output_clone = output.clone();
     let pending_clone = pending.clone();
 
-    // Set up module resolution relative to the test file's directory.
-    let test_file_owned = path.to_string();
-    let resolver_test_file = test_file_owned.clone();
-
-    let root = effective_root(path);
-    let root_for_resolve = root.clone();
-    let root_for_load = root.clone();
+    // Modules are named by their path in `root`, which is in expected messages.
+    let module_name = modules::module_name(path);
+    let root = root.to_path_buf();
 
     let mut vm = CWrenVm::with_modules(
         move |text: &str| {
@@ -227,30 +186,19 @@ fn run_wren_test(path: &str) {
                 *buf = rest;
             }
         },
-        move |importer: &str, imported: &str| {
-            resolve_module(&root_for_resolve, &resolver_test_file, importer, imported)
+        |importer, name| {
+            // Some tests import modules that do not exist and expect their name
+            // in the error as it is written.
+            Some(if modules::is_relative(name) {
+                modules::resolve_import(importer, importer, name)
+            } else {
+                name.to_string()
+            })
         },
-        move |name: &str| load_module(&root_for_load, name),
+        move |module| std::fs::read_to_string(root.join(modules::module_file(module))).ok(),
     );
 
-    // Derive module name from file path — use a canonical name relative to the
-    // effective root so that error messages match the expected paths.
-    let abs_path = std::path::Path::new(path)
-        .canonicalize()
-        .unwrap_or_else(|_| std::path::Path::new(path).to_path_buf());
-    let root_canon = root.canonicalize().unwrap_or(root.clone());
-    let module_name = if let Ok(rel) = abs_path.strip_prefix(&root_canon) {
-        let s = rel.with_extension("").to_string_lossy().replace('\\', "/");
-        format!("./{s}")
-    } else {
-        std::path::Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("test")
-            .to_string()
-    };
-
-    let result = vm.interpret(&module_name, &source);
+    let result = vm.interpret(&module_name, source);
 
     // Flush any pending output (text without trailing newline)
     {
@@ -276,16 +224,9 @@ fn run_wren_test(path: &str) {
             .collect();
         expected_lines.sort_unstable();
 
-        if let Err(CBackendError::CompileError {
-            diagnostics,
-            source: compile_source,
-            ..
-        }) = &result
-        {
-            let actual_lines: Vec<usize> = diagnostics
-                .iter()
-                .map(|d| d.span.start_line_col(compile_source).0)
-                .collect();
+        if let Err(WrenError::Compile(error)) = &result {
+            let actual_lines: Vec<usize> =
+                error.diagnostics.iter().map(|d| error.line(d)).collect();
 
             for expected_line in &expected_lines {
                 assert!(
@@ -317,11 +258,12 @@ fn run_wren_test(path: &str) {
                 result.is_err(),
                 "[{path}] Expected runtime error but interpretation succeeded"
             );
-            if let Err(CBackendError::RuntimeError(message)) = &result {
+            if let Err(WrenError::Runtime(error)) = &result {
                 let expected_msg = runtime_expectations[0].0;
                 assert!(
-                    message.contains(expected_msg),
-                    "[{path}] Runtime error message mismatch.\n  Expected to contain: '{expected_msg}'\n  Got: '{message}'"
+                    error.message.contains(expected_msg),
+                    "[{path}] Runtime error message mismatch.\n  Expected to contain: '{expected_msg}'\n  Got: '{}'",
+                    error.message
                 );
             }
         }
@@ -367,10 +309,4 @@ fn run_wren_test(path: &str) {
             }
         }
     }
-
-    // Note: GC verification is skipped for the C backend — the C VM
-    // manages its own GC and we don't have Rust-level access to it.
 }
-
-// Include the auto-generated test functions
-include!(concat!(env!("OUT_DIR"), "/wren_test_suite.rs"));
