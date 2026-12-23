@@ -42,9 +42,15 @@ pub type WrenResult<T> = Result<T, Error>;
 pub struct RuntimeError {
     /// The error message.
     pub message: String,
-    /// The calls that led to the error, innermost first.
+    /// The calls that led to the error, innermost first. If there are more than 256,
+    /// these are the first and the last 128 of them.
     pub trace: Vec<StackFrame>,
+    /// How many calls are missing in the middle of the trace.
+    pub omitted: usize,
 }
+
+/// How many calls there are at each end of a trace that is not complete.
+pub(crate) const TRACE_END: usize = 128;
 
 /// A function call in a [`RuntimeError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +77,10 @@ impl fmt::Display for Error {
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)?;
-        for frame in &self.trace {
+        for (index, frame) in self.trace.iter().enumerate() {
+            if index == TRACE_END && self.omitted > 0 {
+                write!(f, "\n... {} more calls", self.omitted)?;
+            }
             let StackFrame {
                 module,
                 line,

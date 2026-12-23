@@ -614,3 +614,62 @@ a.call()";
     // Fails, as `a` already runs, or waits. Only must not hang.
     debug(Look::Stack, 0, &[StepIn; 50], source);
 }
+
+/// Garbage is only collected when an instruction fails because of too little memory.
+/// Then it runs again.
+#[test]
+fn instructions_that_run_again_are_one_event() {
+    let lines = |max_heap_size| {
+        let log = Rc::default();
+        let mut vm = Vm::new(Config {
+            max_heap_size,
+            initial_heap_size: usize::MAX,
+            min_heap_size: usize::MAX,
+            ..Config::default()
+        });
+        vm.attach_debugger(Box::new(Follower {
+            log: Rc::clone(&log),
+            look: Look::Lines,
+            breakpoint: 1,
+            flows: vec![StepIn; 1_000_000].into(),
+        }));
+        // The call is the only instruction of its line.
+        let source = "for (i in 1..500) {
+              List.filled(
+                2000, i
+              )
+            }";
+        vm.interpret("main", source).unwrap();
+        (log.take(), vm.stats().collections)
+    };
+    let (all, collections) = lines(usize::MAX);
+    assert_eq!(collections, 0);
+    assert!(all.len() > 4 * 500, "{}", all.len());
+    for limit in (1_000_000..1_400_000).step_by(50_000) {
+        let (lines, collections) = lines(limit);
+        assert!(collections > 2, "{collections} with limit {limit}");
+        assert!(lines == all, "limit {limit}");
+    }
+}
+
+#[test]
+fn code_can_be_freed_and_replaced_while_debugging() {
+    let log = Rc::default();
+    let mut vm = Vm::new(config());
+    vm.attach_debugger(Box::new(Follower {
+        log: Rc::clone(&log),
+        look: Look::Variables,
+        breakpoint: 3,
+        flows: vec![StepOver; 1000].into(),
+    }));
+    for number in 0..100 {
+        let source =
+            format!("Fn.new {{|a|\n  var b{number} = a + 1\n  return b{number}\n}}.call({number})");
+        vm.interpret("main", &source).unwrap();
+        let stops = log.take();
+        assert!(
+            stops.contains(&format!("3: a={number} b{number}={}", number + 1)),
+            "{stops:?}"
+        );
+    }
+}

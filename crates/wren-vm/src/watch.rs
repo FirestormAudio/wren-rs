@@ -31,7 +31,7 @@ pub(crate) struct Watch {
 
 /// Run the code from `next` on, until a fiber fails or none is left to run.
 #[cfg(any(feature = "budget", feature = "debugger"))]
-pub(crate) fn execute(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
+pub(crate) fn execute(vm: &mut Vm, mut next: Frame) -> Result<(), Frame> {
     let outer = vm.host.watch.is_second;
     let result = loop {
         vm.host.watch.is_second = vm.is_watched();
@@ -40,17 +40,17 @@ pub(crate) fn execute(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
         } else {
             execute_loop::<false>(vm, next)
         };
-        if !take(&mut vm.host.watch.is_switching) {
-            break result;
+        match result {
+            Err(here) if take(&mut vm.host.watch.is_switching) => next = here,
+            _ => break result,
         }
-        next = vm.frames.pop().expect("the function that called Rust");
     };
     vm.host.watch.is_second = outer;
     result
 }
 
 #[cfg(not(any(feature = "budget", feature = "debugger")))]
-pub(crate) fn execute(vm: &mut Vm, next: Frame) -> Result<(), Raised> {
+pub(crate) fn execute(vm: &mut Vm, next: Frame) -> Result<(), Frame> {
     execute_loop::<false>(vm, next)
 }
 
@@ -99,6 +99,25 @@ impl Vm {
             let budget = &self.host.watch.budget;
             let calls = (_amount / WORK_PER_CALL) as u64;
             budget.set(budget.get().map(|left| left.saturating_sub(calls)));
+        }
+    }
+
+    /// What is left of the budget, for [`Self::undo_work`].
+    #[inline(always)]
+    pub(crate) fn budget_before_work(&self) -> Option<u64> {
+        #[cfg(feature = "budget")]
+        return self.budget();
+        #[cfg(not(feature = "budget"))]
+        None
+    }
+
+    /// Don't count the work of a built-in method that runs again after collecting
+    /// garbage.
+    #[cold]
+    pub(crate) fn undo_work(&self, _before: Option<u64>) {
+        #[cfg(feature = "budget")]
+        if self.heap.has_shortage() {
+            self.host.watch.budget.set(_before);
         }
     }
 
@@ -154,9 +173,12 @@ mod no_debugger {
 
     impl Vm {
         #[inline(always)]
-        pub(crate) fn line_before(&self, _: Id<Closure>, _: usize) -> u32 {
+        pub(crate) fn line_before(&mut self, _: Id<Closure>, _: usize) -> u32 {
             0
         }
+
+        #[inline(always)]
+        pub(crate) fn repeat(&mut self) {}
 
         #[inline(always)]
         pub(crate) fn is_new_line(&self, _: Word, _: usize) -> bool {

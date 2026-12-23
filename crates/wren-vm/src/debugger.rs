@@ -112,6 +112,8 @@ enum Step {
 pub(crate) struct Debugging {
     debugger: Option<Box<dyn Debugger>>,
     step: Option<Step>,
+    /// See [`Vm::repeat`].
+    is_repeating: bool,
 }
 
 impl Debugging {
@@ -137,6 +139,18 @@ pub(crate) struct LocalName {
     pub(crate) scope: Range<u32>,
 }
 
+impl Names {
+    /// The memory it uses.
+    pub(crate) fn size(&self) -> usize {
+        let locals = self.locals.iter().map(|local| local.name.capacity());
+        let upvalues = self.upvalues.iter().map(String::capacity);
+        size_of::<Self>()
+            + self.locals.capacity() * size_of::<LocalName>()
+            + self.upvalues.capacity() * size_of::<String>()
+            + locals.chain(upvalues).sum::<usize>()
+    }
+}
+
 impl Vm {
     /// Let a debugger follow all code that runs from now on. It replaces the one that
     /// was attached before.
@@ -147,7 +161,7 @@ impl Vm {
     pub fn attach_debugger(&mut self, debugger: Box<dyn Debugger>) {
         self.host.watch.debugging = Debugging {
             debugger: Some(debugger),
-            step: None,
+            ..Debugging::default()
         };
     }
 
@@ -158,13 +172,22 @@ impl Vm {
 
     /// The line that a function ran last, if it continues at `ip`.
     #[inline]
-    pub(crate) fn line_before(&self, closure: Id<Closure>, ip: usize) -> u32 {
+    pub(crate) fn line_before(&mut self, closure: Id<Closure>, ip: usize) -> u32 {
+        if core::mem::take(&mut self.host.watch.debugging.is_repeating) {
+            return self.program.lines[ip];
+        }
         let function = self.heap.closure(closure).function;
         if ip == self.functions[function.0 as usize].start as usize {
             NO_LINE_YET
         } else {
             self.program.lines[ip - 1]
         }
+    }
+
+    /// The next instruction to run is one that failed because of too little memory. The
+    /// debugger already knows about its line.
+    pub(crate) fn repeat(&mut self) {
+        self.host.watch.debugging.is_repeating = true;
     }
 
     /// Whether the debugger wants to know if the line of this instruction is another
@@ -190,10 +213,11 @@ impl Vm {
     /// Tell the debugger about the error in [`Vm::error`], before it ends the fiber.
     pub(crate) fn debug_error(&mut self) {
         // The debugger knows about the error of a call if a foreign method passes it on.
-        if !self.is_debugged() || !self.host.trace.is_empty() {
+        if !self.is_debugged() || !self.host.trace.0.is_empty() {
             return;
         }
-        let Some(here) = self.frames.pop() else {
+        // There is none if there was no memory for the stack of a fiber.
+        let Some(here) = self.failed else {
             return;
         };
         let fibers = self.fiber_chain();
@@ -201,7 +225,6 @@ impl Vm {
         let is_caught = fibers.any(|fiber| fiber.invoked == Invoked::Try);
         let top = Position::after(here);
         self.debug(top, |_| Event::Error { is_caught });
-        self.frames.push(here);
     }
 
     /// Tell the debugger about an event. `event` gets whether a step ends.
@@ -353,7 +376,9 @@ impl<'a> Paused<'a> {
 
     /// How many functions run, including those of built-in classes.
     fn depth(&self) -> usize {
-        self.fibers().map(|fiber| fiber.positions().count()).sum()
+        // There can be a million, so don't go through them. The size is exact.
+        let counts = self.fibers().map(|fiber| fiber.positions().size_hint().0);
+        counts.sum()
     }
 }
 

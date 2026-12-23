@@ -17,8 +17,7 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.primitive(class, "toString", to_string);
     for count in 0..=MAX_PARAMETERS {
         let parameters = ["_"; MAX_PARAMETERS][..count].join(",");
-        let symbol = vm.symbols.intern(&format!("call({parameters})"));
-        vm.set_method(class, symbol, Method::CallFn);
+        vm.install(class, &format!("call({parameters})"), Method::CallFn);
     }
 }
 
@@ -36,7 +35,7 @@ fn arity(vm: &mut Vm, this: Value, _: Value, _: Value) -> Result<Value, Raised> 
 }
 
 fn to_string(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    Ok(vm.string("<fn>"))
+    vm.heap.try_string(b"<fn>")
 }
 
 #[cfg(test)]

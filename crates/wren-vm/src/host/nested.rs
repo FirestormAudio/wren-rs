@@ -16,6 +16,7 @@ use crate::error::{Error, RuntimeError};
 use crate::fibers::{Fiber, Invoked, State};
 use crate::heap::{Closure, Heap};
 use crate::interpreter::{run, Frame};
+use crate::loader::WINDOW;
 use crate::value::{Id, Value as Raw};
 use crate::vm::{FunctionId, Raised, Vm};
 
@@ -128,6 +129,8 @@ impl Vm {
     /// # Ok::<(), Error>(())
     /// ```
     pub fn call<A: Args>(&mut self, function: &Function, args: A) -> Result<Value<'_>, Error> {
+        self.check_usable();
+        self.collect_if_needed(Raw::NULL)?;
         let receiver = function.handle().raw(self)?;
         let values = self.arguments(receiver, args)?;
         let Some(closure) = receiver.as_object::<Closure>() else {
@@ -157,6 +160,8 @@ impl Vm {
         method: impl Signature,
         args: A,
     ) -> Result<Value<'_>, Error> {
+        self.check_usable();
+        self.collect_if_needed(Raw::NULL)?;
         let receiver = receiver.raw(self)?;
         let Method { symbol, arity } = method.resolve(self)?;
         if usize::from(arity) != A::COUNT {
@@ -189,6 +194,7 @@ impl Vm {
     pub(crate) fn add_stub(&mut self) {
         // `invoke` replaces the instruction.
         let function = self.core_function(Word::new(op::CALL, 0, 0, 0, 0), 0);
+        let function = function.expect("there is no limit yet");
         self.heap.closure_mut(self.host.stub).function = function;
     }
 
@@ -214,11 +220,20 @@ impl Vm {
 
     /// Panics if there was a panic while Wren code was running. What the
     /// interpreter knew at that time is lost.
-    pub(super) fn check_usable(&self) {
+    pub(crate) fn check_usable(&self) {
         assert!(
             !matches!(self.host.control, Control::Interpreter),
             "a VM can't be used again after a panic in it"
         );
+    }
+
+    /// The function that runs, and where its slots start, if a foreign method uses
+    /// the VM.
+    pub(crate) fn running(&self) -> Option<(Id<Closure>, u32)> {
+        match self.host.control {
+            Control::Foreign { here, .. } => Some((here.closure, here.base)),
+            _ => None,
+        }
     }
 
     /// Run a closure in a new fiber. `values` are what its first slots contain.
@@ -247,7 +262,10 @@ impl Vm {
         });
         self.host.nested.push(NestedCall { fiber, waiting });
         let start = self.resume_from_rust(fiber, Raw::NULL);
-        self.stack[..values.len()].copy_from_slice(values);
+        // Without memory for the stack, there is an error.
+        if let Some(slots) = self.stack.get_mut(..values.len()) {
+            slots.copy_from_slice(values);
+        }
 
         let ended = run(self, start);
         let result = replace(&mut self.host.result, Raw::NULL);
@@ -281,10 +299,16 @@ impl Vm {
     #[inline(never)]
     fn resume_from_rust(&mut self, fiber: Id<Fiber>, value: Raw) -> Frame {
         let state = &mut self.heap.fiber_mut(fiber).state;
+        let mut stack = take(&mut self.stack);
         if let State::Waiting(frame) = *state {
             *state = State::Suspended(frame);
+            // The foreign method needs its stack, so this can't fail with an error.
+            let size = frame.base as usize + WINDOW;
+            let before = stack.capacity() * size_of::<Raw>();
+            stack.reserve(size.saturating_sub(stack.len()));
+            let after = stack.capacity() * size_of::<Raw>();
+            self.heap.resized(before, after);
         }
-        let mut stack = take(&mut self.stack);
         let frame = self.resume(&mut stack, fiber, value);
         self.stack = stack;
         frame
@@ -325,8 +349,12 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn raise_error(&mut self, error: Error) -> Raised {
         let message = match error {
-            Error::Runtime(RuntimeError { message, trace }) => {
-                self.host.trace = trace;
+            Error::Runtime(RuntimeError {
+                message,
+                trace,
+                omitted,
+            }) => {
+                self.host.trace = (trace, omitted);
                 message
             }
             Error::Foreign(message) => message,
@@ -338,7 +366,7 @@ impl Vm {
 
     /// The error of a primitive that Rust called.
     #[cold]
-    pub(super) fn take_message(&mut self) -> RuntimeError {
+    pub(crate) fn take_message(&mut self) -> RuntimeError {
         let message = self.error_text();
         self.error = Raw::NULL;
         RuntimeError {

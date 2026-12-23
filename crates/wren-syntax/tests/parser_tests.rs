@@ -417,6 +417,16 @@ fn test_class_with_superclass() {
 }
 
 #[test]
+fn test_brace_after_superclass_name_starts_the_class() {
+    let class = parse_class("class A {\n  f(b) {\n    class I is b { g() { 1 } }\n  }\n}");
+    let body = format!("{:?}", class.methods[0]);
+    assert!(
+        body.contains("superclass: Some(Expr { kind: Variable(\"b\")"),
+        "{body}"
+    );
+}
+
+#[test]
 fn test_empty_class() {
     let class = parse_class("class Empty {}");
     assert_eq!(class.name, "Empty");

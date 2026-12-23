@@ -9,7 +9,7 @@ use core::cell::RefCell;
 use super::{Function, Handle, WrenForeign};
 use crate::builtins::map;
 use crate::error::Error;
-use crate::heap::{Foreign, List, Map};
+use crate::heap::{Foreign, Heap, List, Map};
 use crate::value::{Id, Value as Raw};
 use crate::vm::{Raised, Vm};
 
@@ -49,16 +49,27 @@ impl Out<'_> {
 
     /// Store a new string that may not be valid UTF-8.
     pub fn bytes(self, value: &[u8]) -> Result<(), Error> {
-        *self.slot = self.vm.heap.string(value);
+        *self.slot = self.vm.allocate(|heap| heap.try_string(value))?;
         Ok(())
     }
 
     /// Store a new list.
     pub fn list<T: IntoWren>(self, items: impl IntoIterator<Item = T>) -> Result<(), Error> {
         let vm = self.vm;
-        let items = items.into_iter().map(|item| vm.convert(item));
-        let items = items.collect::<Result<_, _>>()?;
-        *self.slot = vm.heap.new_list(List { items }).into();
+        let iterator = items.into_iter();
+        let mut items = vm.allocate(|heap| heap.with_capacity(iterator.size_hint().0))?;
+        for item in iterator {
+            let item = vm.convert(item)?;
+            if items.len() == items.capacity() {
+                let larger = items.len() + items.len().max(4);
+                let mut larger = vm.allocate(|heap| heap.with_capacity(larger))?;
+                larger.append(&mut items);
+                items = larger;
+            }
+            items.push(item);
+        }
+        let list = vm.allocate(|heap| heap.try_new_list(List { items }))?;
+        *self.slot = list.into();
         Ok(())
     }
 
@@ -68,7 +79,7 @@ impl Out<'_> {
         self,
         items: impl IntoIterator<Item = (K, V)>,
     ) -> Result<(), Error> {
-        let map = self.vm.heap.new_map(Map::default());
+        let map = self.vm.allocate(|heap| heap.try_new_map(Map::default()))?;
         for (key, value) in items {
             self.vm.insert(map, key, value)?;
         }
@@ -97,8 +108,30 @@ impl Vm {
         value: impl IntoWren,
     ) -> Result<(), Error> {
         let (key, value) = (self.convert(key)?, self.convert(value)?);
-        map::insert(self, map, key, value)
-            .map_err(|Raised| Error::Foreign(self.take_message().message))
+        let max = self.heap.extend_max();
+        let result = map::insert(self, map, key, value);
+        self.heap.set_max(max);
+        result.map_err(|Raised| self.creation_error())
+    }
+
+    /// Allocate something for Rust code.
+    #[inline]
+    pub(super) fn allocate<T>(
+        &mut self,
+        create: impl FnOnce(&mut Heap) -> Result<T, Raised>,
+    ) -> Result<T, Error> {
+        let max = self.heap.extend_max();
+        let result = create(&mut self.heap);
+        self.heap.set_max(max);
+        result.map_err(|Raised| self.creation_error())
+    }
+
+    #[cold]
+    fn creation_error(&mut self) -> Error {
+        match self.heap.take_shortage() {
+            Some(_) => "Out of memory.".into(),
+            None => Error::Foreign(self.take_message().message),
+        }
     }
 }
 
@@ -254,7 +287,8 @@ impl<T: WrenForeign> IntoWren for T {
             class: Some(out.vm.class_of_type::<T>()?),
             data: Some(Rc::new(RefCell::new(self))),
         };
-        *out.slot = out.vm.heap.new_foreign(object).into();
+        let object = out.vm.allocate(|heap| heap.try_new_foreign(object))?;
+        *out.slot = object.into();
         Ok(())
     }
 }
@@ -312,7 +346,8 @@ macro_rules! tuple_lists {
             fn into_wren(self, out: Out<'_>) -> Result<(), Error> {
                 let items = [$(out.vm.convert(self.$index)?),*];
                 let items = items.into();
-                *out.slot = out.vm.heap.new_list(List { items }).into();
+                let list = out.vm.allocate(|heap| heap.try_new_list(List { items }))?;
+                *out.slot = list.into();
                 Ok(())
             }
         })*
@@ -343,13 +378,15 @@ impl<'a> ListMut<'a> {
 
     /// Add an element at the end.
     pub fn push(&mut self, value: impl IntoWren) -> Result<(), Error> {
+        self.vm.collect_if_needed(self.list.into())?;
         let raw = self.vm.convert(value)?;
-        self.vm.heap.push(self.list, raw);
-        Ok(())
+        let list = self.list;
+        self.vm.allocate(|heap| heap.push(list, raw))
     }
 
     /// Replace the element at `index`, which starts at 0.
     pub fn set(&mut self, index: usize, value: impl IntoWren) -> Result<(), Error> {
+        self.vm.collect_if_needed(self.list.into())?;
         let raw = self.vm.convert(value)?;
         let items = &mut self.vm.heap.list_mut(self.list).items;
         let count = items.len();
@@ -379,6 +416,7 @@ impl<'a> MapMut<'a> {
 
     /// Set the value of a key. An error if the key is an object that can't be one.
     pub fn insert(&mut self, key: impl IntoWren, value: impl IntoWren) -> Result<(), Error> {
+        self.vm.collect_if_needed(self.map.into())?;
         self.vm.insert(self.map, key, value)
     }
 }

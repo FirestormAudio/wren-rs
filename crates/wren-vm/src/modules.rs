@@ -11,6 +11,7 @@ use alloc::format;
 use alloc::string::String;
 
 use crate::heap::Closure;
+use crate::loader::LoadError;
 use crate::value::{Id, Value};
 use crate::vm::{ForeignMethod, Raised, Vm};
 
@@ -76,14 +77,16 @@ impl Vm {
                 None => return self.raise(&format!("Could not load module '{name}'.")),
             },
         };
+        self.check_source(&source)?;
         let module = self.module(Some(&name));
         self.program.modules[module].find_foreign = find_foreign;
         let function = match self.load(module, &source, false) {
             Ok(function) => function,
-            Err(error) => {
+            Err(LoadError::Compile(error)) => {
                 (self.config.compile_error)(&error);
                 return self.raise(&format!("Could not compile module '{name}'."));
             }
+            Err(LoadError::OutOfMemory) => return self.raise("Out of memory."),
         };
         let closure = self.heap.new_closure(Closure {
             function,

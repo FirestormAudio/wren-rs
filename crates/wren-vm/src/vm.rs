@@ -5,12 +5,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::mem::take;
 
 use wren_compiler::CompileError;
 
 use crate::builtins;
 use crate::fibers::Fiber;
-use crate::heap::{Class, Closure, Foreign, Heap, Instance, Limits, Method, Upvalue};
+use crate::heap::{Class, Closure, Foreign, Heap, Instance, Limits, Method, Shortage, Upvalue};
 use crate::host::{Bindings, Host};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
@@ -57,10 +58,36 @@ pub struct Config {
     /// How much the heap may grow before garbage is collected again, in percent
     /// of what was in use after the last time.
     pub heap_growth_percent: usize,
-    /// The most memory that objects may use, in bytes. Using more is an error in
-    /// the script.
+    /// The most memory that the VM may use, in bytes. A script that needs more fails
+    /// with "Out of memory.", or "Stack overflow." if that is for calls. The VM works
+    /// afterwards. A new VM needs about 120 KB on 32-bit systems and 170 KB on 64-bit
+    /// ones, and more than twice as much while it is created, which has no limit.
+    ///
+    /// This counts objects, stacks, code, and the names of variables and methods. The
+    /// latter two are never freed. The following can exceed the limit:
+    ///
+    /// - some small objects, such as error messages, and what is allocated once per
+    ///   fiber or chunk of objects: up to about 40 KB,
+    /// - what garbage collection needs: up to 4 KB or 1/32 of the memory in use,
+    ///   whichever is more, and another 1/256,
+    /// - compiling code with errors in most lines: up to half of what compiling it
+    ///   needs, which is about 360 bytes for each token,
+    /// - values that Rust code creates, also in foreign methods: up to 1/8 of the
+    ///   limit, before that is the error "Out of memory." too,
+    /// - the copy of an error in [`crate::RuntimeError`],
+    /// - handles, and memory that foreign objects refer to. Only the size of their
+    ///   type is counted,
+    /// - what the allocator needs for itself, and the memory of the functions in this
+    ///   configuration, which include the source code that they return.
+    ///
+    /// Memory can also be unavailable because it is split into parts that are too
+    /// small. A script fails if a collection frees less than 1/64 of the limit.
+    ///
+    /// If the allocator has no memory for something large, that is the same error.
     pub max_heap_size: usize,
-    /// The deepest that calls can be nested.
+    /// The deepest that calls can be nested in one fiber. By default, that is a
+    /// million, so that usually the memory is the limit. Every call needs 12 bytes,
+    /// and 8 for each variable and temporary value.
     pub max_call_depth: usize,
     /// How many foreign methods can wait for a call of Wren code at the same time.
     /// On a 64-bit computer, each one needs about 2 KB of the thread's stack, but
@@ -90,7 +117,7 @@ impl Default for Config {
             min_heap_size: 1 << 20,
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
-            max_call_depth: 10_000,
+            max_call_depth: 1_000_000,
             max_nested_calls: 20,
             max_code_nesting: 2000,
             time_collections: false,
@@ -101,7 +128,8 @@ impl Default for Config {
 /// How a VM used memory so far.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Stats {
-    /// The most memory that objects used, in bytes, including garbage.
+    /// The most memory in use, in bytes, including garbage. This counts the same as
+    /// [`Config::max_heap_size`].
     pub peak_heap_size: usize,
     /// How often garbage was collected.
     pub collections: usize,
@@ -112,7 +140,9 @@ pub struct Stats {
     pub longest_pause: f64,
 }
 
-/// The error is in [`Vm::error`].
+/// An instruction failed. The error is in [`Vm::error`], unless there is a
+/// [`Shortage`]. Then nothing was changed yet, and the interpreter tries it again
+/// after collecting garbage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Raised;
 
@@ -125,7 +155,8 @@ pub(crate) type Primitive = fn(&mut Vm, Value, Value, Value) -> Result<Value, Ra
 /// A foreign method, called with the receiver and all arguments. For a static
 /// method, the receiver is the class.
 ///
-/// Garbage is not collected while it runs.
+/// Garbage is not collected while it runs. If there is a [`Shortage`], it is called
+/// again.
 pub(crate) type ForeignMethod = fn(&mut Vm, &[Value]) -> Result<Value, Raised>;
 
 /// Index in [`Vm::functions`].
@@ -150,6 +181,24 @@ pub(crate) struct CoreClasses {
     pub(crate) system: Id<Class>,
 }
 
+/// Errors that must not need memory, as strings.
+#[derive(Clone, Copy)]
+pub(crate) struct Messages {
+    pub(crate) out_of_memory: Value,
+    pub(crate) stack_overflow: Value,
+}
+
+impl Messages {
+    /// The error for a shortage that a collection doesn't end.
+    pub(crate) fn of(&self, shortage: Shortage) -> Value {
+        if shortage.is_stack {
+            self.stack_overflow
+        } else {
+            self.out_of_memory
+        }
+    }
+}
+
 /// Runs Wren code.
 pub struct Vm {
     /// This and `host` are boxes, as the interpreter is slower if the fields that it
@@ -172,6 +221,9 @@ pub struct Vm {
     pub(crate) spare_stack: Vec<Value>,
     /// The error that a script raised, or `null`.
     pub(crate) error: Value,
+    /// The function in which it was, while no code runs.
+    pub(crate) failed: Option<Frame>,
+    pub(crate) messages: Messages,
     pub(crate) host: Box<Host>,
     /// The module that was imported last, as an index in [`Program::modules`].
     pub(crate) last_module: usize,
@@ -189,9 +241,10 @@ impl Vm {
         for (name, slot) in CORE_CLASSES {
             let name = vm.heap.string(name.as_bytes());
             let class = vm.new_class(name, vm.core.object, 0);
-            *slot(&mut vm.core) = class;
+            *slot(&mut vm.core) = class.expect("there is no limit yet");
         }
         builtins::install(&mut vm);
+        vm.heap.set_max(vm.config.max_heap_size);
         vm
     }
 
@@ -214,6 +267,7 @@ impl Vm {
         }
         builtins::install(&mut vm);
         vm.add_stub();
+        vm.heap.set_max(vm.config.max_heap_size);
         vm
     }
 
@@ -223,7 +277,8 @@ impl Vm {
             initial: config.initial_heap_size,
             min: config.min_heap_size,
             growth: config.heap_growth_percent,
-            max: config.max_heap_size,
+            // The limit is for scripts.
+            max: usize::MAX,
         });
         if config.time_collections {
             heap.time_collections(config.clock);
@@ -245,8 +300,12 @@ impl Vm {
         heap.class_mut(class).metaclass = Some(class);
 
         let fiber = heap.new_fiber(Fiber::default());
+        let messages = Messages {
+            out_of_memory: heap.string(b"Out of memory."),
+            stack_overflow: heap.string(b"Stack overflow."),
+        };
         let stub = heap.new_closure(Closure::default());
-        let host = Box::new(Host::new(core::mem::take(&mut config.bindings), stub));
+        let host = Box::new(Host::new(take(&mut config.bindings), stub));
         let mut vm = Self {
             config: Box::new(config),
             heap,
@@ -275,6 +334,8 @@ impl Vm {
             fiber,
             spare_stack: Vec::new(),
             error: Value::NULL,
+            failed: None,
+            messages,
             host,
             last_module: 0,
             #[cfg(feature = "random")]
@@ -282,11 +343,21 @@ impl Vm {
         };
         // A subclass copies the methods, so the superclass needs them first.
         builtins::object::install_object(&mut vm);
-        vm.inherit(class, object);
+        vm.copy_methods(class, object);
         builtins::object::install_class(&mut vm);
-        vm.inherit(object_metaclass, class);
+        vm.copy_methods(object_metaclass, class);
         builtins::object::install_object_metaclass(&mut vm);
         vm
+    }
+
+    /// Make `superclass` the superclass of a class without methods.
+    fn copy_methods(&mut self, class: Id<Class>, superclass: Id<Class>) {
+        let methods = self.heap.class(superclass).methods.clone();
+        let size = methods.capacity() * size_of::<Method>();
+        let class = self.heap.class_mut(class);
+        class.superclass = Some(superclass);
+        class.methods = methods;
+        self.heap.resized(0, size);
     }
 
     /// How this VM used memory so far.
@@ -300,56 +371,68 @@ impl Vm {
         name: Value,
         superclass: Id<Class>,
         num_fields: u8,
-    ) -> Id<Class> {
+    ) -> Result<Id<Class>, Raised> {
         let mut metaclass_name = self.bytes(name).unwrap_or_default().to_vec();
         metaclass_name.extend_from_slice(b" metaclass");
-        let metaclass_name = self.heap.string(&metaclass_name);
-        let metaclass = self.heap.new_class(Class {
-            name: metaclass_name,
-            metaclass: Some(self.core.class),
-            ..Class::default()
-        });
+        let metaclass_name = self.heap.try_string(&metaclass_name)?;
         // Metaclasses inherit from Class, not from each other.
-        self.inherit(metaclass, self.core.class);
-        let class = self.heap.new_class(Class {
+        let metaclass = self.inherit(metaclass_name, self.core.class, self.core.class, 0)?;
+        self.inherit(name, superclass, metaclass, num_fields)
+    }
+
+    /// Create a class with the methods of its superclass.
+    fn inherit(
+        &mut self,
+        name: Value,
+        superclass: Id<Class>,
+        metaclass: Id<Class>,
+        num_fields: u8,
+    ) -> Result<Id<Class>, Raised> {
+        let count = self.heap.class(superclass).methods.len();
+        let mut methods = self.heap.with_capacity(count)?;
+        let parent = self.heap.class(superclass);
+        methods.extend_from_slice(&parent.methods);
+        let num_fields = parent.num_fields + num_fields;
+        self.heap.try_new_class(Class {
             name,
+            superclass: Some(superclass),
             metaclass: Some(metaclass),
             num_fields,
+            methods,
             ..Class::default()
-        });
-        self.inherit(class, superclass);
-        class
+        })
     }
 
-    /// Make `superclass` the superclass of a class without methods.
-    fn inherit(&mut self, class: Id<Class>, superclass: Id<Class>) {
-        let parent = self.heap.class(superclass);
-        let (methods, num_fields) = (parent.methods.clone(), parent.num_fields);
-        let after = methods.capacity() * size_of::<Method>();
-        let class = self.heap.class_mut(class);
-        let before = class.methods.capacity() * size_of::<Method>();
-        class.superclass = Some(superclass);
-        class.num_fields += num_fields;
-        class.methods = methods;
-        self.heap.resized(before, after);
-    }
-
-    pub(crate) fn set_method(&mut self, class: Id<Class>, symbol: u16, method: Method) {
-        let methods = &mut self.heap.class_mut(class).methods;
-        let before = methods.capacity() * size_of::<Method>();
+    pub(crate) fn set_method(
+        &mut self,
+        class: Id<Class>,
+        symbol: u16,
+        method: Method,
+    ) -> Result<(), Raised> {
         let index = usize::from(symbol);
-        if methods.len() <= index {
-            methods.resize(index + 1, Method::None);
+        if self.heap.class(class).methods.len() <= index {
+            let mut methods = take(&mut self.heap.class_mut(class).methods);
+            let result = self.heap.reserve(&mut methods, index + 1);
+            if result.is_ok() {
+                methods.resize(methods.capacity(), Method::None);
+            }
+            self.heap.class_mut(class).methods = methods;
+            result?;
         }
-        methods[index] = method;
-        let after = methods.capacity() * size_of::<Method>();
-        self.heap.resized(before, after);
+        self.heap.class_mut(class).methods[index] = method;
+        Ok(())
+    }
+
+    /// Give a built-in class a method. There is no limit then.
+    pub(crate) fn install(&mut self, class: Id<Class>, signature: &str, method: Method) {
+        let symbol = self.symbols.intern(signature);
+        let result = self.set_method(class, symbol, method);
+        result.expect("there is enough memory");
     }
 
     /// Give a class a built-in method, such as `add(_)`.
     pub(crate) fn primitive(&mut self, class: Id<Class>, signature: &str, method: Primitive) {
-        let symbol = self.symbols.intern(signature);
-        self.set_method(class, symbol, Method::Primitive(method));
+        self.install(class, signature, Method::Primitive(method));
     }
 
     /// Give a class a built-in static method.
@@ -491,8 +574,8 @@ impl Vm {
         }
     }
 
-    /// Mark the built-in classes and the error.
-    pub(crate) fn mark_core(heap: &mut Heap, core: &CoreClasses, error: Value) {
+    /// Mark the built-in classes.
+    pub(crate) fn mark_core(heap: &mut Heap, core: &CoreClasses) {
         for class in [
             core.object,
             core.class,
@@ -510,7 +593,6 @@ impl Vm {
         ] {
             heap.mark(class.into());
         }
-        heap.mark(error);
     }
 }
 
@@ -537,6 +619,57 @@ pub(crate) const CORE_CLASSES: [(&str, CoreSlot); 10] = [
 mod tests {
     use super::*;
     use crate::heap::{List, Range};
+
+    /// What is counted when something is allocated has to be subtracted when it is
+    /// freed.
+    #[test]
+    fn the_count_of_memory_stays_right() {
+        let source = "{
+            class A {
+              construct new(x) {
+                _x = x
+              }
+              x { _x }
+              static deep(n) { n == 0 ? Fiber.yield([n]) : [deep(n - 1)] }
+              static fail(n) { n == 0 ? null.foo : [fail(n - 1)] }
+            }
+            class B is A {
+              construct new(x) {
+                super(x)
+              }
+              x { super.x }
+            }
+            var list = (1..3000).map {|i| B.new(\"%(i)\") }.toList
+            while (list.count > 10) list.removeAt(list.count - 1)
+            var map = {}
+            for (i in 1..2000) map[i] = Fn.new { list }
+            for (i in 1..1990) map.remove(i)
+            for (n in [10, 5000]) {
+              for (i in 1..3) {
+                var fiber = Fiber.new { A.deep(n) }
+                fiber.call()
+                if (i == 1) fiber.call()
+                Fiber.new { A.fail(n) }.try()
+              }
+            }
+            list.clear()
+            map.clear()
+          }";
+        let mut vm = Vm::with_core(Config {
+            initial_heap_size: 100_000,
+            min_heap_size: 50_000,
+            ..Config::default()
+        });
+        let mut after = |count| {
+            for _ in 0..count {
+                vm.interpret("main", source).unwrap();
+            }
+            vm.collect_garbage(None, true).unwrap();
+            (vm.heap.memory(), vm.heap.size())
+        };
+        let before = after(3);
+        assert_eq!(after(20), before);
+    }
 
     #[test]
     fn values_have_the_right_class() {

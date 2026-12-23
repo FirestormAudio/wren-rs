@@ -91,7 +91,7 @@ fn measure_pauses() {
     let list = new.new_list(List::default());
     let (time, ()) = timed(|| {
         for number in 0..live {
-            new.push(list, Value::number(f64::from(number)));
+            new.push(list, Value::number(f64::from(number))).unwrap();
         }
     });
     println!("push: {:.1} ns", per(time, live as usize));
@@ -107,7 +107,7 @@ fn measure_pauses() {
     let list = new.new_list(List::default());
     for _ in 0..live / 16 {
         let instance = new.new_instance(class, 60);
-        new.push(list, instance.into());
+        new.push(list, instance.into()).unwrap();
     }
     report("instances with 60 fields", &mut new, &[list.into()]);
 
@@ -116,7 +116,7 @@ fn measure_pauses() {
     let (time, ()) = timed(|| {
         for _ in 0..live {
             let text = new.string(b"some text");
-            new.push(list, text);
+            new.push(list, text).unwrap();
         }
     });
     println!("new string: {:.1} ns", per(time, live as usize));
@@ -127,7 +127,7 @@ fn measure_pauses() {
     let (time, ()) = timed(|| {
         for _ in 0..live {
             let range = new.new_range(Range::default());
-            new.push(list, range.into());
+            new.push(list, range.into()).unwrap();
         }
     });
     println!("new range: {:.1} ns", per(time, live as usize));

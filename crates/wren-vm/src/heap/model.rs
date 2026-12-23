@@ -332,7 +332,7 @@ impl Model {
                 let list = list.as_object().unwrap();
                 if choice < 900 {
                     items.push(item);
-                    heap.push(list, value);
+                    heap.push(list, value).unwrap();
                 } else {
                     let items_in_heap = &mut heap.list_mut(list).items;
                     let before = items_in_heap.capacity() * size_of::<Value>();

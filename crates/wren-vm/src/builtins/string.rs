@@ -5,8 +5,8 @@
 use alloc::format;
 use alloc::vec::Vec;
 
+use crate::builtins::receiver;
 use crate::builtins::slice::Slice;
-use crate::builtins::{receiver, with_capacity};
 use crate::heap::{Range, Str};
 use crate::value::{Id, Value};
 use crate::vm::{Raised, Vm};
@@ -60,7 +60,7 @@ fn from_code_point(vm: &mut Vm, _: Value, code_point: Value, _: Value) -> Result
     }
     let mut encoded = Vec::with_capacity(4);
     encode(code_point as u32, &mut encoded);
-    Ok(vm.heap.string(&encoded))
+    vm.heap.try_string(&encoded)
 }
 
 fn from_byte(vm: &mut Vm, _: Value, byte: Value, _: Value) -> Result<Value, Raised> {
@@ -71,21 +71,21 @@ fn from_byte(vm: &mut Vm, _: Value, byte: Value, _: Value) -> Result<Value, Rais
     if byte > 255.0 {
         return vm.raise("Byte cannot be greater than 0xff.");
     }
-    Ok(vm.heap.string(&[byte as u8]))
+    vm.heap.try_string(&[byte as u8])
 }
 
 fn plus(vm: &mut Vm, this: Value, other: Value, _: Value) -> Result<Value, Raised> {
     let (left, right) = (receiver(this), expect_string(vm, other, "Right operand")?);
     let len = bytes(vm, left).len() + bytes(vm, right).len();
     vm.spend_work(len);
-    let mut sum = with_capacity(vm, len)?;
+    let mut sum = vm.heap.with_capacity(len)?;
     sum.extend_from_slice(bytes(vm, left));
     sum.extend_from_slice(bytes(vm, right));
-    Ok(new_string(vm, sum))
+    new_string(vm, sum)
 }
 
-fn new_string(vm: &mut Vm, bytes: Vec<u8>) -> Value {
-    vm.heap.new_str(Str::new(bytes.into())).into()
+fn new_string(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Raised> {
+    Ok(vm.heap.try_new_str(Str::new(bytes.into()))?.into())
 }
 
 fn subscript(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Value, Raised> {
@@ -107,11 +107,11 @@ fn subscript(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Value, 
 fn substring(vm: &mut Vm, string: Id<Str>, slice: Slice) -> Result<Value, Raised> {
     vm.spend_work(slice.count);
     if !slice.backwards {
-        let mut copy = with_capacity(vm, slice.count)?;
+        let mut copy = vm.heap.with_capacity(slice.count)?;
         let source = &bytes(vm, string)[slice.start..][..slice.count];
         if core::str::from_utf8(source).is_ok() {
             copy.extend_from_slice(source);
-            return Ok(new_string(vm, copy));
+            return new_string(vm, copy);
         }
     }
     let source = bytes(vm, string);
@@ -119,7 +119,7 @@ fn substring(vm: &mut Vm, string: Id<Str>, slice: Slice) -> Result<Value, Raised
         .indices()
         .map(|index| encoded_len(source[index]))
         .sum();
-    let mut characters = with_capacity(vm, len)?;
+    let mut characters = vm.heap.with_capacity(len)?;
     let source = bytes(vm, string);
     for index in slice.indices() {
         if let Some(code_point) = decode(&source[index..]) {
@@ -127,7 +127,7 @@ fn substring(vm: &mut Vm, string: Id<Str>, slice: Slice) -> Result<Value, Raised
         }
     }
     characters.resize(len, 0);
-    Ok(new_string(vm, characters))
+    new_string(vm, characters)
 }
 
 fn iterator_value(vm: &mut Vm, this: Value, iterator: Value, _: Value) -> Result<Value, Raised> {
@@ -145,7 +145,7 @@ fn character_at(vm: &mut Vm, string: Id<Str>, index: Value, what: &str) -> Resul
     if character.is_empty() {
         character.push(source[0]);
     }
-    Ok(new_string(vm, character))
+    vm.heap.try_string(&character)
 }
 
 fn byte_at(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Value, Raised> {
@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn huge_strings_are_an_error() {
         let mut vm = Vm::bare(Config::default());
-        vm.config.max_heap_size = 1000;
+        vm.heap.set_max(vm.heap.memory() + 1200);
         let mut string = vm.string("ab");
         let error = loop {
             match call(&mut vm, string, "+(_)", &[string]) {

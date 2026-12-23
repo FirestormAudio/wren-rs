@@ -27,8 +27,7 @@ pub(crate) fn install(vm: &mut Vm) {
         (class, "try()", Switch::Try),
         (class, "try(_)", Switch::Try),
     ] {
-        let symbol = vm.symbols.intern(signature);
-        vm.set_method(class, symbol, Method::Switch(action));
+        vm.install(class, signature, Method::Switch(action));
     }
 }
 
@@ -40,7 +39,7 @@ fn new(vm: &mut Vm, _: Value, function: Value, _: Value) -> Result<Value, Raised
     if vm.functions[function.0 as usize].arity > 1 {
         return vm.raise("Function cannot take more than one parameter.");
     }
-    Ok(vm.heap.new_fiber(Fiber::new(closure)).into())
+    Ok(vm.heap.try_new_fiber(Fiber::new(closure))?.into())
 }
 
 fn abort(vm: &mut Vm, this: Value, error: Value, _: Value) -> Result<Value, Raised> {

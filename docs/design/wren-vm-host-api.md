@@ -192,7 +192,7 @@ when the handle is replaced or the VM dropped.
   `&str` or `String`). If a method passes on the error of a call, the trace has the frames on both sides.
 - **Modules.** `Config::resolve_module` and `load_module` are optional callbacks. If there is no source for a module with bindings, the VM uses
   the declarations from the macros. The modules of the VM come last. Names of foreign classes and methods are looked up once, when the `class` statement runs.
-- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. `vm.set_budget(Some(n))` (feature `budget`) allows `n` loop iterations and
+- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. Creating a value from Rust fails if that exceeds `max_heap_size` by more than 1/8. `vm.set_budget(Some(n))` (feature `budget`) allows `n` loop iterations and
   calls. All raise ordinary errors. A spent budget stays spent, so a script that catches the error fails again at its next loop or call.
   Built-in methods that go through much data count as well: one call for each 1000 bytes, list elements or map entries. Compiling with
   `meta` counts a hundred times as much. A budget doesn't limit foreign methods that run long without calling Wren.

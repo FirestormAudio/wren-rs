@@ -9,6 +9,7 @@ use core::any::{Any, TypeId};
 use core::cell::{Cell, Ref, RefCell, RefMut};
 use core::marker::PhantomData;
 use core::mem::take;
+use core::ptr::fn_addr_eq;
 
 use hashbrown::HashMap;
 
@@ -85,6 +86,21 @@ pub(crate) enum ForeignBody {
     Vm(VmMethodFn),
     /// Creates an object of the class with this index in [`Bindings::classes`].
     Construct(u32),
+}
+
+impl ForeignBody {
+    /// Whether both do the same. This can be wrong for two that are the same.
+    pub(crate) fn is_same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::BuiltIn(a), Self::BuiltIn(b)) => fn_addr_eq(a, b),
+            (Self::Plain(a), Self::Plain(b)) => fn_addr_eq(a, b),
+            (Self::Vm(a), Self::Vm(b)) => fn_addr_eq(a, b),
+            (Self::Closure(a), Self::Closure(b)) | (Self::Construct(a), Self::Construct(b)) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The foreign classes that Wren code can declare. See
@@ -564,7 +580,10 @@ impl Vm {
         match result {
             Ok(data) => {
                 let (class, data) = (values[0].as_object(), Some(data));
-                Ok(self.heap.new_foreign(Foreign { class, data }).into())
+                let object = self.allocate(|heap| heap.try_new_foreign(Foreign { class, data }));
+                object
+                    .map(Raw::from)
+                    .map_err(|error| self.raise_error(error))
             }
             Err(error) => Err(self.raise_error(error)),
         }

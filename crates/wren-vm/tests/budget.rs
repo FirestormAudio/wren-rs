@@ -376,3 +376,37 @@ fn searching_a_map_for_long_counts() {
     // Without counting them, looking at 12 million entries would be free.
     assert!((8000..50_000).contains(&cost), "{cost}");
 }
+
+/// Garbage is only collected when an instruction fails because of too little memory.
+/// Then it runs again.
+#[test]
+fn instructions_that_run_again_count_once() {
+    let left = |max_heap_size| {
+        let mut vm = Vm::new(Config {
+            max_heap_size,
+            initial_heap_size: usize::MAX,
+            min_heap_size: usize::MAX,
+            ..Config::default()
+        });
+        vm.set_budget(Some(1_000_000));
+        let source = "
+            var down
+            down = Fn.new {|n| n == 0 ? [n] : down.call(n - 1) }
+            var half = \"x\" * 10000
+            for (i in 1..300) {
+                Fiber.new { down.call(i * 10) }.call()
+                var text = half + half
+                text[1..-1]
+                List.filled(3000, i)[0..-2]
+            }";
+        vm.interpret("main", source).unwrap();
+        (vm.budget(), vm.stats().collections)
+    };
+    let (all, collections) = left(usize::MAX);
+    assert_eq!(collections, 0);
+    for limit in [1_000_000, 1_100_000, 1_300_000] {
+        let (budget, collections) = left(limit);
+        assert!(collections > 5, "{collections} with limit {limit}");
+        assert_eq!(budget, all, "limit {limit}");
+    }
+}
