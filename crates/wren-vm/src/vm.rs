@@ -785,4 +785,26 @@ mod tests {
         assert!(!vm.heap.has_shortage());
         assert!(vm.set_method(class, 2500, method).is_err());
     }
+
+    /// The instruction that imports a module can't run again once it has returned what
+    /// to call.
+    #[test]
+    fn a_collection_leaves_room_for_one_more_call() {
+        let mut vm = Vm::bare(Config::default());
+        for count in [0, 1, 100] {
+            vm.frames = Vec::with_capacity(100_000);
+            let closure = vm.heap.new_closure(Closure::default());
+            let frame = Frame {
+                closure,
+                ip: 0,
+                base: 0,
+            };
+            vm.frames.resize(count, frame);
+            vm.heap.resized(0, 100_000 * size_of::<Frame>());
+            vm.collect_garbage(None, true).unwrap();
+            assert!(vm.frames.capacity() < 100_000);
+            assert!(vm.frames.capacity() > count, "{count}");
+            vm.frames.clear();
+        }
+    }
 }

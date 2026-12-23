@@ -418,7 +418,8 @@ impl Vm {
         }
         let count = self.frames.len();
         if size_after_shrinking(self.frames.capacity(), count) < self.frames.capacity() {
-            self.heap.shrink(&mut self.frames, count * 2);
+            // Never none, as importing a module calls its code after this.
+            self.heap.shrink(&mut self.frames, (count * 2).max(8));
         }
         if self.heap.is_too_large() {
             self.error = self.messages.out_of_memory;
