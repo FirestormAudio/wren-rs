@@ -97,8 +97,6 @@ pub struct Vm {
     pub(crate) open_upvalues: OpenUpvalues,
     /// The error that a script raised, or `null`.
     pub(crate) error: Value,
-    /// `System.gc()` was called. The interpreter collects at the next chance.
-    pub(crate) wants_collection: bool,
 }
 
 impl Vm {
@@ -187,7 +185,6 @@ impl Vm {
             frames: Vec::new(),
             open_upvalues: Vec::new(),
             error: Value::NULL,
-            wants_collection: false,
         };
         // A subclass copies the methods, so the superclass needs them first.
         builtins::object::install_object(&mut vm);
@@ -265,14 +262,14 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn class_of(&self, value: Value) -> Id<Class> {
+        if let Some(id) = value.as_object::<Instance>() {
+            return self.heap.instance_class(id);
+        }
         if value.is_number() {
             return self.core.num;
         }
         match value.kind() {
-            Some(Kind::Instance) => match value.as_object::<Instance>() {
-                Some(id) => self.heap.instance_class(id),
-                None => self.core.object,
-            },
+            Some(Kind::Instance) => self.core.object,
             Some(Kind::Class) => match value.as_object::<Class>() {
                 Some(id) => self.heap.class(id).metaclass.unwrap_or(self.core.class),
                 None => self.core.object,

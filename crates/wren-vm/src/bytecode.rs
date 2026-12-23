@@ -15,10 +15,9 @@ impl Word {
         Self(u64::from(u32::from_le_bytes([op, a, b, c])) | u64::from(d) << 32)
     }
 
-    /// Less than 128, so that choosing the code for it needs no bounds check.
     #[inline(always)]
     pub(crate) fn op(self) -> u8 {
-        self.0 as u8 & 0x7f
+        self.0 as u8
     }
 
     #[inline(always)]

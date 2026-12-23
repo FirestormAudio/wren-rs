@@ -26,7 +26,8 @@ pub(crate) struct Frame {
 type Window = [Value; WINDOW];
 
 #[inline(always)]
-fn window(stack: &mut [Value], base: usize) -> &mut Window {
+fn window(stack: &mut [Value], base: u32) -> &mut Window {
+    let base = base as usize;
     let slots = stack.get_mut(base..base + WINDOW);
     let window = slots.and_then(|slots| slots.try_into().ok());
     window.expect("every call makes room for a window")
@@ -99,6 +100,31 @@ impl Vm {
         Some(self.same(a, b))
     }
 
+    /// Returns `None` after raising an error, if it is not an instance.
+    #[inline(always)]
+    fn get_field(&mut self, instance: Value, field: u8) -> Option<Value> {
+        let Some(instance) = instance.as_object::<Instance>() else {
+            return self.not_an_instance();
+        };
+        Some(self.heap.field(instance, field))
+    }
+
+    /// Returns `None` after raising an error, if it is not an instance.
+    #[inline(always)]
+    fn set_field(&mut self, instance: Value, field: u8, value: Value) -> Option<()> {
+        let Some(instance) = instance.as_object::<Instance>() else {
+            return self.not_an_instance();
+        };
+        self.heap.set_field(instance, field, value);
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_an_instance<T>(&mut self) -> Option<T> {
+        self.raise("Only instances have fields.").ok()
+    }
+
     /// `iterate` for ranges and lists, except if it raises an error.
     #[inline(always)]
     fn iterate(&self, sequence: Value, iterator: Value) -> Option<Value> {
@@ -157,11 +183,6 @@ impl Vm {
         *items.get_mut(index.as_index()?)? = value;
         Some(())
     }
-
-    #[inline(always)]
-    fn wants_to_collect(&self) -> bool {
-        self.heap.should_collect() || self.wants_collection
-    }
 }
 
 /// The right operand of an operator.
@@ -211,7 +232,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
     let mut closure = closure;
     let function = vm.heap.closure(closure).function;
     let mut ip = vm.functions[function.0 as usize].start as usize;
-    let mut base = 0;
+    let mut base = 0u32;
     if stack.len() < WINDOW {
         stack.resize(WINDOW, Value::NULL);
     }
@@ -369,35 +390,34 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                         continue 'run;
                     }
                     op::FIELD => {
-                        let Some(instance) = frame[b].as_object::<Instance>() else {
-                            raise!("Only instances have fields.");
+                        let Some(value) = vm.get_field(frame[b], word.c()) else {
+                            fail!();
                         };
-                        frame[a] = vm.heap.field(instance, word.c());
+                        frame[a] = value;
                         continue 'run;
                     }
                     op::SET_FIELD => {
-                        let Some(instance) = frame[a].as_object::<Instance>() else {
-                            raise!("Only instances have fields.");
-                        };
-                        vm.heap.set_field(instance, word.c(), frame[b]);
+                        if vm.set_field(frame[a], word.c(), frame[b]).is_none() {
+                            fail!();
+                        }
                         continue 'run;
                     }
                     op::LOAD_FAR => {
-                        let value = stack[base + word.d() as usize];
+                        let value = stack[(base + word.d()) as usize];
                         frame = window(&mut stack, base);
                         frame[a] = value;
                         continue 'run;
                     }
                     op::STORE_FAR => {
                         let value = frame[a];
-                        stack[base + word.d() as usize] = value;
+                        stack[(base + word.d()) as usize] = value;
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
                     op::RESERVE => {
                         // Calls check that there is room for a window after their
                         // receiver, but not the instructions above.
-                        let size = base + word.d() as usize + WINDOW;
+                        let size = (base + word.d()) as usize + WINDOW;
                         if stack.len() < size {
                             stack.resize(size, Value::NULL);
                         }
@@ -410,7 +430,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                         continue 'run;
                     }
                     op::LOOP => {
-                        if vm.wants_to_collect() {
+                        if vm.heap.should_collect() {
                             collect!();
                             frame = window(&mut stack, base);
                         }
@@ -552,7 +572,8 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                     op::CALL_FAR => {
                         let next = code[ip];
                         ip += 1;
-                        let at = base + word.d() as usize;
+                        let position = base + word.d();
+                        let at = position as usize;
                         let mut values = [Value::NULL; 3];
                         let count = values.len().min(b + 1);
                         values[..count].copy_from_slice(&stack[at..at + count]);
@@ -572,13 +593,29 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                                 continue 'run;
                             }
                             Method::Block(closure, start) => {
-                                break 'enter (closure, start, at);
+                                break 'enter (closure, start, position);
                             }
                             Method::CallFn => {
                                 let Ok((closure, start)) = vm.callee(values[0], word.b()) else {
                                     fail!();
                                 };
-                                break 'enter (closure, start, at);
+                                break 'enter (closure, start, position);
+                            }
+                            Method::GetField(field) => {
+                                let Some(result) = vm.get_field(values[0], field) else {
+                                    fail!();
+                                };
+                                stack[at] = result;
+                                frame = window(&mut stack, base);
+                                continue 'run;
+                            }
+                            Method::SetField(field) => {
+                                if vm.set_field(values[0], field, values[1]).is_none() {
+                                    fail!();
+                                }
+                                stack[at] = values[1];
+                                frame = window(&mut stack, base);
+                                continue 'run;
                             }
                             Method::None => {
                                 vm.method_not_found(class, symbol);
@@ -598,7 +635,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                         frame[0] = value;
                         closure = caller.closure;
                         ip = caller.ip as usize;
-                        base = caller.base as usize;
+                        base = caller.base;
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
@@ -609,7 +646,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                         continue 'run;
                     }
                     op::CLOSE_UPVALUES => {
-                        vm.close_upvalues(&stack, base + word.d() as usize);
+                        vm.close_upvalues(&stack, base + word.d());
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
@@ -658,7 +695,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
 
             let receiver = frame[usize::from(at)];
             match method {
-                Method::Block(closure, start) => (closure, start, base + usize::from(at)),
+                Method::Block(closure, start) => (closure, start, base + u32::from(at)),
                 Method::Primitive(method) => {
                     let argument = |number| {
                         if number <= args {
@@ -677,13 +714,28 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                     let Ok((closure, start)) = vm.callee(receiver, args) else {
                         fail!();
                     };
-                    (closure, start, base + usize::from(at))
+                    (closure, start, base + u32::from(at))
+                }
+                Method::GetField(field) => {
+                    let Some(result) = vm.get_field(receiver, field) else {
+                        fail!();
+                    };
+                    frame[usize::from(at)] = result;
+                    continue 'run;
+                }
+                Method::SetField(field) => {
+                    let value = frame[usize::from(at.wrapping_add(1))];
+                    if vm.set_field(receiver, field, value).is_none() {
+                        fail!();
+                    }
+                    frame[usize::from(at)] = value;
+                    continue 'run;
                 }
                 Method::None => unreachable!("already checked"),
             }
         };
 
-        if vm.wants_to_collect() {
+        if vm.heap.should_collect() {
             collect!();
         }
         if vm.frames.len() >= vm.config.max_call_depth {
@@ -692,13 +744,13 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
         vm.frames.push(Frame {
             closure,
             ip: ip as u32,
-            base: base as u32,
+            base,
         });
         closure = callee;
         ip = start as usize;
         base = callee_base;
-        if stack.len() < base + WINDOW {
-            grow(&mut stack, base + WINDOW);
+        if stack.len() < base as usize + WINDOW {
+            grow(&mut stack, base as usize + WINDOW);
         }
         frame = window(&mut stack, base);
     };
@@ -707,7 +759,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
         vm.frames.push(Frame {
             closure,
             ip: ip as u32,
-            base: base as u32,
+            base,
         });
     }
     vm.program.code = code;

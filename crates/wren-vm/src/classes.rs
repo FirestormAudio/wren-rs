@@ -4,11 +4,17 @@
 use alloc::format;
 use alloc::vec::Vec;
 
+use crate::bytecode::{op, Word};
 use crate::error::StackFrame;
 use crate::heap::{Class, Closure, Method, Upvalue};
 use crate::loader::{Capture, WINDOW};
 use crate::value::{Id, Value};
 use crate::vm::{FunctionId, Raised, Vm};
+
+/// The instruction that returns the value of a slot.
+fn return_slot(slot: u8) -> Word {
+    Word::new(op::RETURN, slot, 0, 0, 0)
+}
 
 /// The most fields an instance can have.
 const MAX_FIELDS: usize = 255;
@@ -36,14 +42,14 @@ impl Vm {
         &mut self,
         function: FunctionId,
         outer: Id<Closure>,
-        base: usize,
+        base: u32,
     ) -> Id<Closure> {
         let count = self.functions[function.0 as usize].captures.len();
         let mut upvalues = Vec::with_capacity(count);
         for number in 0..count {
             let capture = self.functions[function.0 as usize].captures[number];
             upvalues.push(match capture {
-                Capture::Local(slot) => self.capture(base as u32 + slot),
+                Capture::Local(slot) => self.capture(base + slot),
                 Capture::Upvalue(upvalue) => {
                     self.heap.closure(outer).upvalues[usize::from(upvalue)]
                 }
@@ -80,14 +86,13 @@ impl Vm {
     }
 
     /// Move variables out of the stack, from slot `first` on.
-    pub(crate) fn close_upvalues(&mut self, stack: &[Value], first: usize) {
+    pub(crate) fn close_upvalues(&mut self, stack: &[Value], first: u32) {
         while let Some(&upvalue) = self.open_upvalues.last() {
             if let Some(slot) = self.open_slot(upvalue) {
-                let slot = slot as usize;
                 if slot < first {
                     break;
                 }
-                *self.heap.upvalue_mut(upvalue) = Upvalue::Closed(stack[slot]);
+                *self.heap.upvalue_mut(upvalue) = Upvalue::Closed(stack[slot as usize]);
             }
             self.open_upvalues.pop();
         }
@@ -174,8 +179,23 @@ impl Vm {
         let superclass = self.heap.class(class).superclass.unwrap_or(class);
         let function = self.bind(function, superclass);
         self.heap.closure_mut(closure).function = function;
-        let start = self.functions[function.0 as usize].start;
-        self.set_method(class, symbol, Method::Block(closure, start));
+        let function = &self.functions[function.0 as usize];
+        let code = &self.program.code[function.start as usize..];
+        let method = match code[0].op() {
+            op::FIELD if code[0].b() == 0 && code[1] == return_slot(code[0].a()) => {
+                Method::GetField(code[0].c())
+            }
+            op::SET_FIELD
+                if code[0].a() == 0
+                    && code[0].b() == 1
+                    && function.arity == 1
+                    && code[1] == return_slot(1) =>
+            {
+                Method::SetField(code[0].c())
+            }
+            _ => Method::Block(closure, function.start),
+        };
+        self.set_method(class, symbol, method);
         Ok(())
     }
 
@@ -186,11 +206,10 @@ impl Vm {
     pub(crate) fn collect_garbage(
         &mut self,
         closure: Id<Closure>,
-        base: usize,
+        base: u32,
     ) -> Result<(), Raised> {
-        self.wants_collection = false;
         let function = &self.functions[self.heap.closure(closure).function.0 as usize];
-        let size = (base + WINDOW.max(function.num_slots as usize)).min(self.stack.len());
+        let size = (base as usize + WINDOW.max(function.num_slots as usize)).min(self.stack.len());
         // Slots that are not in use anymore may still hold values. Marking those as
         // well, and clearing the slots after them, makes sure that no slot ever
         // refers to an object that was collected.

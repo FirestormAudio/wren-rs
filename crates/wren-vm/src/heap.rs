@@ -64,6 +64,10 @@ pub(crate) enum Method {
     CallFn,
     /// A method written in Wren, and where its code starts.
     Block(Id<Closure>, u32),
+    /// A method that only returns this field of the receiver.
+    GetField(u8),
+    /// A method that only sets this field to its argument, and returns that.
+    SetField(u8),
 }
 
 pub(crate) struct Class {
@@ -588,6 +592,11 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn should_collect(&self) -> bool {
         self.size >= self.threshold
+    }
+
+    /// Collect at the next chance.
+    pub(crate) fn collect_soon(&mut self) {
+        self.threshold = 0;
     }
 
     /// Collect garbage. `mark_roots` has to call [`Heap::mark`] with everything

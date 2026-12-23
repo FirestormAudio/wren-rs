@@ -18,7 +18,7 @@ fn clock(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
 }
 
 fn gc(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
-    vm.wants_collection = true;
+    vm.heap.collect_soon();
     Ok(Value::NULL)
 }
 
@@ -81,8 +81,8 @@ mod tests {
     fn gc_requests_a_collection() {
         let mut vm = Vm::bare(Config::default());
         let system = vm.core.system.into();
-        assert!(!vm.wants_collection);
+        assert!(!vm.heap.should_collect());
         assert_eq!(call(&mut vm, system, "gc()", &[]), Ok(Value::NULL));
-        assert!(vm.wants_collection);
+        assert!(vm.heap.should_collect());
     }
 }
