@@ -20,11 +20,12 @@ mod error;
 mod heap;
 mod interpreter;
 mod loader;
+mod modules;
 mod number_format;
 mod symbols;
 mod value;
 mod vm;
 
 pub use error::{Error, RuntimeError, StackFrame};
-pub use vm::{Config, Stats, Vm, WriteFn};
+pub use vm::{CompileErrorFn, Config, LoadModuleFn, ResolveModuleFn, Stats, Vm, WriteFn};
 pub use wren_compiler::CompileError;

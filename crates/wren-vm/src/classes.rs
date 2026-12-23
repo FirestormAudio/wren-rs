@@ -7,9 +7,10 @@ use alloc::vec::Vec;
 use crate::bytecode::{op, Word};
 use crate::error::StackFrame;
 use crate::heap::{Class, Closure, Method, Upvalue};
-use crate::loader::{Capture, WINDOW};
+use crate::loader::{Capture, MAX_CALL_SLOTS, WINDOW};
+use crate::modules::ALLOCATE;
 use crate::value::{Id, Value};
-use crate::vm::{FunctionId, Raised, Vm};
+use crate::vm::{ForeignMethod, FunctionId, Raised, Vm};
 
 /// The instruction that returns the value of a slot.
 fn return_slot(slot: u8) -> Word {
@@ -19,7 +20,49 @@ fn return_slot(slot: u8) -> Word {
 /// The most fields an instance can have.
 const MAX_FIELDS: usize = 255;
 
+/// A function to call: its closure, where its code starts, and the stack slot of its
+/// receiver.
+type Callee = (Id<Closure>, u32, u32);
+
 impl Vm {
+    /// Run an instruction that needs the code and the stack in the VM, which are
+    /// otherwise the interpreter's. May return a function to call next.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn run_outside(
+        &mut self,
+        word: Word,
+        closure: Id<Closure>,
+        base: u32,
+    ) -> Result<Option<Callee>, Raised> {
+        let first = base as usize;
+        match word.op() {
+            op::METHOD => {
+                let a = first + usize::from(word.a());
+                let (method, class) = (self.stack[a], self.stack[a + 1]);
+                self.define_method(closure, class, word.b() == 1, word.d() as u16, method)?;
+            }
+            op::FOREIGN => {
+                let method = self.program.foreign_methods[word.d() as usize];
+                self.stack[first] = self.call_foreign(method, first, word.b())?;
+            }
+            op::CONSTRUCT_FOREIGN => {
+                let class = self.stack[first].as_object::<Class>();
+                let Some(allocate) = class.and_then(|class| self.heap.class(class).allocate) else {
+                    return self.raise("Only foreign classes can construct foreign objects.");
+                };
+                self.stack[first] = self.call_foreign(allocate, first, word.b())?;
+            }
+            op::IMPORT => {
+                let slot = base + word.d();
+                let import = self.import(closure, slot as usize)?;
+                return Ok(import.map(|(closure, start)| (closure, start, slot)));
+            }
+            _ => unreachable!("the interpreter runs the others"),
+        }
+        Ok(None)
+    }
+
     /// The closure that `Fn.call` calls, and where its code starts.
     #[inline(always)]
     pub(crate) fn callee(
@@ -98,14 +141,49 @@ impl Vm {
         }
     }
 
+    /// `outer` is the running function.
+    #[inline(never)]
     pub(crate) fn define_class(
         &mut self,
+        outer: Id<Closure>,
         name: Value,
         superclass: Value,
         num_fields: u8,
+        is_foreign: bool,
     ) -> Result<Id<Class>, Raised> {
-        let superclass = self.check_superclass(name, superclass, num_fields)?;
-        Ok(self.new_class(name, superclass, num_fields))
+        let superclass = self.check_superclass(name, superclass, num_fields, is_foreign)?;
+        let class = self.new_class(name, superclass, num_fields);
+        if is_foreign {
+            let allocate = self.find_foreign(outer, name, true, ALLOCATE);
+            self.heap.class_mut(class).allocate = Some(allocate.unwrap_or(no_objects));
+        }
+        Ok(class)
+    }
+
+    /// The foreign method for a class in the module of the function `outer`.
+    fn find_foreign(
+        &self,
+        outer: Id<Closure>,
+        class: Value,
+        is_static: bool,
+        signature: &str,
+    ) -> Option<ForeignMethod> {
+        let module = &self.program.modules[self.module_of(outer)];
+        (module.find_foreign?)(&self.text(class), is_static, signature)
+    }
+
+    /// Call a foreign method. The receiver is in the stack slot `first`, followed by
+    /// the arguments.
+    fn call_foreign(
+        &mut self,
+        method: ForeignMethod,
+        first: usize,
+        args: u8,
+    ) -> Result<Value, Raised> {
+        let count = usize::from(args) + 1;
+        let mut values = [Value::NULL; MAX_CALL_SLOTS];
+        values[..count].copy_from_slice(&self.stack[first..first + count]);
+        method(self, &values[..count])
     }
 
     fn check_superclass(
@@ -113,6 +191,7 @@ impl Vm {
         name: Value,
         superclass: Value,
         num_fields: u8,
+        is_foreign: bool,
     ) -> Result<Id<Class>, Raised> {
         let class = self.text(name);
         let Some(superclass) = superclass.as_object::<Class>() else {
@@ -140,6 +219,17 @@ impl Vm {
                 "Class '{class}' cannot inherit from built-in class '{parent}'."
             ));
         }
+        if parent.allocate.is_some() {
+            let parent = self.text(parent.name);
+            return self.raise(&format!(
+                "Class '{class}' cannot inherit from foreign class '{parent}'."
+            ));
+        }
+        if is_foreign && parent.num_fields > 0 {
+            return self.raise(&format!(
+                "Foreign class '{class}' may not inherit from a class with fields."
+            ));
+        }
         if usize::from(parent.num_fields) + usize::from(num_fields) > MAX_FIELDS {
             return self.raise(&format!(
                 "Class '{class}' may not have more than 255 fields, including inherited ones."
@@ -150,7 +240,7 @@ impl Vm {
 
     /// `method` is a closure, or the signature of a foreign method. `outer` is the
     /// running function.
-    pub(crate) fn define_method(
+    fn define_method(
         &mut self,
         outer: Id<Closure>,
         class: Value,
@@ -161,15 +251,25 @@ impl Vm {
         let Some(mut class) = class.as_object::<Class>() else {
             return self.raise("Only classes have methods.");
         };
+        let name = self.heap.class(class).name;
         if is_static {
             class = self.class_of(class.into());
         }
         let Some(closure) = method.as_object::<Closure>() else {
-            let outer = self.heap.closure(outer).function.0 as usize;
-            let module = &self.program.modules[self.functions[outer].module].name;
+            let signature = self.text(method);
+            if let Some(method) = self.find_foreign(outer, name, is_static, &signature) {
+                let function = self.foreign_function(method, arity(&signature));
+                let start = self.functions[function.0 as usize].start;
+                let closure = self.heap.new_closure(Closure {
+                    function,
+                    ..Closure::default()
+                });
+                self.set_method(class, symbol, Method::Block(closure, start));
+                return Ok(());
+            }
+            let module = &self.program.modules[self.module_of(outer)].name;
             let message = format!(
-                "Could not find foreign method '{}' for class {} in module '{}'.",
-                self.text(method),
+                "Could not find foreign method '{signature}' for class {} in module '{}'.",
                 self.text(self.heap.class(class).name),
                 module.as_deref().unwrap_or_default(),
             );
@@ -265,6 +365,21 @@ impl Vm {
             })
             .collect()
     }
+}
+
+/// The number of parameters in a signature such as `[_]=(_)`. Names can have
+/// underscores as well.
+fn arity(signature: &str) -> u8 {
+    let start = signature.find(['(', '[']).unwrap_or(signature.len());
+    let parameters = signature[start..].bytes().filter(|&byte| byte == b'_');
+    parameters.count() as u8
+}
+
+/// Creates the objects of a foreign class that the program does not provide.
+fn no_objects(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
+    let name = args[0].as_object().map(|class| vm.heap.class(class).name);
+    let name = vm.text(name.unwrap_or(Value::NULL));
+    vm.raise(&format!("Could not find foreign class '{name}'."))
 }
 
 #[cfg(test)]

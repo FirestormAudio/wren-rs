@@ -20,9 +20,10 @@ use wren_compiler::{
 
 use crate::bytecode::{immediate, op, Word, NO_CONSTANT};
 use crate::heap::{Class, Heap};
+use crate::modules::FindForeign;
 use crate::symbols::{Symbols, OPERATORS};
 use crate::value::{Id, Value};
-use crate::vm::{FunctionId, Vm};
+use crate::vm::{ForeignMethod, FunctionId, Vm};
 
 /// How many slots an instruction can address.
 pub(crate) const WINDOW: usize = 256;
@@ -33,7 +34,7 @@ pub(crate) const WINDOW: usize = 256;
 const SCRATCH: usize = WINDOW - 4;
 
 /// The most slots that a call needs, including the receiver.
-const MAX_CALL_SLOTS: usize = 17;
+pub(crate) const MAX_CALL_SLOTS: usize = 17;
 
 /// The code of all functions, and what it refers to. None of it is ever freed.
 #[derive(Default)]
@@ -45,6 +46,8 @@ pub(crate) struct Program {
     /// The variables of all modules.
     pub(crate) globals: Vec<Value>,
     pub(crate) modules: Vec<Module>,
+    /// The foreign methods that classes have.
+    pub(crate) foreign_methods: Vec<ForeignMethod>,
     constant_indices: HashMap<u64, u32>,
 }
 
@@ -70,6 +73,13 @@ impl Program {
         }
     }
 
+    /// The index of the module with this name.
+    pub(crate) fn find_module(&self, name: Option<&str>) -> Option<usize> {
+        self.modules
+            .iter()
+            .position(|it| it.name.as_deref() == name)
+    }
+
     pub(crate) fn variable(&self, module: usize, name: &str) -> Option<Value> {
         let variables = &self.modules[module].variables;
         let variable = variables.find(name)?;
@@ -86,6 +96,14 @@ pub(crate) struct Module {
     /// `None` for the module that defines the built-in classes.
     pub(crate) name: Option<String>,
     variables: Variables,
+    /// The foreign methods, if this is a module of the VM.
+    pub(crate) find_foreign: Option<FindForeign>,
+}
+
+impl Module {
+    pub(crate) fn variable_names(&self) -> impl Iterator<Item = &str> {
+        self.variables.names.iter().map(String::as_str)
+    }
 }
 
 /// The variables of a module.
@@ -194,13 +212,14 @@ impl CompilationContext for Context<'_> {
 }
 
 impl Vm {
-    /// Compile source code, and add it to the program. Returns its top-level code.
+    /// Compile source code for a module, and add it to the program. Returns its
+    /// top-level code. That of an expression returns its value.
     pub(crate) fn load(
         &mut self,
-        module: Option<&str>,
+        module: usize,
         source: &str,
+        is_expression: bool,
     ) -> Result<FunctionId, CompileError> {
-        let module = self.module(module);
         let Self {
             program,
             symbols,
@@ -208,7 +227,9 @@ impl Vm {
             heap,
             ..
         } = self;
-        let Module { name, variables } = &mut program.modules[module];
+        let Module {
+            name, variables, ..
+        } = &mut program.modules[module];
         let context = Context {
             module_name: name.clone().unwrap_or_else(|| "core".into()),
             symbols: RefCell::new(symbols),
@@ -217,7 +238,11 @@ impl Vm {
             strings: RefCell::default(),
             functions: RefCell::default(),
         };
-        let unit = Compiler::compile(&context, source)?;
+        let unit = if is_expression {
+            Compiler::compile_expression(&context, source)?
+        } else {
+            Compiler::compile(&context, source)?
+        };
         let strings = context.strings.into_inner();
         let pool = context.functions.into_inner();
 
@@ -239,12 +264,12 @@ impl Vm {
 
     /// The module with this name. A new one starts with all built-in variables.
     pub(crate) fn module(&mut self, name: Option<&str>) -> usize {
+        if let Some(found) = self.program.find_module(name) {
+            return found;
+        }
         let Program {
             modules, globals, ..
         } = &mut self.program;
-        if let Some(found) = modules.iter().position(|it| it.name.as_deref() == name) {
-            return found;
-        }
         let mut variables = Variables::default();
         if let Some(core) = modules.first() {
             for (name, &slot) in core.variables.names.iter().zip(&core.variables.slots) {
@@ -255,8 +280,35 @@ impl Vm {
         modules.push(Module {
             name: name.map(String::from),
             variables,
+            find_foreign: None,
         });
         modules.len() - 1
+    }
+
+    /// Add a function that calls a foreign method. It belongs to the core module, so
+    /// that it is not in stack traces.
+    pub(crate) fn foreign_function(&mut self, method: ForeignMethod, arity: u8) -> FunctionId {
+        let number = index(self.program.foreign_methods.len());
+        self.program.foreign_methods.push(method);
+        let start = index(self.program.code.len());
+        self.program.code.extend([
+            Word::new(op::FOREIGN, 0, arity, 0, number),
+            Word::new(op::RETURN, 0, 0, 0, 0),
+        ]);
+        self.program.lines.extend([0, 0]);
+        self.functions.push(Function {
+            start,
+            end: index(self.program.code.len()),
+            arity,
+            num_slots: u32::from(arity) + 1,
+            captures: Box::default(),
+            module: 0,
+            name: String::new(),
+            superclass: None,
+            first_field: 0,
+            copies: Vec::new(),
+        });
+        FunctionId(index(self.functions.len() - 1))
     }
 
     /// Prepare a function for being a method of a class with this superclass:
@@ -701,7 +753,9 @@ impl<'a, 'b> Translator<'a, 'b> {
                 let value = self.constant(constant);
                 self.stack.push(Slot::Constant(value));
             }
-            Instruction::Null | Instruction::EndModule => {
+            Instruction::Null => self.stack.push(Slot::Constant(Value::NULL)),
+            Instruction::EndModule => {
+                self.emit(op::END_MODULE, 0, 0, 0, index(self.loader.module));
                 self.stack.push(Slot::Constant(Value::NULL));
             }
             Instruction::False => self.stack.push(Slot::Constant(Value::FALSE)),
@@ -737,16 +791,8 @@ impl<'a, 'b> Translator<'a, 'b> {
                 self.pop(1);
             }
 
-            Instruction::Class(fields) => {
-                let pair = self.place_pair();
-                self.emit(op::CLASS, pair, fields, 0, 0);
-                self.pop(1);
-                let slot = self.top();
-                if slot < self.window && usize::from(pair) != slot {
-                    self.emit(op::MOVE, slot as u8, pair, 0, 0);
-                }
-                self.written(slot);
-            }
+            Instruction::Class(fields) => self.class(fields, false),
+            Instruction::ForeignClass => self.class(0, true),
             Instruction::MethodInstance(symbol) | Instruction::MethodStatic(symbol) => {
                 let is_static = matches!(instruction, Instruction::MethodStatic(_));
                 let pair = self.place_pair();
@@ -759,16 +805,35 @@ impl<'a, 'b> Translator<'a, 'b> {
                 self.pop(2);
             }
             Instruction::Construct => self.emit(op::CONSTRUCT, 0, 0, 0, 0),
-            Instruction::ImportModule(_) | Instruction::ImportVariable(_) => {
-                self.push(op::FAIL, 0, 0, 0);
+            Instruction::ForeignConstruct => {
+                let args = self.function.arity as u8;
+                self.emit(op::CONSTRUCT_FOREIGN, 0, args, 0, 0);
             }
-            Instruction::ForeignClass => {
-                self.pop(2);
-                self.push(op::FAIL, 0, 0, 1);
+            Instruction::ImportModule(constant) => {
+                let name = self.constant(constant);
+                self.stack.push(Slot::Constant(name));
+                let slot = self.top();
+                self.place(slot);
+                self.emit(op::IMPORT, 0, 0, 0, self.position(slot));
             }
-            Instruction::ForeignConstruct => self.emit(op::FAIL, 0, 0, 0, 1),
+            Instruction::ImportVariable(constant) => {
+                let name = self.constant(constant);
+                let name = self.loader.program.constant(name);
+                self.push(op::IMPORT_VARIABLE, 0, 0, name);
+            }
         }
         1
+    }
+
+    fn class(&mut self, fields: u8, is_foreign: bool) {
+        let pair = self.place_pair();
+        self.emit(op::CLASS, pair, fields, is_foreign.into(), 0);
+        self.pop(1);
+        let slot = self.top();
+        if slot < self.window && usize::from(pair) != slot {
+            self.emit(op::MOVE, slot as u8, pair, 0, 0);
+        }
+        self.written(slot);
     }
 
     fn global(&self, variable: u16) -> u32 {
