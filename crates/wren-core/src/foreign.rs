@@ -785,6 +785,28 @@ pub trait WrenForeign: Sized + 'static {
     }
 }
 
+/// Removes the slots that are created until this is dropped.
+pub(crate) struct NewSlots {
+    vm: *mut ffi::WrenVM,
+    count: c_int,
+}
+
+impl NewSlots {
+    /// # Safety
+    /// `vm` must be live until this is dropped, and not run code.
+    pub(crate) unsafe fn new(vm: *mut ffi::WrenVM) -> Self {
+        let count = unsafe { ffi::wrenGetSlotCount(vm) };
+        Self { vm, count }
+    }
+}
+
+impl Drop for NewSlots {
+    fn drop(&mut self) {
+        // SAFETY: the VM is live.
+        unsafe { ffi::shimTruncateSlots(self.vm, self.count) };
+    }
+}
+
 /// Store a value in a slot. All cloneable [`IntoWren`] types can do this.
 pub trait ToSlot {
     /// Write this value to a slot
@@ -796,6 +818,8 @@ impl<T: IntoWren + Clone> ToSlot for T {
         vm.ensure_slots(slot + 1);
         let (raw, free) = (vm.raw_vm(), vm.get_slot_count());
         let _lent = vm.lend();
+        // SAFETY: the VM is live, and converting a value does not run code.
+        let _slots = unsafe { NewSlots::new(raw) };
         // SAFETY: the slot exists, and nothing uses those after the last one.
         self.clone().into_wren(unsafe { Out::new(raw, slot, free) })
     }

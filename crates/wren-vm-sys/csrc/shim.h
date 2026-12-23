@@ -139,6 +139,9 @@ bool shimSlotIsMapKey(WrenVM* vm, int slot);
 // All slots. They move when more are created.
 const uint64_t* shimSlots(WrenVM* vm);
 
+// Remove all slots from [count] on.
+void shimTruncateSlots(WrenVM* vm, int count);
+
 uint64_t shimSlotValue(WrenVM* vm, int slot);
 void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value);
 

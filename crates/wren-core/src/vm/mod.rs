@@ -54,8 +54,8 @@ use std::rc::Rc;
 
 use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 use crate::foreign::{
-    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, Handle, HandleTable, IntoWren, Lent,
-    Out, RawVm, Value as WrenValue, WrenForeign, WrenSlotApi, WrenType,
+    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, HandleTable,
+    IntoWren, Lent, NewSlots, Out, RawVm, Value as WrenValue, WrenForeign, WrenSlotApi, WrenType,
 };
 use crate::objects::{FinalizerFn, ForeignMethodFn, ObjFunction};
 use wren_compiler::Compiler;
@@ -803,10 +803,13 @@ impl CWrenVm {
 
     /// Create a Wren value.
     pub fn create(&mut self, value: impl IntoWren) -> WrenResult<Handle> {
-        self.ensure_slots(1);
-        // SAFETY: slot 0 exists, and nothing uses those after the last one.
-        value.into_wren(unsafe { Out::new(self.vm, 0, self.get_slot_count()) })?;
-        self.result().to()
+        let slot = self.get_slot_count();
+        // SAFETY: the VM is live.
+        let _slots = unsafe { NewSlots::new(self.vm) };
+        self.ensure_slots(slot + 1);
+        // SAFETY: the slot exists, and nothing uses those after it.
+        value.into_wren(unsafe { Out::new(self.vm, slot, slot + 1) })?;
+        Handle::from_slot(self, slot)
     }
 
     /// The value in slot 0, which must exist.

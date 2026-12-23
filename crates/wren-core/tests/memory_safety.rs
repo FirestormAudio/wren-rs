@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use wren_core::foreign::{
-    ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, WrenForeign, WrenSlotApi,
+    ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, ToSlot, WrenForeign, WrenSlotApi,
 };
 use wren_core::vm::CWrenVm;
 use wren_core::ForeignMethodFn;
@@ -695,4 +695,20 @@ fn a_finalizer_can_not_use_the_vm() {
     assert_eq!(vm.get_slot_string(0).unwrap(), text);
     assert_eq!(vm.get_slot_count(), 1);
     SHARED_VM.set(None);
+}
+
+/// The garbage collector keeps the values in all slots.
+#[test]
+fn creating_values_frees_the_slots_that_it_needs() {
+    let mut vm = CWrenVm::new(|_| {});
+    let nested = || vec![vec!["a"]];
+    vm.set_slot_string(2, "text");
+    for _ in 0..3 {
+        vm.create(nested()).unwrap();
+        nested().to_slot(&vm, 1).unwrap();
+        assert!(vm.create([Err("no"), Ok(1)]).is_err());
+        assert_eq!(vm.get_slot_count(), 3);
+    }
+    assert_eq!(vm.get_slot_string(2).unwrap(), "text");
+    assert_eq!(Vec::<Vec<String>>::from_slot(&vm, 1).unwrap(), nested());
 }

@@ -307,6 +307,8 @@ extern "C" {
     pub fn shimHasCallingModule(vm: *mut WrenVM) -> bool;
 
     pub fn shimSlots(vm: *mut WrenVM) -> *const u64;
+    pub fn shimTruncateSlots(vm: *mut WrenVM, count: c_int);
+
     pub fn shimSlotValue(vm: *mut WrenVM, slot: c_int) -> u64;
     pub fn shimSetSlotValue(vm: *mut WrenVM, slot: c_int, value: u64);
     pub fn shimValueString(value: u64, length: *mut c_int) -> *const c_char;

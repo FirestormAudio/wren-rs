@@ -518,6 +518,11 @@ const uint64_t* shimSlots(WrenVM* vm)
     return vm->apiStack;
 }
 
+void shimTruncateSlots(WrenVM* vm, int count)
+{
+    if (count < wrenGetSlotCount(vm)) vm->fiber->stackTop = vm->apiStack + count;
+}
+
 uint64_t shimSlotValue(WrenVM* vm, int slot)
 {
     return vm->apiStack[slot];
