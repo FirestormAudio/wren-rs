@@ -147,25 +147,7 @@ impl Compiler<'_> {
                 self.compile_expr_ast(expr);
                 self.emit_at(Instruction::Pop, span);
             }
-            StmtKind::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                self.compile_expr_ast(condition);
-                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
-
-                self.compile_stmt_ast(then_branch);
-
-                if let Some(else_br) = else_branch {
-                    let else_jump = self.emit_jump(Instruction::Jump(0), span);
-                    self.patch_jump(if_jump, then_branch.span);
-                    self.compile_stmt_ast(else_br);
-                    self.patch_jump(else_jump, else_br.span);
-                } else {
-                    self.patch_jump(if_jump, then_branch.span);
-                }
-            }
+            StmtKind::If { .. } => self.compile_if_ast(stmt),
             StmtKind::While { condition, body } => {
                 self.start_loop();
 
@@ -236,6 +218,35 @@ impl Compiler<'_> {
             StmtKind::VarDecl(var) => {
                 self.compile_var_decl_ast(var);
             }
+        }
+    }
+
+    /// Compiles `else if` in a loop, as there can be many.
+    fn compile_if_ast(&mut self, mut stmt: &Stmt) {
+        let end = stmt.span;
+        let mut end_jumps = Vec::new();
+        while let StmtKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } = &stmt.kind
+        {
+            self.compile_expr_ast(condition);
+            let else_jump = self.emit_jump(Instruction::JumpIf(0), stmt.span);
+            self.compile_stmt_ast(then_branch);
+            if else_branch.is_some() {
+                end_jumps.push(self.emit_jump(Instruction::Jump(0), stmt.span));
+            }
+            self.patch_jump(else_jump, then_branch.span);
+
+            let Some(next) = else_branch else { break };
+            stmt = next;
+            if !matches!(stmt.kind, StmtKind::If { .. }) {
+                self.compile_stmt_ast(stmt);
+            }
+        }
+        for jump in end_jumps.into_iter().rev() {
+            self.patch_jump(jump, end);
         }
     }
 

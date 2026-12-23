@@ -607,3 +607,36 @@ fn many_static_fields_behave_the_same() {
         }
     }
 }
+
+/// Operators in a row nest in the syntax tree, but not in the code.
+#[test]
+fn long_chains_behave_the_same() {
+    let mut sources = vec![
+        format!("System.print(0{})", " + 1".repeat(20_000)),
+        format!("System.print(-1{})", ".abs".repeat(20_000)),
+        format!("System.print([1]{})", ".toList".repeat(5000)),
+        format!("System.print(0{}.foo)", " + 1".repeat(20_000)),
+    ];
+    for last in ["true", "false"] {
+        sources.push(format!("System.print({}{last})", "1 && ".repeat(5000)));
+        sources.push(format!("System.print({}{last})", "null || ".repeat(5000)));
+        sources.push(format!(
+            "System.print({}{last})",
+            "1 && null || ".repeat(3000)
+        ));
+    }
+    let mut branches = String::new();
+    for i in 0..3000 {
+        write!(branches, "if (x == {i}) System.print(\"{i}\") else ").unwrap();
+    }
+    for x in [0, 1, 2999, 3000] {
+        sources.push(format!("var x = {x}\n{branches}System.print(\"none\")"));
+    }
+    for run in [wren_core, wren_vm] {
+        for source in &sources {
+            if let Some(difference) = compare(run, source) {
+                panic!("{}", &difference[difference.find("\n==>").unwrap()..]);
+            }
+        }
+    }
+}

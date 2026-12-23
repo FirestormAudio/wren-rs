@@ -403,3 +403,49 @@ fn compile_time_is_proportional_to_the_length() {
         assert!(long < short * 80, "{name}: {short:?}, {long:?}");
     }
 }
+
+#[test]
+fn operators_in_a_row_are_not_nesting() {
+    const N: usize = 100_000;
+    let sources = [
+        format!("1{}", " + 1".repeat(N)),
+        format!("1{}", ".abs".repeat(N)),
+        format!("1{}", ".max(2)".repeat(N)),
+        format!("Fn{}", ".new { 1 }".repeat(50_000)),
+        format!("Num{}", "[1]".repeat(N)),
+        format!("1{}.x = 1", "[1].abs".repeat(N)),
+        format!("1{}[1] = 1", ".abs".repeat(N)),
+        format!("var a = 1{}", " == 1".repeat(N)),
+        // Longer ones jump too far.
+        format!("1{}", " && 1".repeat(10_000)),
+        format!("1{}", " || 1".repeat(10_000)),
+        format!("1{}", " && 1 || 1".repeat(5000)),
+        format!("if (1) 1{} else 1", " else if (1) 1".repeat(4000)),
+        format!("if (1) 1{}", " else if (1) 1".repeat(4000)),
+    ];
+    for source in sources {
+        let ctx = TestContext::new();
+        for name in ["Fn", "Num", "Object"] {
+            ctx.define_module_variable(name);
+        }
+        let errors = errors_in(&ctx, &source);
+        assert_eq!(errors, [], "{}", &source[..40]);
+    }
+}
+
+#[test]
+fn logical_operators_in_a_row_skip_all_the_rest() {
+    use Instruction::{And, Constant, Or, Pop};
+    let start = |source| {
+        let (mut code, _) = compile(&TestContext::new(), source);
+        code.truncate(code.iter().position(|it| *it == Pop).unwrap());
+        code
+    };
+    let one = Constant(0);
+    let and = [one, And(3), one, And(1), one];
+    assert_eq!(start("1 && 1 && 1"), and);
+    assert_eq!(start("1 && (1 && 1)"), and);
+    assert_eq!(start("(1 && 1) && 1"), [one, And(1), one, And(1), one]);
+    let mixed = [one, And(1), one, Or(5), one, And(1), one, Or(1), one];
+    assert_eq!(start("1 && 1 || 1 && 1 || 1"), mixed);
+}

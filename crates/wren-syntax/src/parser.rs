@@ -25,12 +25,38 @@ pub struct ParseResult {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// How complicated the source code may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// How deep code may nest. Anything deeper is an error.
+    pub nesting: usize,
+    /// Whether each operator, call and `else if` in a row counts as nesting too.
+    ///
+    /// They nest in the tree, and most code that uses the tree is recursive. See
+    /// [`Expr::left_operand`] for how to avoid that.
+    pub count_chains: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            nesting: 1000,
+            count_chains: true,
+        }
+    }
+}
+
 /// Parse Wren source code into an AST.
 ///
 /// Returns a [`ParseResult`] containing the module AST and any diagnostics.
 /// The AST is always returned, even if there are errors (for IDE use).
 pub fn parse(source: &str) -> ParseResult {
-    let mut parser = Parser::new(source);
+    parse_with_limits(source, Limits::default())
+}
+
+/// Like [`parse`], with other limits.
+pub fn parse_with_limits(source: &str, limits: Limits) -> ParseResult {
+    let mut parser = Parser::new(source, limits);
     let module = parser.parse_module();
     ParseResult {
         module,
@@ -40,7 +66,12 @@ pub fn parse(source: &str) -> ParseResult {
 
 /// Parse a single expression, with nothing after it.
 pub fn parse_expression(source: &str) -> Result<Expr, Vec<Diagnostic>> {
-    let mut parser = Parser::new(source);
+    parse_expression_with_limits(source, Limits::default())
+}
+
+/// Like [`parse_expression`], with other limits.
+pub fn parse_expression_with_limits(source: &str, limits: Limits) -> Result<Expr, Vec<Diagnostic>> {
+    let mut parser = Parser::new(source, limits);
     parser.ignore_newlines();
     let expr = parser.expression();
     // The parser stops at the first token that can't continue the expression.
@@ -137,7 +168,8 @@ struct Parser<'src> {
     panic_mode: bool,
     /// Whether we're currently inside a class body (for implicit this calls).
     in_class: bool,
-    /// Cost of the constructs around the current token. See [`MAX_DEPTH`].
+    limits: Limits,
+    /// Cost of the constructs around the current token. See [`Limits::nesting`].
     depth: usize,
     /// Highest `depth` reached so far within the current expression.
     deepest: usize,
@@ -145,13 +177,6 @@ struct Parser<'src> {
     gave_up: bool,
 }
 
-/// How deep the AST may get.
-///
-/// The parser, the compiler, every AST visitor and `Drop` all recurse over the
-/// tree, so its depth decides how much stack they need. Constructs count
-/// according to the stack they take per level. One unit is about 1.4 KB in an
-/// unoptimized build, so the deepest tree allowed fits a 2 MB thread stack.
-const MAX_DEPTH: usize = 1000;
 /// One more operator, call or subscript applied to an expression.
 const CHAIN_COST: usize = 1;
 const EXPRESSION_COST: usize = 2;
@@ -163,7 +188,7 @@ const BLOCK_ARGUMENT_COST: usize = 3;
 const CLASS_COST: usize = 7;
 
 impl<'src> Parser<'src> {
-    fn new(source: &'src str) -> Self {
+    fn new(source: &'src str, limits: Limits) -> Self {
         let mut lexer = Lexer::new(source);
         let first = lexer.scan_token();
         let dummy = Token::new(TokenType::Eof, String::new(), 0, Span::point(0));
@@ -175,6 +200,7 @@ impl<'src> Parser<'src> {
             had_error: false,
             panic_mode: false,
             in_class: false,
+            limits,
             depth: 0,
             deepest: 0,
             gave_up: false,
@@ -259,7 +285,7 @@ impl<'src> Parser<'src> {
     }
 
     fn check_depth(&mut self) -> bool {
-        if self.deepest <= MAX_DEPTH {
+        if self.deepest <= self.limits.nesting {
             return true;
         }
         // Skip the rest of the source, so that every caller unwinds.
@@ -540,25 +566,48 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn if_statement(&mut self, start: usize) -> Stmt {
-        if self.check(TokenType::Line) {
-            self.error("Expected '(' after 'if'");
-        }
-        self.consume(TokenType::LeftParen, "Expected '(' after 'if'");
-        let condition = self.expression();
-        self.consume(TokenType::RightParen, "Expected ')' after if condition");
-        let then_branch = Box::new(self.statement());
+    fn if_statement(&mut self, mut start: usize) -> Stmt {
+        let depth = self.depth;
+        let mut branches = Vec::new();
+        let mut else_branch = None;
+        loop {
+            if self.check(TokenType::Line) {
+                self.error("Expected '(' after 'if'");
+            }
+            self.consume(TokenType::LeftParen, "Expected '(' after 'if'");
+            let condition = self.expression();
+            self.consume(TokenType::RightParen, "Expected ')' after if condition");
+            branches.push((start, condition, Box::new(self.statement())));
 
-        let else_branch = if self.match_token(TokenType::Else) {
+            if !self.match_token(TokenType::Else) {
+                break;
+            }
             if self.check(TokenType::Line) {
                 self.error("Expected statement after 'else'");
             }
-            Some(Box::new(self.statement()))
-        } else {
-            None
-        };
+            start = self.current.span.start;
+            if !self.match_token(TokenType::If) {
+                else_branch = Some(self.statement().into());
+                break;
+            }
+            if self.limits.count_chains && !self.enter(STATEMENT_COST) {
+                break;
+            }
+        }
+        self.depth = depth;
 
         let end = self.previous.span.end;
+        let (start, condition, then_branch) = branches.remove(0);
+        for (start, condition, then_branch) in branches.into_iter().rev() {
+            else_branch = Some(Link::from(Stmt {
+                kind: StmtKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                },
+                span: Span::new(start, end),
+            }));
+        }
         Stmt {
             kind: StmtKind::If {
                 condition,
@@ -1400,9 +1449,11 @@ impl<'src> Parser<'src> {
 
         // Parse infix
         while precedence <= get_precedence(self.current.token_type) {
-            self.deepest += CHAIN_COST;
-            if !self.check_depth() {
-                break;
+            if self.limits.count_chains {
+                self.deepest += CHAIN_COST;
+                if !self.check_depth() {
+                    break;
+                }
             }
             self.advance();
             self.depth += OPERAND_COST;
@@ -1793,7 +1844,7 @@ impl<'src> Parser<'src> {
         let span = Span::new(left.span.start, right.span.end);
         Expr {
             kind: ExprKind::Binary {
-                left: Box::new(left),
+                left: left.into(),
                 op,
                 op_span,
                 right: Box::new(right),
@@ -1804,11 +1855,11 @@ impl<'src> Parser<'src> {
 
     fn logical_and_expr(&mut self, left: Expr) -> Expr {
         self.ignore_newlines();
-        let right = self.parse_precedence(Precedence::LogicalAnd);
+        let right = self.parse_precedence(Precedence::LogicalAnd.next());
         let span = Span::new(left.span.start, right.span.end);
         Expr {
             kind: ExprKind::LogicalAnd {
-                left: Box::new(left),
+                left: left.into(),
                 right: Box::new(right),
             },
             span,
@@ -1817,11 +1868,11 @@ impl<'src> Parser<'src> {
 
     fn logical_or_expr(&mut self, left: Expr) -> Expr {
         self.ignore_newlines();
-        let right = self.parse_precedence(Precedence::LogicalOr);
+        let right = self.parse_precedence(Precedence::LogicalOr.next());
         let span = Span::new(left.span.start, right.span.end);
         Expr {
             kind: ExprKind::LogicalOr {
-                left: Box::new(left),
+                left: left.into(),
                 right: Box::new(right),
             },
             span,
@@ -1834,7 +1885,7 @@ impl<'src> Parser<'src> {
         let span = Span::new(left.span.start, type_expr.span.end);
         Expr {
             kind: ExprKind::Is {
-                value: Box::new(left),
+                value: left.into(),
                 type_expr: Box::new(type_expr),
             },
             span,
@@ -1853,7 +1904,7 @@ impl<'src> Parser<'src> {
         let span = Span::new(condition.span.start, else_expr.span.end);
         Expr {
             kind: ExprKind::Conditional {
-                condition: Box::new(condition),
+                condition: condition.into(),
                 then_expr: Box::new(then_expr),
                 else_expr: Box::new(else_expr),
             },
@@ -1888,7 +1939,7 @@ impl<'src> Parser<'src> {
             let end = self.previous.span.end;
             let expr = Expr {
                 kind: ExprKind::DotCall {
-                    receiver: Box::new(receiver),
+                    receiver: receiver.into(),
                     method,
                     method_span,
                     args: Some(args),
@@ -1903,7 +1954,7 @@ impl<'src> Parser<'src> {
             let end = self.previous.span.end;
             let expr = Expr {
                 kind: ExprKind::DotCall {
-                    receiver: Box::new(receiver),
+                    receiver: receiver.into(),
                     method,
                     method_span,
                     args: None,
@@ -1919,7 +1970,7 @@ impl<'src> Parser<'src> {
             let end = value.span.end;
             Expr {
                 kind: ExprKind::SetterCall {
-                    receiver: Box::new(receiver),
+                    receiver: receiver.into(),
                     name: method,
                     name_span: method_span,
                     value: Box::new(value),
@@ -1931,7 +1982,7 @@ impl<'src> Parser<'src> {
             let end = method_span.end;
             let expr = Expr {
                 kind: ExprKind::DotCall {
-                    receiver: Box::new(receiver),
+                    receiver: receiver.into(),
                     method,
                     method_span,
                     args: None,
@@ -1950,7 +2001,7 @@ impl<'src> Parser<'src> {
         let end = self.previous.span.end;
         Expr {
             kind: ExprKind::Call {
-                callee: Box::new(callee),
+                callee: callee.into(),
                 args,
             },
             span: Span::new(start, end),
@@ -1985,7 +2036,7 @@ impl<'src> Parser<'src> {
             let end = value.span.end;
             let expr = Expr {
                 kind: ExprKind::SubscriptAssign {
-                    receiver: Box::new(receiver),
+                    receiver: receiver.into(),
                     args,
                     value: Box::new(value),
                 },
@@ -1997,7 +2048,7 @@ impl<'src> Parser<'src> {
             let end = self.previous.span.end;
             let expr = Expr {
                 kind: ExprKind::Subscript {
-                    receiver: Box::new(receiver),
+                    receiver: receiver.into(),
                     args,
                 },
                 span: Span::new(start, end),

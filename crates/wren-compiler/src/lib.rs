@@ -45,7 +45,7 @@ use core::cell::RefCell;
 
 use hashbrown::HashMap;
 use wren_syntax::ast::{Diagnostic, Severity};
-use wren_syntax::parser::{parse, parse_expression};
+use wren_syntax::parser::{parse_expression_with_limits, parse_with_limits, Limits};
 use wren_syntax::span::Span;
 
 use code::Code;
@@ -301,7 +301,7 @@ impl<'src> Compiler<'src> {
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> Result<CompiledUnit, CompileError> {
-        let parsed = parse(source);
+        let parsed = parse_with_limits(source, limits());
         // Warnings alone don't stop the compilation.
         if parsed
             .diagnostics
@@ -328,7 +328,8 @@ impl<'src> Compiler<'src> {
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> Result<CompiledUnit, CompileError> {
-        let expr = parse_expression(source).map_err(|d| compile_error(vm, source, d))?;
+        let expr = parse_expression_with_limits(source, limits())
+            .map_err(|d| compile_error(vm, source, d))?;
 
         let mut compiler = Compiler::new(vm, source);
         compiler.compile_expr_ast(&expr);
@@ -360,6 +361,14 @@ impl<'src> Compiler<'src> {
                 .into_function(String::from("(script)"), 0, Vec::new()),
             debug_classes: self.debug_classes,
         })
+    }
+}
+
+/// Generating code takes no stack for operators in a row.
+fn limits() -> Limits {
+    Limits {
+        count_chains: false,
+        ..Limits::default()
     }
 }
 

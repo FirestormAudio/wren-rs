@@ -15,6 +15,7 @@ use wren_syntax::span::Span;
 use crate::value::Value;
 use crate::Instruction;
 
+use super::code::Jump;
 use super::types::MethodSignature;
 use super::types::*;
 use super::Compiler;
@@ -22,7 +23,102 @@ use super::Compiler;
 impl Compiler<'_> {
     // ─── Expressions ──────────────────────────────────────────────────
 
+    /// Compiles left operands in a loop, as there can be many operators in a row.
     pub(crate) fn compile_expr_ast(&mut self, expr: &Expr) {
+        let mut operators = Vec::new();
+        let mut first = expr;
+        while let Some(left) = first.left_operand() {
+            operators.push(first);
+            first = left;
+        }
+        self.compile_first_operand(first);
+
+        let mut jumps = Vec::new();
+        while let Some(expr) = operators.pop() {
+            self.compile_operator(expr, operators.last().copied(), &mut jumps);
+        }
+    }
+
+    /// Compile an expression whose left operand is already on the stack.
+    ///
+    /// In `a && b && c`, both `a` and `b` can skip everything after them. `jumps`
+    /// are those, and `next` is the operator that the result is for.
+    fn compile_operator(&mut self, expr: &Expr, next: Option<&Expr>, jumps: &mut Vec<Jump>) {
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Binary { op, right, .. } => {
+                self.compile_expr_ast(right);
+                self.emit_call_ast(1, binary_op_method(*op), false, span);
+            }
+            ExprKind::LogicalAnd { right, .. } | ExprKind::LogicalOr { right, .. } => {
+                let is_and = matches!(expr.kind, ExprKind::LogicalAnd { .. });
+                let jump = if is_and {
+                    Instruction::And(0)
+                } else {
+                    Instruction::Or(0)
+                };
+                jumps.push(self.emit_jump(jump, span));
+                self.compile_expr_ast(right);
+                let continues = match next.map(|next| &next.kind) {
+                    Some(ExprKind::LogicalAnd { .. }) => is_and,
+                    Some(ExprKind::LogicalOr { .. }) => !is_and,
+                    _ => false,
+                };
+                if !continues {
+                    for jump in jumps.drain(..).rev() {
+                        self.patch_jump(jump, right.span);
+                    }
+                }
+            }
+            ExprKind::Is { type_expr, .. } => {
+                self.compile_expr_ast(type_expr);
+                self.emit_call_ast(1, "is", false, span);
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
+                self.compile_expr_ast(then_expr);
+                let else_jump = self.emit_jump(Instruction::Jump(0), span);
+                self.patch_jump(if_jump, then_expr.span);
+                self.compile_expr_ast(else_expr);
+                self.patch_jump(else_jump, else_expr.span);
+            }
+            ExprKind::DotCall {
+                receiver,
+                method,
+                args,
+                block_arg,
+                ..
+            } => {
+                let is_getter = args.is_none() && block_arg.is_none();
+                let arg_count = self.compile_arguments_ast(args, block_arg);
+                self.emit_call_ast(arg_count, method, is_getter, receiver.span);
+            }
+            ExprKind::Subscript { args, .. } => self.compile_subscript_ast(args),
+            ExprKind::SubscriptAssign { args, value, .. } => {
+                self.compile_subscript_assign_ast(args, value);
+            }
+            ExprKind::SetterCall { name, value, .. } => {
+                self.compile_expr_ast(value);
+                self.emit_call_ast(1, &format!("{name}="), false, span);
+            }
+            ExprKind::Call { args, .. } => {
+                // call() syntax — shouldn't normally appear from parser
+                for arg in args {
+                    self.compile_expr_ast(arg);
+                }
+                let sig = build_call_signature(args.len());
+                self.call_method(args.len(), &sig);
+            }
+            _ => unreachable!("no left operand"),
+        }
+    }
+
+    /// Compile an expression that has no left operand.
+    fn compile_first_operand(&mut self, expr: &Expr) {
         let span = expr.span;
 
         match &expr.kind {
@@ -85,76 +181,8 @@ impl Compiler<'_> {
                 };
                 self.emit_call_ast(0, method_name, true, span);
             }
-            ExprKind::Binary {
-                left, op, right, ..
-            } => {
-                self.compile_expr_ast(left);
-                self.compile_expr_ast(right);
-                self.emit_call_ast(1, binary_op_method(*op), false, span);
-            }
-            ExprKind::LogicalAnd { left, right } => {
-                self.compile_expr_ast(left);
-                let jump = self.emit_jump(Instruction::And(0), span);
-                self.compile_expr_ast(right);
-                self.patch_jump(jump, right.span);
-            }
-            ExprKind::LogicalOr { left, right } => {
-                self.compile_expr_ast(left);
-                let jump = self.emit_jump(Instruction::Or(0), span);
-                self.compile_expr_ast(right);
-                self.patch_jump(jump, right.span);
-            }
-            ExprKind::Is { value, type_expr } => {
-                self.compile_expr_ast(value);
-                self.compile_expr_ast(type_expr);
-                self.emit_call_ast(1, "is", false, span);
-            }
-            ExprKind::Conditional {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                self.compile_expr_ast(condition);
-                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
-                self.compile_expr_ast(then_expr);
-                let else_jump = self.emit_jump(Instruction::Jump(0), span);
-                self.patch_jump(if_jump, then_expr.span);
-                self.compile_expr_ast(else_expr);
-                self.patch_jump(else_jump, else_expr.span);
-            }
-            ExprKind::DotCall {
-                receiver,
-                method,
-                args,
-                block_arg,
-                ..
-            } => {
-                self.compile_dot_call_ast(receiver, method, args, block_arg);
-            }
-            ExprKind::Subscript { receiver, args } => {
-                self.compile_subscript_ast(receiver, args);
-            }
-            ExprKind::SubscriptAssign {
-                receiver,
-                args,
-                value,
-            } => {
-                self.compile_subscript_assign_ast(receiver, args, value);
-            }
             ExprKind::Assign { target, value, .. } => {
                 self.compile_assign_ast(target, value, span);
-            }
-            ExprKind::SetterCall {
-                receiver,
-                name,
-                value,
-                ..
-            } => {
-                // obj.prop = value
-                self.compile_expr_ast(receiver);
-                self.compile_expr_ast(value);
-                let setter_name = format!("{name}=");
-                self.emit_call_ast(1, &setter_name, false, span);
             }
             ExprKind::BlockArg(block) => {
                 self.compile_block_ast(block, span);
@@ -184,19 +212,7 @@ impl Compiler<'_> {
                 // Load this
                 let variable = self.resolve_nonmodule("this");
                 self.emit_variable_load(variable, span);
-                // Compile args
-                let mut arg_count: u8 = 0;
-                if let Some(arg_list) = args {
-                    for arg in arg_list {
-                        self.compile_expr_ast(arg);
-                        arg_count += 1;
-                    }
-                }
-                // Block arg
-                if let Some(block) = block_arg {
-                    self.compile_expr_ast(block);
-                    arg_count += 1;
-                }
+                let arg_count = self.compile_arguments_ast(args, block_arg);
                 self.emit_call_ast(arg_count, method, is_getter, span);
             }
             ExprKind::ImplicitThisSetter { name, value, .. } => {
@@ -223,15 +239,7 @@ impl Compiler<'_> {
                     }
                 }
             }
-            ExprKind::Call { callee, args } => {
-                // call() syntax — shouldn't normally appear from parser
-                self.compile_expr_ast(callee);
-                for arg in args {
-                    self.compile_expr_ast(arg);
-                }
-                let sig = build_call_signature(args.len());
-                self.call_method(args.len(), &sig);
-            }
+            _ => unreachable!("has a left operand"),
         }
     }
 
@@ -468,34 +476,21 @@ impl Compiler<'_> {
 
     // ─── Dot call / subscript ─────────────────────────────────────────
 
-    fn compile_dot_call_ast(
+    /// Compile the arguments of a call, and return how many there are.
+    fn compile_arguments_ast(
         &mut self,
-        receiver: &Expr,
-        method: &str,
         args: &Option<Vec<Expr>>,
         block_arg: &Option<Box<Expr>>,
-    ) {
-        self.compile_expr_ast(receiver);
-
-        let mut arg_count: u8 = 0;
-        if let Some(arg_list) = args {
-            for arg in arg_list {
-                self.compile_expr_ast(arg);
-                arg_count += 1;
-            }
+    ) -> u8 {
+        let mut count = 0;
+        for arg in args.iter().flatten().chain(block_arg.as_deref()) {
+            self.compile_expr_ast(arg);
+            count += 1;
         }
-        if let Some(block) = block_arg {
-            self.compile_expr_ast(block);
-            arg_count += 1;
-        }
-
-        let is_getter = args.is_none() && block_arg.is_none();
-        let span = receiver.span;
-        self.emit_call_ast(arg_count, method, is_getter, span);
+        count
     }
 
-    fn compile_subscript_ast(&mut self, receiver: &Expr, args: &[Expr]) {
-        self.compile_expr_ast(receiver);
+    fn compile_subscript_ast(&mut self, args: &[Expr]) {
         for arg in args {
             self.compile_expr_ast(arg);
         }
@@ -511,8 +506,7 @@ impl Compiler<'_> {
         self.call_method(args.len(), &sig);
     }
 
-    fn compile_subscript_assign_ast(&mut self, receiver: &Expr, args: &[Expr], value: &Expr) {
-        self.compile_expr_ast(receiver);
+    fn compile_subscript_assign_ast(&mut self, args: &[Expr], value: &Expr) {
         for arg in args {
             self.compile_expr_ast(arg);
         }
