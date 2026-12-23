@@ -1,67 +1,27 @@
 //! Cross-file import resolution.
-//!
-//! Resolves `import "module"` statements to actual `.wren` file paths
-//! by searching relative to the importing file and workspace roots.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tower_lsp::lsp_types::Url;
+use wren_syntax::modules;
 
-/// Resolve a Wren module name to a file path.
+/// The file that `import "name"` in `importing_file` refers to, if it exists.
 ///
-/// Wren modules are resolved by:
-/// 1. Relative to the importing file: `./module.wren`
-/// 2. Relative to workspace roots: `<root>/module.wren`
-///
-/// Returns `None` if the module cannot be found.
-pub fn resolve_module(
-    module_name: &str,
-    importing_file: &Url,
-    workspace_roots: &[Url],
-) -> Option<Url> {
-    let importing_path = importing_file.to_file_path().ok()?;
-    let importing_dir = importing_path.parent()?;
+/// Names that are not relative depend on which program is running, which is not
+/// known here. They are looked up next to the importing file, as if it were the
+/// program, and then in the workspace roots.
+pub fn resolve_module(name: &str, importing_file: &Url, workspace_roots: &[Url]) -> Option<Url> {
+    let importer = importing_file.to_file_path().ok()?;
+    let importer = modules::module_name(importer.to_str()?);
 
-    // Try relative to importing file
-    let candidate = importing_dir.join(format!("{module_name}.wren"));
-    if candidate.is_file() {
-        return Url::from_file_path(candidate).ok();
-    }
-
-    // Try with nested path (e.g., "foo/bar" -> "foo/bar.wren")
-    let nested = importing_dir.join(module_name).with_extension("wren");
-    if nested.is_file() {
-        return Url::from_file_path(nested).ok();
-    }
-
-    // Try relative to workspace roots
-    for root in workspace_roots {
-        if let Ok(root_path) = root.to_file_path() {
-            let candidate = root_path.join(format!("{module_name}.wren"));
-            if candidate.is_file() {
-                return Url::from_file_path(candidate).ok();
-            }
-            let nested = root_path.join(module_name).with_extension("wren");
-            if nested.is_file() {
-                return Url::from_file_path(nested).ok();
-            }
-        }
-    }
-
-    None
-}
-
-/// Find all `.wren` files under a directory (non-recursive for now).
-#[allow(dead_code)]
-pub fn find_wren_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "wren") && path.is_file() {
-                files.push(path);
-            }
-        }
-    }
-    files
+    let programs = workspace_roots.iter().filter_map(|root| {
+        let main = root.to_file_path().ok()?.join("main");
+        Some(modules::module_name(main.to_str()?))
+    });
+    std::iter::once(importer.clone())
+        .chain(programs)
+        .map(|program| modules::resolve_import(&program, &importer, name))
+        .map(|module| modules::module_file(&module))
+        .find(|file| Path::new(file).is_file())
+        .and_then(|file| Url::from_file_path(file).ok())
 }

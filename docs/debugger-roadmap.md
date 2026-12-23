@@ -52,8 +52,6 @@ Feature-off builds are byte-identical either way.
 These are consequences of the C VM's data model rather than unfinished work, and
 are unlikely to change:
 
-- **Modules are keyed by file stem**, so two `.wren` files with the same basename
-  in different directories are not distinguished by `setBreakpoints`.
 - **Function names carry no class prefix** (`Foo.bar` and `Bar.bar` both match a
   breakpoint on `bar`), and every anonymous closure is named `<block>`.
 - **Only the current fiber and its caller chain are enumerable** as DAP threads;

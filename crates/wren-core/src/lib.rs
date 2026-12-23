@@ -44,6 +44,9 @@ pub use foreign::{
 };
 pub use objects::{FinalizerFn, ForeignMethodFn};
 
+// Module names
+pub use wren_syntax::modules;
+
 // VM
 pub use vm::CWrenVm;
 

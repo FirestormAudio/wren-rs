@@ -319,3 +319,43 @@ fiber.call()
         .success()
         .stdout(predicate::str::contains("fiber ran"));
 }
+
+/// Two ways of importing the same file load it once, and the current directory
+/// does not matter.
+#[test]
+fn test_imports_do_not_depend_on_the_current_directory() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("app/lib")).unwrap();
+    fs::write(
+        dir.path().join("app/main.wren"),
+        "import \"lib/a\"\nimport \"./lib/../shared\"\nimport \"random\" for Random\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("app/lib/a.wren"), "import \"shared\"\n").unwrap();
+    fs::write(
+        dir.path().join("app/shared.wren"),
+        "System.print(\"shared\")",
+    )
+    .unwrap();
+    for (directory, script) in [(".", "app/main.wren"), ("app/lib", "../main.wren")] {
+        cargo_bin_cmd!("wren")
+            .current_dir(dir.path().join(directory))
+            .arg(script)
+            .assert()
+            .success()
+            .stdout("shared\n");
+    }
+}
+
+#[test]
+fn test_compile_error_in_import_is_shown() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("main.wren"), "import \"./broken\"").unwrap();
+    fs::write(dir.path().join("broken.wren"), "var = 1").unwrap();
+    cargo_bin_cmd!("wren")
+        .arg(dir.path().join("main.wren"))
+        .assert()
+        .code(70)
+        .stderr(predicate::str::contains("broken:1:"))
+        .stderr(predicate::str::contains("Could not compile module"));
+}

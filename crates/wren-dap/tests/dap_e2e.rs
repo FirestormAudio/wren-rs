@@ -1709,3 +1709,45 @@ fn compile_errors_are_reported_as_output() {
     server.join().unwrap();
     assert!(stderr.contains("line 2] Error: "), "{stderr:?}");
 }
+
+/// Files are told apart by their path, not just their name.
+#[test]
+fn breakpoint_only_stops_in_its_own_file() {
+    let to_server = Pipe::new();
+    let from_server = Pipe::new();
+    let (si, so) = (to_server.clone(), from_server.clone());
+    let server = std::thread::spawn(move || {
+        wren_dap::server::run(BufReader::new(si), so, wren_dap::server::ServerMode::Launch);
+    });
+    let mut client = to_server.clone();
+    let inner = fixture("same_name/lib/util.wren");
+    for message in [
+        serde_json::json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+        serde_json::json!({"seq":2,"type":"request","command":"setBreakpoints",
+            "arguments":{"source":{"path":inner},"breakpoints":[{"line":1}]}}),
+        serde_json::json!({"seq":3,"type":"request","command":"configurationDone"}),
+        serde_json::json!({"seq":4,"type":"request","command":"launch",
+            "arguments":{"program":fixture("same_name/main.wren")}}),
+    ] {
+        client.write_all(&frame(message)).unwrap();
+    }
+
+    let mut reader = BufReader::new(from_server.clone());
+    let mut stops = Vec::new();
+    while let Some(m) = wren_dap::codec::read_message(&mut reader).unwrap() {
+        if m["event"] == "stopped" {
+            client.write_all(&frame(serde_json::json!({"seq":10,"type":"request","command":"stackTrace","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["command"] == "stackTrace" && m["type"] == "response" {
+            let path = &m["body"]["stackFrames"][0]["source"]["path"];
+            stops.push(std::path::PathBuf::from(path.as_str().unwrap()));
+            client.write_all(&frame(serde_json::json!({"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}))).unwrap();
+        }
+        if m["event"] == "terminated" {
+            break;
+        }
+    }
+    to_server.close();
+    server.join().unwrap();
+    assert_eq!(stops, [std::path::PathBuf::from(inner)]);
+}

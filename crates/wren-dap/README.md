@@ -84,7 +84,4 @@ Status: experimental MVP. `launch` only (no `attach`). Multi-file programs via `
 - Data breakpoints are not yet supported.
 - **Multi-file support**: `import`ed modules run under the debugger. Breakpoints
   can be set in imported files, and `stackTrace` frames report the correct source
-  file (`source.path`). **Limitation**: modules are identified by file **stem**
-  (the filename without the `.wren` extension), so two files with the same
-  basename in different directories are not distinguished. Flat directory layouts
-  (all sources in one directory) are unaffected.
+  file (`source.path`).

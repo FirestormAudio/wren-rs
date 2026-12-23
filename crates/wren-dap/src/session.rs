@@ -4,6 +4,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use wren_core::modules;
 use wren_core::vm::{
     Breakpoints, CWrenVm, DebugSession, Detach, ExceptionFilters, FunctionBreakpoints, Pause,
 };
@@ -11,25 +12,19 @@ use wren_core::vm::{
 use crate::protocol::{error_response, event, response_with_seq, Seq};
 use crate::server::{write, Writer};
 
-/// Shared map from Wren module name to the absolute source path it loaded from.
-/// Filled on launch (main module) and on each import load; read by
-/// `setBreakpoints` (path→name) and `stackTrace` (name→path).
-#[derive(Clone, Default)]
-pub struct ModuleRegistry(Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>);
+/// The name of the module in the file at `path`. Programs and breakpoints both
+/// get theirs from here, so that they match.
+pub fn module_for(path: &str) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    modules::module_name(&absolute.to_string_lossy())
+}
 
-impl ModuleRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn record(&self, name: &str, path: &str) {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), path.to_string());
-    }
-    pub fn path_for(&self, name: &str) -> Option<String> {
-        self.0.lock().unwrap().get(name).cloned()
-    }
+/// The path of the file that contains `module`, unless it is not from a file.
+fn source_path(module: &str) -> Option<String> {
+    let path = std::path::PathBuf::from(modules::module_file(module));
+    // Collecting the components restores the separators of the platform.
+    let path: std::path::PathBuf = path.components().collect();
+    path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
 /// Commands the reader thread forwards to the driver.
@@ -59,7 +54,6 @@ pub struct DriverContext {
     pub breakpoints: Breakpoints,
     pub pause: Pause,
     pub exc_filters: ExceptionFilters,
-    pub registry: ModuleRegistry,
     pub detach: Detach,
     pub function_breakpoints: FunctionBreakpoints,
 }
@@ -73,7 +67,6 @@ pub fn spawn_driver(ctx: DriverContext) -> Sender<DriverCommand> {
         let DriverContext {
             writer,
             seq,
-            registry,
             detach,
             ..
         } = ctx.clone();
@@ -126,7 +119,7 @@ pub fn spawn_driver(ctx: DriverContext) -> Sender<DriverCommand> {
                     let stack_frames: Vec<Value> = frames
                         .iter()
                         .map(|f| {
-                            let source = match registry.path_for(&f.module) {
+                            let source = match source_path(&f.module) {
                                 Some(path) => {
                                     json!({ "name": format!("{}.wren", f.module), "path": path })
                                 }
@@ -269,27 +262,11 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
         breakpoints,
         pause,
         exc_filters,
-        registry,
         detach,
         function_breakpoints,
     } = ctx;
     let source = std::fs::read_to_string(program).unwrap_or_default();
-    let module = std::path::Path::new(program)
-        .file_stem()
-        .map_or_else(|| "main".to_string(), |s| s.to_string_lossy().into_owned());
-
-    // Record the main module's path so stackTrace can resolve it.
-    let prog_abs = std::fs::canonicalize(program).map_or_else(
-        |_| program.to_string(),
-        |p| p.to_string_lossy().into_owned(),
-    );
-    registry.record(&module, &prog_abs);
-
-    // Imports resolve relative to the program's directory.
-    let base_dir = std::path::Path::new(program).parent().map_or_else(
-        || std::path::PathBuf::from("."),
-        std::path::Path::to_path_buf,
-    );
+    let module = module_for(program);
 
     let (session, hook) = DebugSession::new_with_handles(
         breakpoints.clone(),
@@ -302,7 +279,6 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
     let out_writer = writer.clone();
     let out_seq = seq.clone();
     let (error_writer, error_seq) = (writer.clone(), seq.clone());
-    let reg = registry.clone();
     std::thread::spawn(move || {
         let write_fn = move |text: &str| {
             write(
@@ -317,38 +293,7 @@ fn launch(ctx: &DriverContext, program: &str) -> DebugSession {
                 ),
             );
         };
-        let resolve_dir = base_dir.clone();
-        let load_dir = base_dir.clone();
-        let load_reg = reg.clone();
-        let mut vm = CWrenVm::with_modules(
-            write_fn,
-            move |importer: &str, name: &str| {
-                // Mirror the CLI: ./ and ../ resolve relative to the importer dir;
-                // bare names pass through (loaded relative to the program dir).
-                if name.starts_with("./") || name.starts_with("../") {
-                    let importer_dir = std::path::Path::new(importer)
-                        .parent()
-                        .map_or_else(|| resolve_dir.clone(), std::path::Path::to_path_buf);
-                    Some(importer_dir.join(name).to_string_lossy().into_owned())
-                } else {
-                    Some(name.to_string())
-                }
-            },
-            move |name: &str| {
-                let path = load_dir.join(format!("{name}.wren"));
-                match std::fs::read_to_string(&path) {
-                    Ok(src) => {
-                        let abs = std::fs::canonicalize(&path).map_or_else(
-                            |_| path.to_string_lossy().into_owned(),
-                            |p| p.to_string_lossy().into_owned(),
-                        );
-                        load_reg.record(name, &abs);
-                        Some(src)
-                    }
-                    Err(_) => None,
-                }
-            },
-        );
+        let mut vm = CWrenVm::with_files(write_fn, &module);
         vm.attach_debugger(hook);
         // Runtime errors show up as stops, but nothing else reports these.
         if let Err(error) = vm.interpret(&module, &source) {

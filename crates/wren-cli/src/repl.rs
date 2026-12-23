@@ -16,7 +16,7 @@ use rustyline::history::FileHistory;
 use rustyline::{Config, Editor};
 
 use wren_core::vm::CWrenVm;
-use wren_core::WrenError;
+use wren_core::{modules, WrenError};
 
 use crate::diagnostics;
 
@@ -152,23 +152,12 @@ pub struct Repl {
 impl Repl {
     pub fn new() -> Self {
         // VM with stdout output and filesystem module loading.
-        let vm = CWrenVm::with_modules(
+        let vm = CWrenVm::with_files(
             |text| {
                 print!("{text}");
                 let _ = std::io::stdout().flush();
             },
-            |importer: &str, name: &str| {
-                if name.starts_with("./") || name.starts_with("../") {
-                    let base = Path::new(importer)
-                        .parent()
-                        .and_then(|p| p.to_str())
-                        .unwrap_or(".");
-                    Some(format!("{base}/{name}"))
-                } else {
-                    Some(name.to_string())
-                }
-            },
-            |module_name: &str| fs::read_to_string(format!("{module_name}.wren")).ok(),
+            "repl",
         );
 
         let config = Config::builder()
@@ -254,8 +243,8 @@ impl Repl {
     fn load_file(&mut self, filename: &str) {
         match fs::read_to_string(filename) {
             Ok(source) => {
-                let module = filename.strip_suffix(".wren").unwrap_or(filename);
-                match self.vm.interpret(module, &source) {
+                let module = modules::module_name(filename);
+                match self.vm.interpret(&module, &source) {
                     Ok(()) => eprintln!("Loaded {filename}."),
                     Err(e) => self.print_error(e),
                 }
