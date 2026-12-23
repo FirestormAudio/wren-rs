@@ -336,6 +336,43 @@ fn a_class_definition_can_run_with_different_superclasses() {
 }
 
 #[test]
+fn a_superclass_can_be_garbage_before_the_next_one_is_defined() {
+    let source = "
+        var small = Fn.new {
+          class Small {
+            construct new() { _a = 1 }
+          }
+          return Small
+        }
+        var large = Fn.new {
+          class Large {
+            construct new() {
+              _a = 1
+              _b = 2
+            }
+            b { _b }
+          }
+          return Large
+        }
+        var derive = Fn.new {|base|
+          class Derived is base {
+            construct new() { _c = 3 }
+            c { [_c] }
+          }
+          return Derived.new()
+        }
+        for (i in 1..3) {
+          System.print(derive.call(small.call()).c)
+          var object = derive.call(large.call())
+          System.print([object.b, object.c])
+        }";
+    assert_eq!(
+        run(source),
+        "[3] [null, [3]] [3] [null, [3]] [3] [null, [3]]"
+    );
+}
+
+#[test]
 fn a_class_inside_of_a_method_has_its_own_superclass() {
     let source = "
         class Base {

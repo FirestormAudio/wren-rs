@@ -307,6 +307,8 @@ impl Vm {
 
     fn patch(&mut self, function: FunctionId, superclass: Id<Class>) {
         let first_field = self.heap.class(superclass).num_fields;
+        // As constants are never freed, no other class can get the same ID.
+        let constant = self.program.constant(superclass.into());
         let function = &mut self.functions[function.0 as usize];
         function.superclass = Some(superclass);
         let before = core::mem::replace(&mut function.first_field, first_field);
@@ -320,7 +322,6 @@ impl Vm {
                 op::SUPER | op::CALL_FAR => {
                     let next = self.program.code[ip + 1];
                     if next.d() != NO_CONSTANT {
-                        let constant = self.program.constant(superclass.into());
                         self.program.code[ip + 1] = next.with_d(constant);
                     }
                 }
