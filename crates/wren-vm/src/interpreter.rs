@@ -5,6 +5,7 @@ use core::mem::take;
 
 use crate::bytecode::{op, Word, NO_CONSTANT, UNSUPPORTED};
 use crate::error::{Error, RuntimeError};
+use crate::fibers::{Fiber, Invoked};
 use crate::heap::{Class, Closure, Instance, List, Method, Range, Upvalue};
 use crate::loader::WINDOW;
 use crate::symbols::operator;
@@ -41,6 +42,9 @@ impl Vm {
 
     /// Compile and run source code in a module, which is created if it does not
     /// exist yet.
+    ///
+    /// This also ends successfully if the script suspends its last fiber. A later
+    /// script can resume it.
     pub fn interpret(&mut self, module: &str, source: &str) -> Result<(), Error> {
         let function = self.load(Some(module), source).map_err(Error::Compile)?;
         self.call(function).map_err(Error::Runtime)
@@ -52,8 +56,7 @@ impl Vm {
             function,
             ..Closure::default()
         });
-        let result = run(self, closure);
-        result.map(|_| ()).map_err(|Raised| self.take_error())
+        run(self, closure).map_err(|Raised| self.take_error())
     }
 
     /// The error that stopped the interpreter. Leaves the VM ready to run again.
@@ -62,11 +65,9 @@ impl Vm {
             message: self.error_text(),
             trace: self.stack_trace(),
         };
-        // Closures can outlive the variables they refer to.
         let stack = take(&mut self.stack);
-        self.close_upvalues(&stack, 0);
+        self.leave(&stack);
         self.stack = stack;
-        self.frames.clear();
         self.error = Value::NULL;
         error
     }
@@ -226,27 +227,65 @@ fn remainder(a: Value, b: Value) -> Option<Value> {
     (a != 0 && b != 0).then(|| Value::number((a % b) as f64))
 }
 
-/// Run a closure, which must not expect arguments. If it raises an error,
-/// [`Vm::frames`] are left as they were at that time.
-fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
+/// Run a closure in a new fiber. It must not expect arguments. If there is an error
+/// that no fiber catches, [`Vm::frames`] are left as they were at that time.
+fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<(), Raised> {
+    let fiber = vm.heap.new_fiber(Fiber {
+        invoked: Invoked::Root,
+        ..Fiber::new(closure)
+    });
+    let mut stack = take(&mut vm.stack);
+    let mut next = vm.resume(&mut stack, fiber, Value::NULL);
+    vm.stack = stack;
+    while let Err(Raised) = execute(vm, next) {
+        let mut stack = take(&mut vm.stack);
+        let caller = vm.unwind(&mut stack);
+        vm.stack = stack;
+        next = caller.ok_or(Raised)?;
+    }
+    Ok(())
+}
+
+/// Run the code from `start` on, until a fiber fails or none is left to run.
+fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
     // Being local variables lets the compiler keep them in registers.
     let mut code = take(&mut vm.program.code);
     let mut stack = take(&mut vm.stack);
-    let mut closure = closure;
-    let function = vm.heap.closure(closure).function;
-    let mut ip = vm.functions[function.0 as usize].start as usize;
-    let mut base = 0u32;
-    if stack.len() < WINDOW {
-        stack.resize(WINDOW, Value::NULL);
-    }
+    let mut closure = start.closure;
+    let mut ip = start.ip as usize;
+    let mut base = start.base;
     let mut frame = window(&mut stack, base);
-    frame[0] = closure.into();
 
     let result = 'run: loop {
         /// Stop because of the error in `vm.error`.
         macro_rules! fail {
             () => {
                 break 'run Err(Raised)
+            };
+        }
+        /// Continue in another fiber, or in the same one if it failed.
+        macro_rules! switch {
+            ($next:expr) => {{
+                let Some(next) = $next else {
+                    break 'run Ok(());
+                };
+                closure = next.closure;
+                ip = next.ip as usize;
+                base = next.base;
+                if vm.error != Value::NULL {
+                    fail!();
+                }
+                frame = window(&mut stack, base);
+                continue 'run;
+            }};
+        }
+        macro_rules! here {
+            () => {
+                Frame {
+                    closure,
+                    ip: ip as u32,
+                    base,
+                }
             };
         }
         macro_rules! raise {
@@ -371,7 +410,10 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                         let upvalue = vm.heap.closure(closure).upvalues[b];
                         let value = match *vm.heap.upvalue(upvalue) {
                             Upvalue::Closed(value) => value,
-                            Upvalue::Open(slot) => {
+                            Upvalue::Open { fiber, slot } if fiber != vm.fiber => {
+                                *vm.suspended_variable(fiber, slot)
+                            }
+                            Upvalue::Open { slot, .. } => {
                                 let value = stack[slot as usize];
                                 frame = window(&mut stack, base);
                                 value
@@ -383,10 +425,15 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                     op::SET_UPVALUE => {
                         let value = frame[a];
                         let upvalue = vm.heap.closure(closure).upvalues[b];
-                        match vm.heap.upvalue_mut(upvalue) {
-                            Upvalue::Closed(closed) => *closed = value,
-                            Upvalue::Open(slot) => {
-                                stack[*slot as usize] = value;
+                        match *vm.heap.upvalue(upvalue) {
+                            Upvalue::Closed(_) => {
+                                *vm.heap.upvalue_mut(upvalue) = Upvalue::Closed(value);
+                            }
+                            Upvalue::Open { fiber, slot } if fiber != vm.fiber => {
+                                *vm.suspended_variable(fiber, slot) = value;
+                            }
+                            Upvalue::Open { slot, .. } => {
+                                stack[slot as usize] = value;
                                 frame = window(&mut stack, base);
                             }
                         }
@@ -604,6 +651,13 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                                 };
                                 break 'enter (closure, start, position);
                             }
+                            Method::Switch(action) => {
+                                if vm.heap.should_collect() {
+                                    collect!();
+                                }
+                                let values = [values[0], values[1]];
+                                switch!(vm.switch(&mut stack, here!(), at + 1, action, values));
+                            }
                             Method::GetField(field) => {
                                 let Some(result) = vm.get_field(values[0], field) else {
                                     fail!();
@@ -633,7 +687,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                             frame = window(&mut stack, base);
                         }
                         let Some(caller) = vm.frames.pop() else {
-                            break 'run Ok(value);
+                            switch!(vm.finish(&mut stack, here!(), value));
                         };
                         frame[0] = value;
                         closure = caller.closure;
@@ -714,6 +768,18 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                     };
                     (closure, start, base + u32::from(at))
                 }
+                Method::Switch(action) => {
+                    let argument = if args == 0 {
+                        Value::NULL
+                    } else {
+                        frame[usize::from(at.wrapping_add(1))]
+                    };
+                    if vm.heap.should_collect() {
+                        collect!();
+                    }
+                    let (top, values) = (base as usize + usize::from(at) + 1, [receiver, argument]);
+                    switch!(vm.switch(&mut stack, here!(), top, action, values));
+                }
                 Method::GetField(field) => {
                     let Some(result) = vm.get_field(receiver, field) else {
                         fail!();
@@ -743,11 +809,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
         if vm.frames.len() >= vm.config.max_call_depth {
             raise!("Stack overflow.");
         }
-        vm.frames.push(Frame {
-            closure,
-            ip: ip as u32,
-            base,
-        });
+        vm.frames.push(here!());
         closure = callee;
         ip = start as usize;
         base = callee_base;
@@ -771,6 +833,6 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
 
 #[cold]
 #[inline(never)]
-fn grow(stack: &mut Vec<Value>, size: usize) {
+pub(crate) fn grow(stack: &mut Vec<Value>, size: usize) {
     stack.resize(size.max(stack.len() * 2), Value::NULL);
 }

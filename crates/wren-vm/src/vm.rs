@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::builtins;
+use crate::fibers::Fiber;
 use crate::heap::{Class, Heap, Instance, Limits, Method, Upvalue};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
@@ -113,6 +114,10 @@ pub struct Vm {
     /// The functions that are waiting for the one that runs.
     pub(crate) frames: Vec<Frame>,
     pub(crate) open_upvalues: OpenUpvalues,
+    /// The one that runs. Its stack, frames and open upvalues are those above.
+    pub(crate) fiber: Id<Fiber>,
+    /// A stack that is not in use. What it contains has no meaning.
+    pub(crate) spare_stack: Vec<Value>,
     /// The error that a script raised, or `null`.
     pub(crate) error: Value,
 }
@@ -180,6 +185,7 @@ impl Vm {
         heap.class_mut(object_metaclass).metaclass = Some(class);
         heap.class_mut(class).metaclass = Some(class);
 
+        let fiber = heap.new_fiber(Fiber::default());
         let mut vm = Self {
             config,
             heap,
@@ -205,6 +211,8 @@ impl Vm {
             stack: Vec::new(),
             frames: Vec::new(),
             open_upvalues: Vec::new(),
+            fiber,
+            spare_stack: Vec::new(),
             error: Value::NULL,
         };
         // A subclass copies the methods, so the superclass needs them first.
