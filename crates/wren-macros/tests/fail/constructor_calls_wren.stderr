@@ -1,0 +1,5 @@
+error: a constructor can't call Wren; use `&Vm`
+  --> tests/fail/constructor_calls_wren.rs:10:14
+   |
+10 |     fn a(vm: &mut Vm) -> Self {
+   |              ^

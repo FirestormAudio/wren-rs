@@ -1,7 +1,8 @@
 //! # wren-macros — Proc macros for ergonomic Wren FFI
 //!
 //! These macros expose Rust types to Wren as foreign classes. Use them through
-//! the `wren` crate, or together with `wren-core`.
+//! the `wren` crate, or together with `wren-core`. The code that they generate is
+//! safe, and only uses the items in `__private` of that crate.
 //!
 //! | Macro | Purpose |
 //! |---|---|
@@ -28,9 +29,9 @@
 //! ```
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as Tokens;
+use proc_macro2::{Group, Ident, Span, TokenStream as Tokens, TokenTree};
 use proc_macro_crate::{crate_name, FoundCrate};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned, ToTokens};
 use syn::spanned::Spanned;
 use syn::{
     parse_macro_input, Attribute, Data, DeriveInput, Error, FnArg, ImplItem, ImplItemFn, ItemImpl,
@@ -55,9 +56,12 @@ pub fn wren(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   Defaults to the name of the struct.
 /// - `#[wren_class(module = "module")]` on the struct: the module that declares
 ///   the class. Defaults to `"main"`.
+/// - `#[wren_class(no_constructor)]` on the struct: scripts can't create objects.
+///   Foreign methods can return them, and Rust can pass them to calls.
 /// - `#[wren_allocate]` on the struct: do not implement the `WrenForeign` trait,
 ///   so that you can.
-/// - `#[wren(getter)]` on a field: make the field readable from Wren.
+/// - `#[wren(getter)]` on a field: make the field readable from Wren. This copies
+///   it with `Clone`.
 ///
 /// # Example
 ///
@@ -98,6 +102,18 @@ pub fn derive_wren_foreign(input: TokenStream) -> TokenStream {
 ///
 /// If a method returns an `Err`, the fiber that called it is aborted.
 ///
+/// # Parameters and results
+///
+/// Parameters can be numbers, `bool`, `String`, `&str`, `&[u8]`, `Option`, `Vec`,
+/// tuples, `List`, `Map`, `Handle`, `Function`, references to foreign objects,
+/// foreign objects that implement `Clone`, and other types that implement
+/// `FromWren`. Results are types that implement `IntoWren`, and can borrow from
+/// the receiver and from parameters that are references.
+///
+/// It is an error in Wren if an argument has another type, or is a number that
+/// the parameter's type can't hold. The same goes for using an object that is
+/// borrowed already, such as `a.swap(a)` for `fn swap(&mut self, other: &mut Self)`.
+///
 /// # Example
 ///
 /// ```ignore
@@ -131,27 +147,26 @@ pub fn wren_methods(_attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// The path of the crate that the generated code uses, which is either `wren`
-/// or `wren-core` depending on what the calling crate depends on.
+/// The items for generated code of the crate that the calling crate depends on.
 fn runtime() -> Result<Tokens> {
-    for name in ["wren", "wren-core"] {
+    for name in ["wren", "wren-core", "wren-vm"] {
         let ident = match crate_name(name) {
             Ok(FoundCrate::Itself) => format_ident!("{}", name.replace('-', "_")),
             Ok(FoundCrate::Name(name)) => format_ident!("{name}"),
             Err(_) => continue,
         };
-        return Ok(quote!(::#ident));
+        return Ok(quote!(::#ident::__private));
     }
     Err(Error::new(
-        proc_macro2::Span::call_site(),
-        "the Wren macros need `wren` or `wren-core` as a dependency",
+        Span::call_site(),
+        "the Wren macros need `wren`, `wren-core` or `wren-vm` as a dependency",
     ))
 }
 
 // ── derive(WrenForeign) ────────────────────────────────────────────────
 
 fn expand_derive(input: &DeriveInput) -> Result<Tokens> {
-    let krate = runtime()?;
+    let wren = runtime()?;
     let name = &input.ident;
 
     let Data::Struct(data) = &input.data else {
@@ -163,6 +178,7 @@ fn expand_derive(input: &DeriveInput) -> Result<Tokens> {
 
     let mut class_name = name.to_string();
     let mut module_name = String::from("main");
+    let mut no_constructor = false;
     for attr in &input.attrs {
         if attr.path().is_ident("wren_class") {
             attr.parse_nested_meta(|meta| {
@@ -170,8 +186,11 @@ fn expand_derive(input: &DeriveInput) -> Result<Tokens> {
                     &mut class_name
                 } else if meta.path.is_ident("module") {
                     &mut module_name
+                } else if meta.path.is_ident("no_constructor") {
+                    no_constructor = true;
+                    return Ok(());
                 } else {
-                    return Err(meta.error("expected `name` or `module`"));
+                    return Err(meta.error("expected `name`, `module` or `no_constructor`"));
                 };
                 *target = meta.value()?.parse::<LitStr>()?.value();
                 Ok(())
@@ -179,42 +198,7 @@ fn expand_derive(input: &DeriveInput) -> Result<Tokens> {
         }
     }
 
-    let custom = input
-        .attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("wren_allocate"));
-    let foreign_impl = (!custom).then(|| {
-        quote! {
-            impl #krate::foreign::WrenForeign for #name {
-                fn allocate(
-                    vm: &dyn #krate::foreign::WrenSlotApi,
-                ) -> #krate::error::WrenResult<Self> {
-                    // `#[wren_methods]` defines inherent items with these names
-                    // if there is a constructor, and those take precedence.
-                    #[allow(unused_imports)]
-                    use #krate::foreign::DefaultConstructor as _;
-                    Self::__wren_construct(vm)
-                }
-
-                fn class_name() -> &'static str {
-                    #class_name
-                }
-
-                fn module_name() -> &'static str {
-                    #module_name
-                }
-
-                fn constructor_signature() -> &'static str {
-                    #[allow(unused_imports)]
-                    use #krate::foreign::DefaultConstructor as _;
-                    Self::__WREN_CONSTRUCTOR
-                }
-            }
-        }
-    });
-
     let mut getters = Vec::new();
-    let mut getter_names = Vec::new();
     for field in &data.fields {
         let Some(options) = Options::parse(&field.attrs)? else {
             continue;
@@ -227,69 +211,76 @@ fn expand_derive(input: &DeriveInput) -> Result<Tokens> {
         }
         let wren_name = options.name.unwrap_or_else(|| ident.to_string());
         getters.push(quote! {
-            method_registry.register(
-                <Self as #krate::foreign::WrenForeign>::module_name(),
-                <Self as #krate::foreign::WrenForeign>::class_name(),
-                false,
-                #wren_name,
-                #krate::ForeignMethodFn::Plain(|vm| {
-                    let this = #krate::foreign::foreign_ptr::<#name>(vm, 0)?;
-                    // SAFETY: the pointer was type-checked and the receiver is alive.
-                    let this = unsafe { &*this };
-                    #krate::foreign::ToSlot::to_slot(&this.#ident, vm, 0)?;
-                    Ok(())
-                }),
-            );
+            class.bind_method(false, #wren_name, #wren_name, |call| {
+                let value = ::core::clone::Clone::clone(
+                    &call.arg::<#wren::Ref<'_, Self>>(0)?.#ident,
+                );
+                call.returns(value)
+            });
         });
-        getter_names.push(wren_name);
     }
 
-    Ok(quote! {
-        #foreign_impl
+    let custom = input
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("wren_allocate"));
+    let host_creates = custom || no_constructor;
+    let default_items = if host_creates {
+        quote!(NoConstructor)
+    } else {
+        quote!(DefaultConstructor)
+    };
+    let default_items = quote! {
+        #[allow(unused_imports)]
+        use #wren::#default_items as _;
+    };
+    let check = no_constructor.then(|| {
+        let message = format!("`{name}` has a constructor, but is `no_constructor`");
+        quote! {
+            const _: () = ::core::assert!(
+                <#name as #wren::Bind>::CONSTRUCTOR.is_empty(),
+                #message
+            );
+        }
+    });
+    let custom = custom.then(|| quote!(, wren_allocate));
 
-        impl #name {
-            /// Register the class and its field getters. The `register` function
-            /// from `#[wren_methods]` does this as well.
-            pub fn __register_base(
-                class_registry: &mut #krate::foreign::ForeignClassRegistry,
-                method_registry: &mut #krate::foreign::ForeignMethodRegistry,
-            ) {
-                class_registry.register_type::<Self>(
-                    <Self as #krate::foreign::WrenForeign>::module_name(),
-                    <Self as #krate::foreign::WrenForeign>::class_name(),
-                );
-                #(#getters)*
+    Ok(quote! {
+        impl #wren::Bind for #name {
+            const MODULE: &'static str = #module_name;
+            const NAME: &'static str = #class_name;
+            const CONSTRUCTOR: &'static str = {
+                #default_items
+                Self::__WREN_CONSTRUCTOR
+            };
+
+            fn construct(call: &#wren::Call<'_>) -> #wren::WrenResult<Self> {
+                #default_items
+                Self::__wren_construct(call)
             }
 
-            /// The Wren declaration of the class with its field getters. The
-            /// `to_wren` function from `#[wren_methods]` includes the methods.
-            pub fn __wren_declaration_base() -> ::std::string::String {
-                let mut code = ::std::format!(
-                    "foreign class {} {{\n    construct {} {{}}\n",
-                    <Self as #krate::foreign::WrenForeign>::class_name(),
-                    <Self as #krate::foreign::WrenForeign>::constructor_signature(),
-                );
-                #(
-                    code.push_str("    foreign ");
-                    code.push_str(#getter_names);
-                    code.push_str("\n");
-                )*
-                code.push_str("}");
-                code
+            fn bind(class: &mut #wren::Class<'_>) {
+                #(#getters)*
+                #[allow(unused_imports)]
+                use #wren::NoMethods as _;
+                Self::__wren_methods(class);
             }
         }
+
+        #check
+
+        #wren::foreign_class!(#name #custom);
     })
 }
 
 // ── #[wren_methods] ────────────────────────────────────────────────────
 
 fn expand_methods(item: &ItemImpl) -> Result<Tokens> {
-    let krate = runtime()?;
+    let wren = runtime()?;
     let self_ty = &item.self_ty;
 
     let mut constructor = None;
-    let mut registrations = Vec::new();
-    let mut declarations = Vec::new();
+    let mut methods = Vec::new();
     for impl_item in &item.items {
         let ImplItem::Fn(method) = impl_item else {
             continue;
@@ -305,10 +296,9 @@ fn expand_methods(item: &ItemImpl) -> Result<Tokens> {
                     "a foreign class can only have one constructor",
                 ));
             }
-            constructor = Some(binding.construct(&krate));
+            constructor = Some(binding.construct(&wren));
         } else {
-            registrations.push(binding.register(&krate, self_ty));
-            declarations.push(binding.declaration());
+            methods.push(binding.bind(&wren));
         }
     }
 
@@ -318,29 +308,13 @@ fn expand_methods(item: &ItemImpl) -> Result<Tokens> {
         impl #self_ty {
             #constructor
 
-            /// Add this class and its methods to the registries.
-            pub fn register(
-                class_registry: &mut #krate::foreign::ForeignClassRegistry,
-                method_registry: &mut #krate::foreign::ForeignMethodRegistry,
-            ) {
-                Self::__register_base(class_registry, method_registry);
-                #(#registrations)*
-            }
-
-            /// The declaration of this class in Wren.
-            pub fn to_wren() -> ::std::string::String {
-                let mut code = Self::__wren_declaration_base();
-                // Continue before the closing brace.
-                code.pop();
-                #(
-                    code.push_str("    foreign ");
-                    code.push_str(#declarations);
-                    code.push_str("\n");
-                )*
-                code.push_str("}");
-                code
+            #[doc(hidden)]
+            pub fn __wren_methods(class: &mut #wren::Class<'_>) {
+                #(#methods)*
             }
         }
+
+        #wren::foreign_methods!(#self_ty);
     })
 }
 
@@ -406,8 +380,74 @@ struct Binding<'a> {
     method: &'a ImplItemFn,
     kind: Kind,
     name: String,
-    /// The parameters after the receiver.
+    /// The parameters that Wren sees.
     params: Vec<(String, &'a Type)>,
+    /// All parameters after the receiver.
+    all: Vec<&'a Type>,
+}
+
+/// Whether a parameter is the VM, and if so, whether it is mutable.
+fn vm_parameter(ty: &Type) -> Option<bool> {
+    let Type::Reference(reference) = ty else {
+        return None;
+    };
+    let Type::Path(path) = &*reference.elem else {
+        return None;
+    };
+    (path.path.segments.last()?.ident == "Vm").then_some(reference.mutability.is_some())
+}
+
+/// The same tokens, but errors point to `span`.
+fn at(tokens: &Tokens, span: Span) -> Tokens {
+    let tokens = tokens.clone().into_iter();
+    tokens
+        .map(|mut token| {
+            token.set_span(span);
+            token
+        })
+        .collect()
+}
+
+/// Whether the type is `str`.
+fn is_str(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path) if path.path.is_ident("str"))
+}
+
+/// The type with `'_` for each lifetime, as those of the method have no name in
+/// the generated code.
+fn without_lifetimes(ty: &Type) -> Tokens {
+    fn replace(tokens: Tokens) -> Tokens {
+        let mut after_quote = false;
+        tokens
+            .into_iter()
+            .map(|token| {
+                let is_name = std::mem::replace(
+                    &mut after_quote,
+                    matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '\''),
+                );
+                match token {
+                    TokenTree::Ident(name) if is_name => Ident::new("_", name.span()).into(),
+                    TokenTree::Group(group) => {
+                        Group::new(group.delimiter(), replace(group.stream())).into()
+                    }
+                    token => token,
+                }
+            })
+            .collect()
+    }
+    replace(ty.to_token_stream())
+}
+
+/// Whether a result of this type can borrow from the receiver or an argument.
+fn borrows(ty: &Type) -> bool {
+    fn any(tokens: Tokens) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Punct(punct) => matches!(punct.as_char(), '&' | '\''),
+            TokenTree::Group(group) => any(group.stream()),
+            TokenTree::Ident(_) | TokenTree::Literal(_) => false,
+        })
+    }
+    any(ty.to_token_stream())
 }
 
 impl<'a> Binding<'a> {
@@ -429,13 +469,24 @@ impl<'a> Binding<'a> {
             ));
         }
 
-        let params: Vec<_> = sig
-            .inputs
-            .iter()
-            .filter_map(|arg| match arg {
+        let typed = || {
+            sig.inputs.iter().filter_map(|arg| match arg {
                 FnArg::Receiver(_) => None,
                 FnArg::Typed(param) => Some(param),
             })
+        };
+        let all: Vec<_> = typed().map(|param| &*param.ty).collect();
+        if let (Kind::Constructor, Some(vm)) = (
+            kind,
+            all.iter().find(|param| vm_parameter(param) == Some(true)),
+        ) {
+            return Err(Error::new(
+                vm.span(),
+                "a constructor can't call Wren; use `&Vm`",
+            ));
+        }
+        let params: Vec<_> = typed()
+            .filter(|param| vm_parameter(&param.ty).is_none())
             .enumerate()
             .map(|(index, param)| {
                 let name = match &*param.pat {
@@ -460,6 +511,7 @@ impl<'a> Binding<'a> {
             kind,
             name: options.name.unwrap_or_else(|| sig.ident.to_string()),
             params,
+            all,
         })
     }
 
@@ -482,88 +534,176 @@ impl<'a> Binding<'a> {
         format!("{prefix}{}", self.with_params(&names.join(", ")))
     }
 
-    /// Code that reads the arguments, and the names it gives them.
-    fn arguments(&self, krate: &Tokens) -> (Tokens, Vec<proc_macro2::Ident>) {
-        let names: Vec<_> = (0..self.params.len())
-            .map(|index| format_ident!("arg{index}"))
-            .collect();
-        let types = self.params.iter().map(|(_, ty)| ty);
-        // Slot 0 is the receiver.
-        let slots = 1..=self.params.len();
-        let code = quote! {
-            #(let #names = <#types as #krate::foreign::FromSlot>::from_slot(vm, #slots)?;)*
-        };
-        (code, names)
+    /// Code that reads the arguments, and what to pass to the method.
+    ///
+    /// With `independent`, no argument borrows from `call`.
+    fn arguments(&self, wren: &Tokens, independent: bool) -> (Tokens, Vec<Tokens>) {
+        let (mut read, mut pass) = (Tokens::new(), Vec::new());
+        let mut index = 0usize;
+        for ty in &self.all {
+            if let Some(mutable) = vm_parameter(ty) {
+                pass.push(if mutable {
+                    quote!(call.vm())
+                } else {
+                    let wren = at(wren, ty.span());
+                    quote_spanned!(ty.span()=> #wren::vm_argument!(call))
+                });
+                continue;
+            }
+            index += 1;
+            let name = format_ident!("arg{index}");
+            let (code, value) = match ty {
+                Type::Reference(reference) => {
+                    let mutable = reference.mutability.is_some();
+                    let referent = without_lifetimes(&reference.elem);
+                    match &*reference.elem {
+                        elem if is_str(elem) && independent => (
+                            quote!(let #name = call.arg::<#wren::String>(#index)?;),
+                            quote!(&*#name),
+                        ),
+                        Type::Slice(_) if independent => {
+                            (quote!(let #name = call.bytes(#index)?;), quote!(&*#name))
+                        }
+                        Type::Slice(_) => (
+                            quote!(let #name = call.arg::<&#referent>(#index)?;),
+                            quote!(#name),
+                        ),
+                        elem if is_str(elem) => (
+                            quote!(let #name = call.arg::<&#referent>(#index)?;),
+                            quote!(#name),
+                        ),
+                        _ => {
+                            let (read, borrow) =
+                                object(wren, &name, &referent, index, mutable, independent);
+                            (
+                                quote!(#read #borrow),
+                                if mutable {
+                                    quote!(&mut *#name)
+                                } else {
+                                    quote!(&*#name)
+                                },
+                            )
+                        }
+                    }
+                }
+                _ => {
+                    let ty = without_lifetimes(ty);
+                    (quote!(let #name = call.arg::<#ty>(#index)?;), quote!(#name))
+                }
+            };
+            read.extend(code);
+            pass.push(value);
+        }
+        (read, pass)
     }
 
-    /// A `?` if the method returns a `Result`, which can only be told by name.
-    fn question_mark(&self) -> Option<Tokens> {
-        let ReturnType::Type(_, ty) = &self.method.sig.output else {
-            return None;
-        };
-        let Type::Path(path) = &**ty else {
-            return None;
-        };
-        let name = path.path.segments.last()?.ident.to_string();
-        name.ends_with("Result").then(|| quote!(?))
-    }
-
-    /// The items that override `DefaultConstructor`.
-    fn construct(&self, krate: &Tokens) -> Tokens {
+    /// The items that `Bind` prefers over those for a class without constructor.
+    fn construct(&self, wren: &Tokens) -> Tokens {
         let method = &self.method.sig.ident;
         let declaration = self.declaration();
-        let (read, args) = self.arguments(krate);
-        let question_mark = self.question_mark();
+        let (read, args) = self.arguments(wren, false);
         quote! {
             #[doc(hidden)]
             const __WREN_CONSTRUCTOR: &'static str = #declaration;
 
             #[doc(hidden)]
-            fn __wren_construct(
-                vm: &dyn #krate::foreign::WrenSlotApi,
-            ) -> #krate::error::WrenResult<Self> {
+            fn __wren_construct(call: &#wren::Call<'_>) -> #wren::WrenResult<Self> {
                 #read
-                let value = Self::#method(#(#args),*) #question_mark;
-                Ok(value)
+                #wren::Constructed::<Self>::constructed(Self::#method(#(#args),*))
             }
         }
     }
 
-    /// Code that adds the method to `method_registry`.
-    fn register(&self, krate: &Tokens, self_ty: &Type) -> Tokens {
+    /// Code that adds the method to `class`.
+    fn bind(&self, wren: &Tokens) -> Tokens {
         let method = &self.method.sig.ident;
         let is_static = self.is_static();
         let signature = self.with_params(&vec!["_"; self.params.len()].join(","));
-        let (read, args) = self.arguments(krate);
+        let declaration = self.with_params(
+            &self
+                .params
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let mutable_vm = self.all.iter().find(|ty| vm_parameter(ty) == Some(true));
+        let result_borrows = matches!(
+            &self.method.sig.output,
+            ReturnType::Type(_, ty) if borrows(ty)
+        );
+        let independent = mutable_vm.is_some() || result_borrows;
+
+        // The receiver is last, so that `a.add(a)` can copy the argument first.
+        let (mut read, args) = self.arguments(wren, independent);
         let call = if is_static {
-            quote!(<#self_ty>::#method(#(#args),*))
+            quote!(Self::#method(#(#args),*))
         } else {
-            quote! {{
-                let this = #krate::foreign::foreign_ptr::<#self_ty>(vm, 0)?;
-                // SAFETY: the pointer was type-checked and the receiver is alive.
-                // Arguments are copies, so nothing else refers to the value.
-                let this = unsafe { &mut *this };
-                this.#method(#(#args),*)
-            }}
+            let mutable = self.method.sig.receiver().is_some_and(|receiver| {
+                matches!(&*receiver.ty, Type::Reference(this) if this.mutability.is_some())
+            });
+            let this = format_ident!("this");
+            let (get, borrow) = object(wren, &this, &quote!(Self), 0, mutable, independent);
+            read.extend(quote!(#get #borrow));
+            if mutable {
+                quote!({ let this: &mut Self = &mut this; this.#method(#(#args),*) })
+            } else {
+                quote!({ let this: &Self = &this; this.#method(#(#args),*) })
+            }
         };
-        let question_mark = self.question_mark();
-        let body = if matches!(self.method.sig.output, ReturnType::Default) {
-            quote!(#call;)
+        let returns = if matches!(self.method.sig.output, ReturnType::Default) {
+            quote!({
+                let () = result;
+                call.returns_this()
+            })
         } else {
-            quote!(#krate::foreign::ToSlot::to_slot(&#call #question_mark, vm, 0)?;)
+            quote!(call.returns(result))
         };
-        quote! {
-            method_registry.register(
-                <Self as #krate::foreign::WrenForeign>::module_name(),
-                <Self as #krate::foreign::WrenForeign>::class_name(),
-                #is_static,
-                #signature,
-                #krate::ForeignMethodFn::Plain(|vm| {
-                    #read
-                    #body
-                    Ok(())
-                }),
-            );
+        let body = if independent {
+            quote!({ #read let result = #call; #returns })
+        } else {
+            quote!({ let result = { #read #call }; #returns })
+        };
+        match mutable_vm {
+            Some(vm) => {
+                let wren = at(wren, vm.span());
+                quote_spanned! {vm.span()=>
+                    #wren::vm_method!(class, #is_static, #signature, #declaration, |mut call| #body);
+                }
+            }
+            None => quote! {
+                class.bind_method(#is_static, #signature, #declaration, |call| #body);
+            },
         }
+    }
+}
+
+/// Code that gets the object with the number `index`, and that borrows it, both
+/// as `name`.
+fn object(
+    wren: &Tokens,
+    name: &Ident,
+    ty: &Tokens,
+    index: usize,
+    mutable: bool,
+    independent: bool,
+) -> (Tokens, Tokens) {
+    match (independent, mutable) {
+        (false, false) => (
+            Tokens::new(),
+            quote!(let #name = call.arg::<#wren::Ref<'_, #ty>>(#index)?;),
+        ),
+        (false, true) => (
+            Tokens::new(),
+            quote!(let mut #name = call.arg::<#wren::RefMut<'_, #ty>>(#index)?;),
+        ),
+        (true, false) => (
+            quote!(let #name = call.shared::<#ty>(#index)?;),
+            quote!(let #name = #name.borrow()?;),
+        ),
+        (true, true) => (
+            quote!(let #name = call.shared::<#ty>(#index)?;),
+            quote!(let mut #name = #name.borrow_mut()?;),
+        ),
     }
 }

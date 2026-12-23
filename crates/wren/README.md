@@ -106,6 +106,29 @@ fn main() {
 }
 ```
 
+### Calling Wren
+
+```rust
+use wren::prelude::*;
+
+fn main() -> Result<(), Error> {
+    let mut vm = WrenVm::new(|text| print!("{text}"));
+    vm.interpret("main", "var area = Fn.new {|width, height| width * height }")?;
+
+    let area: Function = vm.variable("main", "area")?.to()?;
+    let size: f64 = area.call(&mut vm, (3, 4.5))?.to()?;
+    assert_eq!(size, 13.5);
+
+    let list = vm.create(vec!["a", "b"])?;
+    let text: String = list.invoke(&mut vm, "join(_)", (", ",))?.to()?;
+    assert_eq!(text, "a, b");
+    Ok(())
+}
+```
+
+A foreign method can keep a `Function` or any other value as a `Handle`, to use it
+after the method returned. The C VM can't be called while one runs.
+
 ## Limits
 
 Scripts can only reach what you register or let them import. They are not limited

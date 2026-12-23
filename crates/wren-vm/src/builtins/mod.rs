@@ -3,6 +3,7 @@
 pub(crate) mod fiber;
 pub(crate) mod function;
 pub(crate) mod list;
+pub(crate) mod map;
 pub(crate) mod num;
 pub(crate) mod object;
 pub(crate) mod range;
@@ -21,14 +22,15 @@ pub(crate) fn install(vm: &mut Vm) {
     fiber::install(vm);
     function::install(vm);
     list::install(vm);
+    map::install(vm);
     num::install(vm);
     range::install(vm);
     string::install(vm);
     system::install(vm);
 }
 
-/// The object a method was called on. Methods are only found through the class of
-/// the receiver, so it always has the right type.
+/// The object a method was called on. The receiver always has the right type,
+/// because the classes with these methods can't be inherited from.
 #[inline(always)]
 pub(crate) fn receiver<T: Object>(this: Value) -> Id<T> {
     this.as_object()

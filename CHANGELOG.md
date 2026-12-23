@@ -17,6 +17,13 @@ Embedding:
 - `make_call_handle` returns null for more than 16 parameters, and `call` only accepts handles made by it
 - `WrenForeign` requires `'static`, and has no `finalize` and `size_of`. Implement `Drop` instead
 - `FinalizerFn` is a C function pointer, and only needed for objects made without `new_foreign`
+- Methods from `#[wren_methods]` take and return `FromWren` and `IntoWren` types. Implement these instead of `FromSlot` and `ToSlot`, which now are for the slot API only
+- Using a foreign object that a running method borrows mutably is an error in Wren
+- Fields with `#[wren(getter)]` have to implement `Clone`
+- The messages of errors in foreign methods have no `Foreign error: ` in front, and say which argument is wrong: `Argument 1 must be a number.`
+- `ForeignMethodFn` has the variant `Typed`, for the methods from the macros
+- Other references to a VM panic while `WrenSlotApi::call` runs, as they could change the arguments of foreign methods
+- `wren::Value` is a value of a script. The constants of the compiler are `wren::compiler::Value`
 - `#[wren_class(name = "...", module = "...")]` is an option of `#[derive(WrenForeign)]` instead of a macro
 - `CWrenVm::interpret_bytecode` is gone, because it was a safe function that ran arbitrary bytecode
 - The raw bindings moved to the crate `wren-vm-sys`. `wren_core::vm::ffi` still refers to them
@@ -41,9 +48,16 @@ Compiler and tools:
 - Lists, maps, `has_module` and `has_variable` in the slot API
 - `CWrenVm::with_files`, which loads imported modules from files, and `wren_syntax::modules`, which defines what an import refers to
 - `#[wren(constructor)]`, and foreign methods that return a `Result`
+- `#[wren_class(no_constructor)]`, for objects that only Rust creates
+- Foreign methods can have parameters of all number types, `&str`, `&[u8]`, `Vec`, tuples, `List`, `Map`, `Handle`, `Function`, and references to foreign objects, which are not copied. A number that does not fit, such as 300 for a `u8` or 1.5 for an integer, is an error in Wren
+- `Handle` and `Function` release themselves, and are errors with another VM. `Function::call`, `Handle::invoke`, `CWrenVm::variable` and `CWrenVm::create` use Wren code from safe Rust
 - Rename, references, definitions and the call hierarchy work across files in the language server, for all files in the workspace
 - Any number of foreign methods and finalizers. There was a limit of 256 and 64 per thread
 - `wren-reference`, which runs programs with this and with upstream's compiler and compares the results
+
+### Changed
+
+- Calls of foreign methods from the macros are about ten times as fast
 
 ### Fixed
 
@@ -51,6 +65,7 @@ Compiler and tools:
 - More than 65536 variables in a module are a compile error. They used to be mixed up
 - Compiling took time quadratic in the number of variables, methods and calls
 - Crashes and memory corruption:
+  - numbers from Rust that are NaN, if their other bits looked like an object
   - foreign methods that got arguments of an unexpected type, or an object of another class
   - closures nested seven or more levels deep
   - modules that import many variables, and `break` in some loops, which used more stack than was reserved

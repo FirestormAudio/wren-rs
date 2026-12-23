@@ -10,10 +10,13 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::Any;
+use core::cell::Cell;
+use core::ffi::c_char;
 use core::marker::PhantomData;
 
 use crate::value::{Id, Kind, Value};
-use crate::vm::{FunctionId, Primitive, Stats};
+use crate::vm::{ForeignMethod, FunctionId, Primitive, Stats};
 
 /// Marker type for instances, which are stored as plain words.
 pub(crate) enum Instance {}
@@ -21,11 +24,52 @@ pub(crate) enum Instance {}
 #[derive(Default)]
 pub(crate) struct Str {
     pub(crate) bytes: Box<[u8]>,
+    /// The hash of the bytes, or 0 if it was not needed yet.
+    hash: Cell<u32>,
+}
+
+impl Str {
+    pub(crate) fn new(bytes: Box<[u8]>) -> Self {
+        let hash = Cell::new(0);
+        Self { bytes, hash }
+    }
+
+    #[inline]
+    pub(crate) fn hash(&self) -> u32 {
+        if self.hash.get() == 0 {
+            self.hash.set(hash_bytes(&self.bytes));
+        }
+        self.hash.get()
+    }
+}
+
+/// FNV-1a like upstream, because scripts can see the order of maps, which depends
+/// on it. Upstream treats bytes as `char`, whose sign depends on the platform.
+fn hash_bytes(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(2_166_136_261, |hash, &byte| {
+        (hash ^ byte as c_char as u32).wrapping_mul(16_777_619)
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct List {
     pub(crate) items: Vec<Value>,
+}
+
+/// A hash table. See the methods of `Map` for how it is used.
+#[derive(Default)]
+pub(crate) struct Map {
+    /// Either none, or a power of two.
+    pub(crate) entries: Vec<Entry>,
+    /// How many keys there are.
+    pub(crate) count: usize,
+}
+
+/// The key is [`Value::UNDEFINED`] if there is none.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Entry {
+    pub(crate) key: Value,
+    pub(crate) value: Value,
 }
 
 #[derive(Default)]
@@ -70,6 +114,22 @@ pub(crate) enum Method {
     SetField(u8),
 }
 
+/// An object of a foreign class.
+pub(crate) struct Foreign {
+    /// Only `None` in free slots.
+    pub(crate) class: Option<Id<Class>>,
+    pub(crate) data: Box<dyn Any>,
+}
+
+impl Default for Foreign {
+    fn default() -> Self {
+        Self {
+            class: None,
+            data: Box::new(()),
+        }
+    }
+}
+
 pub(crate) struct Class {
     /// A string.
     pub(crate) name: Value,
@@ -81,6 +141,8 @@ pub(crate) struct Class {
     /// Indexed by symbol. Includes the inherited ones.
     pub(crate) methods: Vec<Method>,
     pub(crate) attributes: Value,
+    /// For a foreign class, what creates its objects.
+    pub(crate) allocate: Option<ForeignMethod>,
 }
 
 impl Default for Class {
@@ -92,6 +154,7 @@ impl Default for Class {
             num_fields: 0,
             methods: Vec::new(),
             attributes: Value::NULL,
+            allocate: None,
         }
     }
 }
@@ -113,6 +176,11 @@ impl Extra for List {
         self.items.capacity() * size_of::<Value>()
     }
 }
+impl Extra for Map {
+    fn extra(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry>()
+    }
+}
 impl Extra for Range {}
 impl Extra for Closure {
     fn extra(&self) -> usize {
@@ -120,6 +188,11 @@ impl Extra for Closure {
     }
 }
 impl Extra for Upvalue {}
+impl Extra for Foreign {
+    fn extra(&self) -> usize {
+        size_of_val(&*self.data)
+    }
+}
 impl Extra for Class {
     fn extra(&self) -> usize {
         self.methods.capacity() * size_of::<Method>()
@@ -542,10 +615,12 @@ pub(crate) struct Heap {
     instances: Instances,
     strings: Arena<Str>,
     lists: Arena<List>,
+    maps: Arena<Map>,
     ranges: Arena<Range>,
     closures: Arena<Closure>,
     upvalues: Arena<Upvalue>,
     classes: Arena<Class>,
+    foreigns: Arena<Foreign>,
     /// Marked objects whose references are not marked yet.
     gray: Vec<Value>,
     /// Bytes in use by objects.
@@ -593,10 +668,12 @@ impl Heap {
             instances: Instances::new(),
             strings: Arena::new(),
             lists: Arena::new(),
+            maps: Arena::new(),
             ranges: Arena::new(),
             closures: Arena::new(),
             upvalues: Arena::new(),
             classes: Arena::new(),
+            foreigns: Arena::new(),
             gray: Vec::new(),
             size: 0,
             peak: 0,
@@ -612,18 +689,17 @@ impl Heap {
     objects! {
         strings: Str, new_str, str, str_mut;
         lists: List, new_list, list, list_mut;
+        maps: Map, new_map, map, map_mut;
         ranges: Range, new_range, range, range_mut;
         closures: Closure, new_closure, closure, closure_mut;
         upvalues: Upvalue, new_upvalue, upvalue, upvalue_mut;
         classes: Class, new_class, class, class_mut;
+        foreigns: Foreign, new_foreign, foreign, foreign_mut;
     }
 
     /// A string value with these bytes, which don't have to be valid UTF-8.
     pub(crate) fn string(&mut self, bytes: &[u8]) -> Value {
-        self.new_str(Str {
-            bytes: bytes.into(),
-        })
-        .into()
+        self.new_str(Str::new(bytes.into())).into()
     }
 
     /// The fields are `null`.
@@ -712,10 +788,12 @@ impl Heap {
         let freed = self.instances.sweep()
             + self.strings.sweep()
             + self.lists.sweep()
+            + self.maps.sweep()
             + self.ranges.sweep()
             + self.closures.sweep()
             + self.upvalues.sweep()
-            + self.classes.sweep();
+            + self.classes.sweep()
+            + self.foreigns.sweep();
         self.size = self.size.saturating_sub(freed);
         let growth = (self.size / 100).saturating_mul(self.limits.growth);
         self.threshold = self
@@ -751,7 +829,9 @@ impl Heap {
             Kind::Class => mark!(classes),
             Kind::String => mark!(strings),
             Kind::Range => mark!(ranges),
-            Kind::Map | Kind::Fiber => false,
+            Kind::Foreign => mark!(foreigns),
+            Kind::Map => mark!(maps),
+            Kind::Fiber => false,
         };
         // Strings and ranges refer to nothing.
         if new && !matches!(kind, Kind::String | Kind::Range) {
@@ -786,6 +866,13 @@ impl Heap {
                 self.mark(item);
             }
             self.list_mut(id).items = items;
+        } else if let Some(id) = value.as_object::<Map>() {
+            let entries = core::mem::take(&mut self.map_mut(id).entries);
+            for entry in &entries {
+                self.mark(entry.key);
+                self.mark(entry.value);
+            }
+            self.map_mut(id).entries = entries;
         } else if let Some(id) = value.as_object::<Closure>() {
             let upvalues = core::mem::take(&mut self.closure_mut(id).upvalues);
             for &upvalue in &upvalues {
@@ -805,6 +892,10 @@ impl Heap {
                 }
             }
             *self.class_mut(id) = class;
+        } else if let Some(id) = value.as_object::<Foreign>() {
+            if let Some(class) = self.foreign(id).class {
+                self.mark(class.into());
+            }
         }
     }
 }
@@ -856,6 +947,33 @@ mod tests {
         assert_eq!(value, Value::NULL);
         heap.collect(|_| ());
         assert_eq!(heap.size(), 0);
+    }
+
+    #[test]
+    fn foreign_objects_are_dropped_and_keep_their_class() {
+        use alloc::rc::Rc;
+
+        let mut heap = heap();
+        let size = heap.size();
+        let name = heap.string(b"Foreign");
+        let class = heap.new_class(Class {
+            name,
+            ..Class::default()
+        });
+        let data = Rc::new(());
+        let [kept, _] = [(); 2].map(|()| {
+            heap.new_foreign(Foreign {
+                class: Some(class),
+                data: Box::new((data.clone(), [0u8; 1000])),
+            })
+        });
+        assert!(heap.size() > size + 2000);
+        heap.collect(|heap| heap.mark(kept.into()));
+        assert_eq!(Rc::strong_count(&data), 2);
+        assert_eq!(heap.str(name.as_object().unwrap()).bytes[..], *b"Foreign");
+        assert_eq!(heap.class(class).name, name);
+        heap.collect(|_| ());
+        assert_eq!((Rc::strong_count(&data), heap.size()), (1, 0));
     }
 
     #[test]

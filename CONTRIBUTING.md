@@ -42,9 +42,9 @@ cargo test -p wren-core --features debug
 cargo test -p wren-reference
 
 # Check the C code. The first enables its assertions, the second needs nightly.
-CFLAGS=-DDEBUG cargo test -p wren-core --features debug --tests
+CFLAGS=-DDEBUG cargo test -p wren-core -p wren --features wren-core/debug --tests
 RUSTFLAGS=-Zsanitizer=address CFLAGS="-fsanitize=address -fno-omit-frame-pointer" \
-    cargo +nightly test -p wren-core --features debug --tests --target x86_64-unknown-linux-gnu
+    cargo +nightly test -p wren-core -p wren --features wren-core/debug --tests --target x86_64-unknown-linux-gnu
 ```
 
 ### Formatting & Linting

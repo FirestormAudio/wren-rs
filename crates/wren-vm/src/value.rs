@@ -3,7 +3,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::heap::{Class, Closure, Instance, List, Range, Str};
+use crate::heap::{Class, Closure, Foreign, Instance, List, Map, Range, Str};
 
 /// A Wren value in 8 bytes.
 ///
@@ -35,6 +35,7 @@ pub(crate) enum Kind {
     Class,
     Map,
     Fiber,
+    Foreign,
 }
 
 impl Value {
@@ -112,7 +113,8 @@ impl Value {
             4 => Kind::Closure,
             5 => Kind::Class,
             6 => Kind::Map,
-            _ => Kind::Fiber,
+            7 => Kind::Fiber,
+            _ => Kind::Foreign,
         })
     }
 
@@ -175,6 +177,9 @@ impl Object for Str {
 impl Object for List {
     const KIND: Kind = Kind::List;
 }
+impl Object for Map {
+    const KIND: Kind = Kind::Map;
+}
 impl Object for Range {
     const KIND: Kind = Kind::Range;
 }
@@ -183,6 +188,9 @@ impl Object for Closure {
 }
 impl Object for Class {
     const KIND: Kind = Kind::Class;
+}
+impl Object for Foreign {
+    const KIND: Kind = Kind::Foreign;
 }
 
 /// Refers to an object of type `T` in the heap.

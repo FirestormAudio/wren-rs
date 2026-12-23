@@ -1,0 +1,12 @@
+error[E0521]: borrowed data escapes outside of method
+  --> tests/fail/keeps_argument.rs:11:9
+   |
+10 |     fn a(&self, name: &str) {
+   |                 ----  - let's call the lifetime of this reference `'1`
+   |                 |
+   |                 `name` is a reference that is only valid in the method body
+11 |         std::thread::spawn(move || println!("{name}"));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |         |
+   |         `name` escapes the method body here
+   |         argument requires that `'1` must outlive `'static`

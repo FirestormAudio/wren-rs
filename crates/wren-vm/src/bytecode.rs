@@ -204,7 +204,8 @@ pub(crate) mod op {
         METHOD_CLOSURE
         /// Close the upvalues from slot `d` on.
         CLOSE_UPVALUES
-        /// `a = a new class` with name `a`, superclass `a + 1`, and `b` fields.
+        /// `a = a new class` with name `a`, superclass `a + 1`, and `b` fields. It is
+        /// a foreign class if `c` is 1.
         CLASS
         /// Add method `a` with symbol `d` to class `a + 1`, or to its metaclass
         /// if `b` is 1.
@@ -213,13 +214,18 @@ pub(crate) mod op {
         ATTRIBUTES
         /// Replace the class in slot 0 with a new instance of it.
         CONSTRUCT
-        /// Raise the error [`super::UNSUPPORTED`]`[d]`.
-        FAIL
+        /// Like `CONSTRUCT` for a foreign class. The constructor has `b` arguments.
+        CONSTRUCT_FOREIGN
+        /// Call foreign method number `d` with the receiver in slot 0 and `b`
+        /// arguments after it. The result replaces the receiver.
+        FOREIGN
+
+        /// Import the module whose name is in slot `d`, which may be outside of the
+        /// window. The slots from there on can be overwritten.
+        IMPORT
+        /// `a = the variable named constants[d]` of the module that was imported last.
+        IMPORT_VARIABLE
+        /// The module with index `d` is now the one that was imported last.
+        END_MODULE
     }
 }
-
-/// Errors for what the VM can't do.
-pub(crate) const UNSUPPORTED: [&str; 2] = [
-    "Imports are not supported yet.",
-    "Foreign classes are not supported yet.",
-];
