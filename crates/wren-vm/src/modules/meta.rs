@@ -1,7 +1,7 @@
 //! The module `meta`, which compiles code at run time.
 
 use crate::heap::{Closure, List};
-use crate::loader::LoadError;
+use crate::loader::{LoadError, Module};
 use crate::modules::BuiltIn;
 use crate::value::Value;
 use crate::vm::{Raised, Vm};
@@ -54,10 +54,15 @@ fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
 
 /// The names of the variables of a module, or `null` if it is not loaded.
 fn module_variables(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
-    if vm.bytes(args[1]).is_none() {
+    let Some(name) = vm.bytes(args[1]) else {
         return vm.raise("Module name must be a string.");
-    }
-    let Some(module) = vm.program.find_module(Some(&vm.text(args[1]))) else {
+    };
+    let mut modules = vm.program.modules.iter();
+    let is_module = |module: &Module| {
+        let module = module.name.as_deref();
+        module.is_some_and(|module| is_text(name, module))
+    };
+    let Some(module) = modules.position(is_module) else {
         return Ok(Value::NULL);
     };
     let names = vm.program.modules[module].variable_names();
@@ -66,4 +71,42 @@ fn module_variables(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         items.push(vm.heap.try_string(name.as_bytes())?);
     }
     Ok(vm.heap.try_new_list(List { items })?.into())
+}
+
+/// Whether a string is this text for the user, like [`Vm::text`].
+fn is_text(string: &[u8], text: &str) -> bool {
+    let mut rest = Some(text);
+    for chunk in string.utf8_chunks() {
+        rest = rest.and_then(|rest| rest.strip_prefix(chunk.valid()));
+        if !chunk.invalid().is_empty() {
+            rest = rest.and_then(|rest| rest.strip_prefix(char::REPLACEMENT_CHARACTER));
+        }
+    }
+    rest == Some("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_are_compared_with_text_like_they_are_shown() {
+        let strings: [&[u8]; 8] = [
+            b"",
+            b"a",
+            b"ab",
+            b"a\xffb",
+            b"\xe2\x82",
+            b"\xe2\x82a",
+            b"\xff\xff",
+            "\u{fffd}".as_bytes(),
+        ];
+        for string in strings {
+            for other in strings {
+                let text = alloc::string::String::from_utf8_lossy(other);
+                let shown = alloc::string::String::from_utf8_lossy(string);
+                assert_eq!(is_text(string, &text), shown == text);
+            }
+        }
+    }
 }
