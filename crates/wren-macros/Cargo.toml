@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Procedural macros for embedding Wren foreign classes and methods in Rust"
 readme = "README.md"
 
@@ -20,7 +22,8 @@ proc-macro-crate = "3"
 
 [dev-dependencies]
 trybuild = "1.0"
-wren-core = { workspace = true }
+# Without a version, because `wren-core` needs this crate to be published first.
+wren-core = { path = "../wren-core" }
 
 [lints]
 workspace = true

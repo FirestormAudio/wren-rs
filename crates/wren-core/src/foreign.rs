@@ -149,6 +149,40 @@ fn c_slot(slot: usize) -> c_int {
     slot as c_int
 }
 
+const OPERATORS: [&str; 21] = [
+    "+", "-", "*", "/", "%", "..", "...", "<<", ">>", "&", "|", "^", "<", "<=", ">", ">=", "==",
+    "!=", "!", "~", "is",
+];
+
+/// Whether a script can call a method with this signature. The VM has others for
+/// its own use, such as `<allocate>`.
+fn is_signature(signature: &str) -> bool {
+    let is_name = |text: &str| {
+        !text.starts_with(|first: char| first.is_ascii_digit())
+            && !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+    };
+    let is_list = |text: &str| text.split(',').all(|parameter| parameter == "_");
+
+    let without_setter = signature.strip_suffix("=(_)").unwrap_or(signature);
+    if let Some(list) = without_setter.strip_prefix('[') {
+        return list.strip_suffix(']').is_some_and(is_list);
+    }
+    let (name, list) = signature.split_at(signature.find('(').unwrap_or(signature.len()));
+    let has_valid_list = match list {
+        "" | "()" => true,
+        _ => {
+            let list = list
+                .strip_prefix('(')
+                .and_then(|list| list.strip_suffix(')'));
+            list.is_some_and(is_list)
+        }
+    };
+    is_name(without_setter) || has_valid_list && (is_name(name) || OPERATORS.contains(&name))
+}
+
 /// The number of parameters in the signature of a method.
 fn parameter_count(signature: &str) -> usize {
     let list = if signature.starts_with('[') {
@@ -157,6 +191,22 @@ fn parameter_count(signature: &str) -> usize {
         signature.find('(').map_or("", |start| &signature[start..])
     };
     list.matches('_').count()
+}
+
+/// A call handle, or null if there are too many methods.
+///
+/// # Safety
+/// `vm` must be live. A script must be able to call a method with this signature,
+/// which has at most 16 parameters.
+unsafe fn new_call_handle(vm: *mut ffi::WrenVM, signature: &str) -> *mut ffi::WrenHandle {
+    let text = CString::new(signature).unwrap_or_default();
+    unsafe {
+        if ffi::shimHasMethodSymbol(vm, text.as_ptr(), signature.len()) {
+            ffi::wrenMakeCallHandle(vm, text.as_ptr())
+        } else {
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Fail unless `slot` exists and holds something that can be a key in a map.
@@ -169,7 +219,7 @@ fn expect_map_key<V: WrenSlotApi + ?Sized>(vm: &V, slot: usize) -> WrenResult<()
     if unsafe { ffi::shimSlotIsMapKey(vm.raw_vm(), c_slot(slot)) } {
         Ok(())
     } else {
-        foreign_error(format!("the value in slot {slot} cannot be a key in a map"))
+        foreign_error("Key must be a value type.".to_string())
     }
 }
 
@@ -265,7 +315,9 @@ pub trait WrenSlotApi: RawVm {
         // else can run and collect it.
         unsafe {
             let bytes = ffi::wrenGetSlotBytes(self.raw_vm(), c_slot(slot), &raw mut length);
-            Ok(std::slice::from_raw_parts(bytes.cast::<u8>(), length as usize).to_vec())
+            // The length of a string that is longer than 2 GB is negative.
+            let length = length as u32 as usize;
+            Ok(std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
         }
     }
 
@@ -511,10 +563,12 @@ pub trait WrenSlotApi: RawVm {
         // SAFETY: the C functions require the module, then the variable, to exist.
         unsafe {
             if !self.has_module(module) {
-                return foreign_error(format!("there is no module '{module}'"));
+                return foreign_error(format!("There is no module '{module}'."));
             }
             if !self.has_variable(module, name) {
-                return foreign_error(format!("there is no variable '{name}' in '{module}'"));
+                return foreign_error(format!(
+                    "There is no variable '{name}' in module '{module}'."
+                ));
             }
             ffi::wrenGetVariable(
                 self.raw_vm(),
@@ -543,14 +597,14 @@ pub trait WrenSlotApi: RawVm {
     /// (e.g. `"call()"`, `"call(_)"`, `"someMethod(_,_)"`).
     ///
     /// Release it with [`release_handle`](WrenSlotApi::release_handle). Returns
-    /// null if `signature` is empty, contains a NUL byte or has more than 16
-    /// parameters.
+    /// null if `signature` is not one that a method can have, or has more than 16
+    /// parameters, or if there are already 65536 methods with other signatures.
     fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
-        match CString::new(signature) {
-            Ok(text) if !signature.is_empty() && parameter_count(signature) <= 16 => unsafe {
-                ffi::wrenMakeCallHandle(self.raw_vm(), text.as_ptr())
-            },
-            _ => std::ptr::null_mut(),
+        if is_signature(signature) && parameter_count(signature) <= 16 {
+            // SAFETY: the VM is live, and can represent a call of the method.
+            unsafe { new_call_handle(self.raw_vm(), signature) }
+        } else {
+            std::ptr::null_mut()
         }
     }
 
@@ -669,7 +723,7 @@ pub fn new_foreign<T: WrenForeign>(
     vm.ensure_slots(slot.max(class_slot) + 1);
     if !unsafe { ffi::shimSlotIsTypedClass(vm.raw_vm(), c_slot(class_slot)) } {
         return foreign_error(format!(
-            "{} is not bound to a foreign class",
+            "{} is not bound to a foreign class.",
             T::class_name()
         ));
     }
@@ -745,6 +799,28 @@ pub trait WrenForeign: Sized + 'static {
     }
 }
 
+/// Removes the slots that are created until this is dropped.
+pub(crate) struct NewSlots {
+    vm: *mut ffi::WrenVM,
+    count: c_int,
+}
+
+impl NewSlots {
+    /// # Safety
+    /// `vm` must be live until this is dropped, and not run code.
+    pub(crate) unsafe fn new(vm: *mut ffi::WrenVM) -> Self {
+        let count = unsafe { ffi::wrenGetSlotCount(vm) };
+        Self { vm, count }
+    }
+}
+
+impl Drop for NewSlots {
+    fn drop(&mut self) {
+        // SAFETY: the VM is live.
+        unsafe { ffi::shimTruncateSlots(self.vm, self.count) };
+    }
+}
+
 /// Store a value in a slot. All cloneable [`IntoWren`] types can do this.
 pub trait ToSlot {
     /// Write this value to a slot
@@ -756,6 +832,8 @@ impl<T: IntoWren + Clone> ToSlot for T {
         vm.ensure_slots(slot + 1);
         let (raw, free) = (vm.raw_vm(), vm.get_slot_count());
         let _lent = vm.lend();
+        // SAFETY: the VM is live, and converting a value does not run code.
+        let _slots = unsafe { NewSlots::new(raw) };
         // SAFETY: the slot exists, and nothing uses those after the last one.
         self.clone().into_wren(unsafe { Out::new(raw, slot, free) })
     }

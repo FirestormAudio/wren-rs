@@ -14,15 +14,15 @@ Embedding:
 - `WrenError` is the only error type. `CBackendError`, `vm::Result` and `WrenVmResult` are gone. Its variants contain structs with the diagnostics, or the message and stack trace
 - `WrenSlotApi` can only be implemented by this crate. Reading lists and variables returns a `WrenResult`, and methods that take a raw handle are `unsafe`
 - Reading a slot that is missing or has another type is an error, instead of returning whatever is in memory. New slots hold null
-- `make_call_handle` returns null for more than 16 parameters, and `call` only accepts handles made by it
+- `make_call_handle` returns null if no method can have that signature, for more than 16 parameters, and for more than 65536 different methods. `call` only accepts handles made by it
 - `WrenForeign` requires `'static`, and has no `finalize` and `size_of`. Implement `Drop` instead
 - `FinalizerFn` is a C function pointer, and only needed for objects made without `new_foreign`
 - Methods from `#[wren_methods]` take and return `FromWren` and `IntoWren` types. Implement these instead of `FromSlot` and `ToSlot`, which now are for the slot API only
 - Using a foreign object that a running method borrows mutably is an error in Wren
 - Fields with `#[wren(getter)]` have to implement `Clone`
-- The messages of errors in foreign methods have no `Foreign error: ` in front, and say which argument is wrong: `Argument 1 must be a number.`
+- The messages of `WrenError::Foreign`, and those of errors in foreign methods, have no `Foreign error: ` in front. The latter say which argument is wrong: `Argument 1 must be a number.`
 - `ForeignMethodFn` has the variant `Typed`, for the methods from the macros
-- Other references to a VM panic while `WrenSlotApi::call` runs, as they could change the arguments of foreign methods
+- Other references to a VM panic while `WrenSlotApi::call` runs, as they could change the arguments of foreign methods, and in `Drop` of a foreign object, as that can run in the middle of a garbage collection
 - `wren::Value` is a value of a script. The constants of the compiler are `wren::compiler::Value`
 - `#[wren_class(name = "...", module = "...")]` is an option of `#[derive(WrenForeign)]` instead of a macro
 - `CWrenVm::interpret_bytecode` is gone, because it was a safe function that ran arbitrary bytecode
@@ -70,7 +70,10 @@ Compiler and tools:
 - More than 65536 variables in a module are a compile error. They used to be mixed up
 - Compiling took time quadratic in the number of variables, methods and calls
 - Crashes and memory corruption:
-  - numbers from Rust that are NaN, if their other bits looked like an object
+  - numbers that are NaN, from Rust or from `Num.fromString`, if their other bits looked like another value
+  - searching for text with the byte 255 in a string
+  - strings longer than 2 GB in foreign methods
+  - `transferError` on a fiber that did not start yet, and private methods of `System`
   - foreign methods that got arguments of an unexpected type, or an object of another class
   - closures nested seven or more levels deep
   - modules that import many variables, and `break` in some loops, which used more stack than was reserved

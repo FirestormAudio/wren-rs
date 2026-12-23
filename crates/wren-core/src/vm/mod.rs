@@ -54,8 +54,8 @@ use std::rc::Rc;
 
 use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
 use crate::foreign::{
-    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, Handle, HandleTable, IntoWren, Lent,
-    Out, RawVm, Value as WrenValue, WrenForeign, WrenSlotApi, WrenType,
+    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, HandleTable,
+    IntoWren, Lent, NewSlots, Out, RawVm, Value as WrenValue, WrenForeign, WrenSlotApi, WrenType,
 };
 use crate::objects::{FinalizerFn, ForeignMethodFn, ObjFunction};
 use wren_compiler::Compiler;
@@ -76,10 +76,13 @@ type LoadModuleFn = Option<Box<dyn Fn(&str) -> Option<String>>>;
 
 /// User-provided write function stored as user data on the C VM.
 ///
-/// The C side reads the first field.
+/// The first two fields are the C side's `ShimUserData`.
 #[repr(C)]
 struct UserData {
     finalize_symbol: Cell<c_int>,
+    /// Whether something borrows from the slots and objects of the VM, or it is
+    /// cleaning up an object.
+    lent: Cell<bool>,
     write_fn: Box<dyn Fn(&str)>,
     /// What went wrong since the last [`UserData::take_errors`].
     errors: RefCell<RuntimeError>,
@@ -98,8 +101,6 @@ struct UserData {
     /// Where the classes of foreign types are.
     classes: RefCell<HashMap<TypeId, ClassVariable>>,
     handles: Rc<HandleTable>,
-    /// Whether something borrows from the slots and objects of the VM.
-    lent: Cell<bool>,
 }
 
 /// A module variable. Modules are never freed, and keep the order of variables.
@@ -601,7 +602,7 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
         }
         // The VM would call a null pointer to create an object.
         None => {
-            let message = format!("there is no foreign class '{class}' in module '{module}'");
+            let message = format!("Could not find foreign class '{class}'.");
             let allocate = move |_: &dyn WrenSlotApi| Err(WrenError::Foreign(message.clone()));
             let allocate = ForeignMethodFn::Closure(Rc::new(allocate));
             (Some(BoundMethod::Rust(allocate)), None)
@@ -714,6 +715,7 @@ impl CWrenVm {
         );
         let user_data = Box::new(UserData {
             finalize_symbol: Cell::new(-1),
+            lent: Cell::new(false),
             write_fn: Box::new(write_fn),
             errors: RefCell::default(),
             resolve_module_fn: resolve_fn,
@@ -724,7 +726,6 @@ impl CWrenVm {
             replaced_modules: RefCell::default(),
             classes: RefCell::default(),
             handles: HandleTable::new(),
-            lent: Cell::new(false),
         });
 
         unsafe {
@@ -802,10 +803,13 @@ impl CWrenVm {
 
     /// Create a Wren value.
     pub fn create(&mut self, value: impl IntoWren) -> WrenResult<Handle> {
-        self.ensure_slots(1);
-        // SAFETY: slot 0 exists, and nothing uses those after the last one.
-        value.into_wren(unsafe { Out::new(self.vm, 0, self.get_slot_count()) })?;
-        self.result().to()
+        let slot = self.get_slot_count();
+        // SAFETY: the VM is live.
+        let _slots = unsafe { NewSlots::new(self.vm) };
+        self.ensure_slots(slot + 1);
+        // SAFETY: the slot exists, and nothing uses those after it.
+        value.into_wren(unsafe { Out::new(self.vm, slot, slot + 1) })?;
+        Handle::from_slot(self, slot)
     }
 
     /// The value in slot 0, which must exist.
@@ -884,10 +888,10 @@ pub(crate) unsafe fn class_value<T: WrenForeign>(vm: *mut ffi::WrenVM) -> WrenRe
             let (module, class) = (T::module_name(), T::class_name());
             let api = CSlotApi { vm };
             if !api.has_module(module) {
-                return Err(format!("there is no module '{module}'").into());
+                return Err(format!("There is no module '{module}'.").into());
             }
             if !api.has_variable(module, class) {
-                let message = format!("there is no variable '{class}' in '{module}'");
+                let message = format!("There is no variable '{class}' in module '{module}'.");
                 return Err(message.into());
             }
             let c_module = CString::new(module).unwrap_or_default();

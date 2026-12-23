@@ -3,7 +3,6 @@
 use std::any::TypeId;
 use std::cell::{Ref, RefCell, RefMut};
 use std::marker::PhantomData;
-use std::os::raw::c_int;
 use std::ptr;
 use std::slice;
 
@@ -56,7 +55,7 @@ impl<'a> Value<'a> {
     }
 
     fn bytes(self) -> Option<&'a [u8]> {
-        let mut length: c_int = 0;
+        let mut length = 0;
         // SAFETY: strings never change, and this one is reachable during `'a`.
         unsafe {
             let bytes = ffi::shimValueString(self.raw, &raw mut length);

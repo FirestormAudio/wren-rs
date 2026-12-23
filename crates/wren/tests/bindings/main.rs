@@ -102,6 +102,14 @@ fn rust_calls_functions_and_methods() -> Result<(), Error> {
     Ok(())
 }
 
+struct Pairs(Vec<(Vec<u8>, u8)>);
+
+impl IntoWren for Pairs {
+    fn into_wren(self, out: Out<'_>) -> WrenResult<()> {
+        out.map(self.0)
+    }
+}
+
 #[test]
 fn calls_from_rust_report_what_is_wrong() {
     let mut script = Script::new();
@@ -117,10 +125,13 @@ var two = Fn.new {|x, y| x }",
     };
     for (name, expected) in [
         ("fail", "no\n[main line 1] in"),
-        ("yield", "Foreign error: the function yielded"),
+        ("yield", "The function yielded instead of returning."),
         ("two", "Function expects more arguments."),
-        ("a", "Foreign error: The value must be a function."),
-        ("missing", "Foreign error: there is no variable 'missing'"),
+        ("a", "The value must be a function."),
+        (
+            "missing",
+            "There is no variable 'missing' in module 'main'.",
+        ),
     ] {
         let error = call(name).unwrap_err().to_string();
         assert!(error.starts_with(expected), "{name}: {error}");
@@ -128,13 +139,15 @@ var two = Fn.new {|x, y| x }",
 
     let list = vm.create(Vec::<f64>::new()).unwrap();
     for (signature, expected) in [
-        ("add(_,_)", "add(_,_) has 2 parameters, not 1"),
+        ("add(_,_)", "add(_,_) has 2 parameters, not 1."),
         ("foo(_)", "List does not implement 'foo(_)'."),
-        ("a\0(_)", "\"a\\0(_)\" is not the signature of a method"),
+        ("a\0(_)", "\"a\\0(_)\" is not the signature of a method."),
     ] {
         let error = list.invoke(vm, signature, (1,)).unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
     }
+    let error = vm.create(Pairs(vec![(vec![1], 2)])).unwrap_err();
+    assert_eq!(error.to_string(), "Key must be a value type.");
     // The VM still works.
     list.invoke(vm, "add(_)", (1,)).unwrap();
     assert_eq!(list.get(vm).unwrap().to::<Vec<u8>>().unwrap(), [1]);
@@ -154,7 +167,7 @@ fn rust_passes_and_borrows_objects() -> Result<(), Error> {
     let first: Ref<'_, Counter> = value.to()?;
     assert!(value.to::<Ref<'_, Counter>>().is_ok());
     let error = value.to::<RefMut<'_, Counter>>().unwrap_err().to_string();
-    assert_eq!(error, "Foreign error: Counter is already in use.");
+    assert_eq!(error, "Counter is already in use.");
     assert_eq!(first.value, 5.0);
     drop(first);
     assert_eq!(counter.invoke(vm, "value", ())?.to::<f64>()?, 5.0);
@@ -165,13 +178,19 @@ fn rust_passes_and_borrows_objects() -> Result<(), Error> {
 fn a_class_must_be_declared_before_rust_makes_objects() {
     let mut vm = WrenVm::new(|_| {});
     let error = vm.create(Node { id: 1 }).unwrap_err().to_string();
-    assert!(error.contains("there is no module 'main'"), "{error}");
+    assert!(error.contains("There is no module 'main'."), "{error}");
     vm.interpret("main", "").unwrap();
     let error = vm.create(Node { id: 1 }).unwrap_err().to_string();
-    assert!(error.contains("no variable 'Node' in 'main'"), "{error}");
+    assert!(
+        error.contains("There is no variable 'Node' in module 'main'."),
+        "{error}"
+    );
     vm.interpret("main", "class Node {}").unwrap();
     let error = vm.create(Node { id: 1 }).unwrap_err().to_string();
-    assert!(error.contains("not bound to a foreign class"), "{error}");
+    assert!(
+        error.contains("Node is not bound to a foreign class."),
+        "{error}"
+    );
 }
 
 #[test]
@@ -209,7 +228,7 @@ fn a_handle_can_outlive_its_vm_but_is_useless() {
     // The other VM may be at the same address.
     let mut other = Script::new();
     let vm = &mut other.vm;
-    let expected = "Foreign error: The handle belongs to another VM.";
+    let expected = "The handle belongs to another VM.";
     let errors = [
         handle.get(vm).unwrap_err(),
         handle.invoke(vm, "count", ()).unwrap_err(),
@@ -245,10 +264,7 @@ fn slots_can_be_read_and_written_with_the_same_conversions() {
     slot.set((String::from("a"), true)).unwrap();
     assert_eq!(slot.get().unwrap(), (String::from("a"), true));
     let error = f64::from_slot(vm, 1).unwrap_err().to_string();
-    assert_eq!(
-        error,
-        "Foreign error: The value in slot 1 must be a number."
-    );
+    assert_eq!(error, "The value in slot 1 must be a number.");
     assert!(f64::from_slot(vm, 100).is_err());
 }
 

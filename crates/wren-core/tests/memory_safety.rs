@@ -3,12 +3,12 @@
 //! The C VM guards its embedding contracts with asserts that are compiled out
 //! of release builds, so each of these must be rejected on the Rust side.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use wren_core::foreign::{
-    ForeignClassRegistry, ForeignMethodRegistry, FromSlot, WrenForeign, WrenSlotApi,
+    ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, ToSlot, WrenForeign, WrenSlotApi,
 };
 use wren_core::vm::CWrenVm;
 use wren_core::ForeignMethodFn;
@@ -450,7 +450,10 @@ fn call_handles_have_at_most_16_parameters() {
 fn unknown_foreign_class_is_a_wren_error() {
     let (result, _) = run("foreign class A {\n construct new() {}\n}\nA.new()");
     let error = result.unwrap_err();
-    assert!(error.contains("foreign class 'A'"), "{error}");
+    assert_eq!(
+        error,
+        "Could not find foreign class 'A'.\n[main line 2] in new()\n[main line 4] in (script)"
+    );
 }
 
 /// The methods of the built-in modules are C functions that do not check what
@@ -513,4 +516,240 @@ fn files_do_not_replace_built_in_modules() {
     std::env::set_current_dir(previous).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     result.unwrap();
+}
+
+fn variable(vm: &mut CWrenVm, name: &str) -> Handle {
+    vm.variable("main", name).unwrap().to().unwrap()
+}
+
+/// The VM keeps the functions that create and clean up foreign objects among the
+/// methods, under names that a script can't use.
+#[test]
+fn internal_methods_can_not_be_called() {
+    let mut classes = ForeignClassRegistry::new();
+    let mut methods = ForeignMethodRegistry::new();
+    Greeter::register(&mut classes, &mut methods);
+    let mut vm = CWrenVm::with_foreign(|_| {}, None, None, methods, classes);
+    vm.interpret("main", &Greeter::to_wren()).unwrap();
+    let script = "import \"random\" for Random
+var greeter = Greeter.new()
+var random = Random.new(1)";
+    vm.interpret("main", script).unwrap();
+    for name in ["greeter", "random"] {
+        let object = variable(&mut vm, name);
+        for signature in ["<finalize>", "<allocate>", "init new()"] {
+            let error = object.invoke(&mut vm, signature, ()).unwrap_err();
+            let expected = format!("{signature:?} is not the signature of a method");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
+    vm.interpret("main", "System.gc()\nrandom.float()").unwrap();
+}
+
+#[test]
+fn call_handles_need_the_signature_of_a_method() {
+    let vm = CWrenVm::new(|_| {});
+    for signature in [
+        "",
+        "a b",
+        " a",
+        "a_)",
+        "a(_",
+        "a(",
+        "a(_)b",
+        "a(_,)",
+        "a(x)",
+        "(_)",
+        "[]",
+        "[_",
+        "[_](_)",
+        "[_]=",
+        "a=",
+        "=(_)",
+        "1a",
+        "a.b",
+        "a\0",
+        "<allocate>(_)",
+        "é",
+    ] {
+        assert!(vm.make_call_handle(signature).is_null(), "{signature:?}");
+    }
+    for signature in [
+        "a",
+        "_a1(_)",
+        "a()",
+        "a_b(_,_)",
+        "a=(_)",
+        "[_]",
+        "[_,_]=(_)",
+        "-",
+        "!",
+        "~",
+        "+(_)",
+        "==(_)",
+        "<=(_)",
+        "<(_)",
+        "...(_)",
+        "is(_)",
+    ] {
+        let handle = vm.make_call_handle(signature);
+        assert!(!handle.is_null(), "{signature:?}");
+        // SAFETY: the handle was just created.
+        unsafe { vm.release_handle(handle) };
+    }
+}
+
+/// Instructions refer to methods with 16 bits.
+#[test]
+fn there_are_at_most_65536_methods() {
+    let mut vm = CWrenVm::new(|_| {});
+    let script = "class A {\n construct new() {}\n last { 1 }\n}\nvar a = A.new()";
+    vm.interpret("main", script).unwrap();
+    let object = variable(&mut vm, "a");
+    let mut call = |name: &str| {
+        let result = object.invoke(&mut vm, name, ());
+        result.map(|_| ()).unwrap_err().to_string()
+    };
+    let limit = (0..=65536).find(|index| {
+        let name = format!("m{index}");
+        let error = call(&name);
+        assert!(
+            error.contains(&name) || error.contains("too many"),
+            "{error}"
+        );
+        error.contains("too many")
+    });
+    assert!(limit.is_some());
+    assert!(call("m0").contains("does not implement 'm0'"));
+    assert!(vm.make_call_handle("another").is_null());
+    object.invoke(&mut vm, "last", ()).unwrap();
+    assert!(vm.interpret("main", "a.another").is_err());
+    vm.interpret("main", "a.last").unwrap();
+}
+
+/// The C VM represents all other values by the bits of a NaN.
+#[test]
+fn strings_do_not_become_nans_that_look_like_other_values() {
+    let mut script = String::from("var numbers = []\n");
+    for sign in ["", "-"] {
+        for bits in [
+            "0x4000000000001",
+            "0x4000000000004",
+            "0x4000000001234",
+            "",
+            "1",
+        ] {
+            let line = format!("numbers.add(Num.fromString(\"{sign}nan({bits})\"))\n");
+            script.push_str(&line);
+        }
+    }
+    script.push_str(
+        "for (number in numbers) {
+  if (number != null) System.write([number.type, number, -number, number + 1])
+}
+System.gc()",
+    );
+    let (result, output) = run(&script);
+    result.unwrap();
+    assert_eq!(output.replace("[Num, nan, nan, nan]", ""), "");
+    // Not all C libraries accept the bits.
+    assert!(!output.is_empty() || !cfg!(target_env = "gnu"));
+}
+
+thread_local! {
+    static SHARED_VM: RefCell<Option<Rc<CWrenVm>>> = const { RefCell::new(None) };
+    static DROPPED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Default, WrenForeign)]
+struct UsesVm;
+
+#[wren_methods]
+impl UsesVm {}
+
+impl Drop for UsesVm {
+    fn drop(&mut self) {
+        let Some(vm) = SHARED_VM.with_borrow(Clone::clone) else {
+            return;
+        };
+        DROPPED.set(DROPPED.get() + 1);
+        for slot in 3..200 {
+            vm.set_slot_string(slot, &"finalizer".repeat(10));
+        }
+    }
+}
+
+/// A garbage collection can start whenever the VM needs memory.
+#[test]
+fn a_finalizer_can_not_use_the_vm() {
+    let mut classes = ForeignClassRegistry::new();
+    let mut methods = ForeignMethodRegistry::new();
+    UsesVm::register(&mut classes, &mut methods);
+    let mut vm = CWrenVm::with_foreign(|_| {}, None, None, methods, classes);
+    vm.interpret("main", &UsesVm::to_wren()).unwrap();
+    vm.interpret("main", "for (i in 1..200) UsesVm.new()")
+        .unwrap();
+    let vm = Rc::new(vm);
+    SHARED_VM.set(Some(vm.clone()));
+    let text = "garbage ".repeat(1000);
+    // This is more than the VM allocates before it collects garbage.
+    for _ in 0..3000 {
+        vm.set_slot_string(0, &text);
+    }
+    assert!(DROPPED.get() > 0);
+    assert_eq!(vm.get_slot_string(0).unwrap(), text);
+    assert_eq!(vm.get_slot_count(), 1);
+    SHARED_VM.set(None);
+}
+
+/// The garbage collector keeps the values in all slots.
+#[test]
+fn creating_values_frees_the_slots_that_it_needs() {
+    let mut vm = CWrenVm::new(|_| {});
+    let nested = || vec![vec!["a"]];
+    vm.set_slot_string(2, "text");
+    for _ in 0..3 {
+        vm.create(nested()).unwrap();
+        nested().to_slot(&vm, 1).unwrap();
+        assert!(vm.create([Err("no"), Ok(1)]).is_err());
+        assert_eq!(vm.get_slot_count(), 3);
+    }
+    assert_eq!(vm.get_slot_string(2).unwrap(), "text");
+    assert_eq!(Vec::<Vec<String>>::from_slot(&vm, 1).unwrap(), nested());
+}
+
+/// The core library has methods for its own use, but scripts can call them.
+#[test]
+fn private_methods_check_their_arguments() {
+    for value in ["1", "null", "[]"] {
+        let (result, output) = run(&format!("System.writeString_({value})"));
+        assert!(result
+            .unwrap_err()
+            .starts_with("Argument must be a string."));
+        assert_eq!(output, "");
+    }
+}
+
+#[test]
+fn a_fiber_that_did_not_start_can_fail() {
+    let (result, _) = run("var fiber = Fiber.new {\n  1\n}\nfiber.transferError(\"no\")");
+    assert_eq!(result.unwrap_err(), "no\n[main line 2] in <block>");
+}
+
+#[test]
+fn strings_can_be_searched_for_all_bytes() {
+    let script = "var text = \"a\\xff\\xfeb\"
+System.write([text.indexOf(\"\\xff\\xfe\"), text.indexOf(\"b\\xff\"), text.split(\"\\xff\").count])";
+    let (result, output) = run(script);
+    assert_eq!((result, output.as_str()), (Ok(()), "[1, -1, 2]"));
+}
+
+#[test]
+#[ignore = "needs 7 GB of memory"]
+fn strings_can_be_longer_than_2_gb() {
+    let vm = CWrenVm::new(|_| {});
+    let length = (1 << 31) + 1;
+    vm.set_slot_bytes(0, &vec![b'a'; length]);
+    assert_eq!(vm.get_slot_bytes(0).unwrap().len(), length);
+    assert_eq!(String::from_slot(&vm, 0).unwrap().len(), length);
 }

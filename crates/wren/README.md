@@ -166,4 +166,4 @@ cargo run --package wren --example error_handling
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for details.
