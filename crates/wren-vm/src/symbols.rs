@@ -88,10 +88,6 @@ impl Symbols {
         self.size
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.names.len()
-    }
-
     pub(crate) fn name(&self, number: u16) -> &str {
         &self.names[usize::from(number)]
     }
