@@ -3,6 +3,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use crate::fibers::Fiber;
 use crate::heap::{Class, Closure, Foreign, Instance, List, Map, Range, Str};
 
 /// A Wren value in 8 bytes.
@@ -136,6 +137,13 @@ impl Value {
     }
 }
 
+/// `null`.
+impl Default for Value {
+    fn default() -> Self {
+        Self::NULL
+    }
+}
+
 impl<T: Object> From<Id<T>> for Value {
     #[inline(always)]
     fn from(id: Id<T>) -> Self {
@@ -188,6 +196,9 @@ impl Object for Closure {
 }
 impl Object for Class {
     const KIND: Kind = Kind::Class;
+}
+impl Object for Fiber {
+    const KIND: Kind = Kind::Fiber;
 }
 impl Object for Foreign {
     const KIND: Kind = Kind::Foreign;

@@ -4,6 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use std::vec;
 
 use super::*;
+use crate::interpreter::Frame;
 
 /// A deterministic random number generator (xorshift64*).
 pub(super) struct Random(pub(super) u64);
@@ -51,8 +52,16 @@ enum Content {
         /// Closures, except where there is no method.
         methods: Vec<Option<Key>>,
     },
-    /// Open if there is a slot, and closed otherwise.
-    Upvalue(Option<u32>, Item),
+    /// Open if there is a fiber and a slot, and closed otherwise.
+    Upvalue(Option<(Key, u32)>, Item),
+    Fiber {
+        /// The one that runs, and those that wait for it.
+        closures: Vec<Key>,
+        stack: Vec<Item>,
+        upvalues: Vec<Key>,
+        caller: Option<Key>,
+        error: Item,
+    },
 }
 
 /// How the heap refers to an object.
@@ -167,6 +176,52 @@ impl Model {
         self.add(Reference::Value(id.into()), content);
     }
 
+    /// Up to `count` objects of a kind.
+    fn find_some(&mut self, count: usize, is_kind: fn(&Content) -> bool) -> Vec<Key> {
+        let count = self.random.below(count);
+        (0..count).filter_map(|_| self.find(is_kind)).collect()
+    }
+
+    fn create_fiber(&mut self) {
+        let closures = self.find_some(5, |content| matches!(content, Content::Closure { .. }));
+        let upvalues = self.find_some(5, |content| matches!(content, Content::Upvalue(..)));
+        let caller = self.find(|content| matches!(content, Content::Fiber { .. }));
+        let mut stack: Vec<_> = (0..self.random.below(20)).map(|_| self.item()).collect();
+        let error = self.item();
+        let frames = closures.iter().map(|&key| Frame {
+            closure: self.id(key),
+            ip: 0,
+            base: 0,
+        });
+        let mut frames: Vec<_> = frames.collect();
+        let state = match frames.pop() {
+            Some(frame) if frames.is_empty() && stack.is_empty() => State::New(frame.closure),
+            Some(frame) => State::Suspended(frame),
+            None => State::Finished,
+        };
+        if let State::Finished = state {
+            stack.clear();
+        }
+        let id = self.heap.new_fiber(Fiber {
+            state,
+            caller: caller.map(|key| self.id(key)),
+            error: self.value(error),
+            top: stack.len(),
+            stack: stack.iter().map(|&item| self.value(item)).collect(),
+            frames,
+            open_upvalues: upvalues.iter().map(|&key| self.upvalue(key)).collect(),
+            ..Fiber::default()
+        });
+        let content = Content::Fiber {
+            closures,
+            stack,
+            upvalues,
+            caller,
+            error,
+        };
+        self.add(Reference::Value(id.into()), content);
+    }
+
     fn create(&mut self) {
         match self.random.below(17) {
             0 => self.create_class(),
@@ -206,12 +261,20 @@ impl Model {
                 self.add(Reference::Value(id.into()), content);
             }
             7 => {
+                let Some(fiber) = self.find(|content| matches!(content, Content::Fiber { .. }))
+                else {
+                    return self.create_fiber();
+                };
                 let slot = self.next as u32;
-                let id = self.heap.new_upvalue(Upvalue::Open(slot));
-                let content = Content::Upvalue(Some(slot), Item::Null);
+                let id = self.heap.new_upvalue(Upvalue::Open {
+                    fiber: self.id(fiber),
+                    slot,
+                });
+                let content = Content::Upvalue(Some((fiber, slot)), Item::Null);
                 self.add(Reference::Upvalue(id), content);
             }
-            8 => {
+            8 => self.create_fiber(),
+            9 => {
                 let items: Vec<_> = (0..self.random.below(20))
                     .map(|_| (self.item(), self.item()))
                     .collect();
@@ -343,7 +406,20 @@ impl Model {
                     [name, attributes].into_iter().for_each(add);
                     pending.extend(methods.iter().chain([superclass, metaclass]).flatten());
                 }
-                Content::Upvalue(_, item) => add(item),
+                Content::Upvalue(open, item) => {
+                    add(item);
+                    pending.extend(open.map(|(fiber, _)| fiber));
+                }
+                Content::Fiber {
+                    closures,
+                    stack,
+                    upvalues,
+                    caller,
+                    error,
+                } => {
+                    stack.iter().chain([error]).for_each(add);
+                    pending.extend(closures.iter().chain(upvalues).chain(caller));
+                }
                 Content::Str(_) | Content::Range(..) => (),
             }
         }
@@ -434,10 +510,37 @@ impl Model {
                     }
                     size += size_of::<Class>() + class.methods.capacity() * size_of::<Method>();
                 }
-                &Content::Upvalue(slot, item) => {
-                    match (heap.upvalue(self.upvalue(key)), slot) {
-                        (Upvalue::Open(found), Some(slot)) => assert_eq!(*found, slot),
-                        (Upvalue::Closed(value), None) => assert_eq!(*value, self.value(item)),
+                Content::Fiber {
+                    closures,
+                    stack,
+                    upvalues,
+                    caller,
+                    error,
+                } => {
+                    let fiber = heap.fiber(self.id(key));
+                    let running = match fiber.state {
+                        State::New(closure) => Some(closure),
+                        State::Suspended(frame) => Some(frame.closure),
+                        State::Running | State::Finished => None,
+                    };
+                    let frames = fiber.frames.iter().map(|frame| frame.closure);
+                    let found: Vec<_> = frames.chain(running).collect();
+                    let expected: Vec<_> = closures.iter().map(|&key| self.id(key)).collect();
+                    assert_eq!(found, expected);
+                    let expected: Vec<_> = stack.iter().map(|&item| self.value(item)).collect();
+                    assert_eq!(fiber.stack, expected);
+                    let expected: Vec<_> = upvalues.iter().map(|&key| self.upvalue(key)).collect();
+                    assert_eq!(fiber.open_upvalues, expected);
+                    assert_eq!(fiber.caller, caller.map(|key| self.id(key)));
+                    assert_eq!(fiber.error, self.value(*error));
+                    size += size_of::<Fiber>() + fiber.extra();
+                }
+                &Content::Upvalue(open, item) => {
+                    match (*heap.upvalue(self.upvalue(key)), open) {
+                        (Upvalue::Open { fiber, slot }, Some(open)) => {
+                            assert_eq!((fiber, slot), (self.id(open.0), open.1));
+                        }
+                        (Upvalue::Closed(value), None) => assert_eq!(value, self.value(item)),
                         _ => panic!("wrong state of an upvalue"),
                     }
                     size += size_of::<Upvalue>();

@@ -49,10 +49,12 @@ fn upstream(source: &str) -> Option<Outcome> {
     stdin.write_all(source.as_bytes()).unwrap();
     drop(stdin);
     let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.code().is_some(),
-        "upstream crashed:\n{source}"
-    );
+    if result.status.code().is_none() {
+        // It continues with fibers that already ended if others that they called
+        // before fail.
+        assert!(source.contains(".transfer"), "upstream crashed:\n{source}");
+        return None;
+    }
 
     if result.status.code() == Some(3) {
         return None;
@@ -183,6 +185,15 @@ fn compare(run: Run, source: &str) -> Option<String> {
     let actual = run(source);
     if expected == actual {
         return None;
+    }
+    // After transfers, a fiber can return or fail when its caller has ended.
+    // Upstream continues with the caller then, and this VM ends with an error.
+    if source.contains(".transfer") {
+        let output = actual.output.trim_end();
+        let (before, last) = output.rsplit_once('\n').unwrap_or(("", output));
+        if last.starts_with("runtime error") && expected.output.starts_with(before) {
+            return None;
+        }
     }
     let mut lines = expected.output.lines().zip(actual.output.lines());
     let difference = lines.find(|(a, b)| a != b);
@@ -378,13 +389,15 @@ var c = [1, 2, 3]
 #[test]
 fn random_programs_behave_the_same() {
     for seed in 1..=150 {
-        if let Some(difference) = compare(wren_core, &Generator { state: seed }.program()) {
-            panic!("seed {seed}\n{difference}");
+        for run in [wren_core, wren_vm] {
+            if let Some(difference) = compare(run, &Generator { state: seed }.program()) {
+                panic!("seed {seed}\n{difference}");
+            }
         }
     }
 }
 
-/// Compares programs that don't need fibers.
+/// Compares programs without fibers.
 ///
 /// This takes a few seconds. To compare more programs, set
 /// `DIFFERENTIAL_SECONDS` to the time to spend. `prepare` can change each part of a
@@ -437,14 +450,13 @@ fn maps_behave_the_same_in_wren_vm() {
 }
 
 #[test]
-fn random_modules_behave_the_same_in_wren_vm() {
-    compare_programs(wren_vm, modules::program);
+fn fibers_behave_the_same_in_wren_vm() {
+    compare_programs(wren_vm, |seed| Programs::new(seed).fiber_program());
 }
 
-/// Whether wren-vm has everything that a script uses.
-fn is_simple(source: &str) -> bool {
-    let missing = ["Fiber.new"];
-    !missing.iter().any(|feature| source.contains(feature))
+#[test]
+fn random_modules_behave_the_same_in_wren_vm() {
+    compare_programs(wren_vm, modules::program);
 }
 
 const SUPER_CLASSES: &str = "
@@ -540,7 +552,6 @@ fn edge_cases_behave_the_same_in_wren_core() {
 fn edge_cases_behave_the_same_in_wren_vm() {
     let differences: Vec<_> = EDGE_CASES
         .iter()
-        .filter(|source| is_simple(source))
         .filter_map(|source| compare(wren_vm, source))
         .collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));

@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use wren_compiler::CompileError;
 
 use crate::builtins;
+use crate::fibers::Fiber;
 use crate::heap::{Class, Foreign, Heap, Instance, Limits, Method, Upvalue};
 use crate::interpreter::Frame;
 use crate::loader::{Function, Program};
@@ -143,6 +144,10 @@ pub struct Vm {
     /// The functions that are waiting for the one that runs.
     pub(crate) frames: Vec<Frame>,
     pub(crate) open_upvalues: OpenUpvalues,
+    /// The one that runs. Its stack, frames and open upvalues are those above.
+    pub(crate) fiber: Id<Fiber>,
+    /// A stack that is not in use. What it contains has no meaning.
+    pub(crate) spare_stack: Vec<Value>,
     /// The error that a script raised, or `null`.
     pub(crate) error: Value,
     /// The module that was imported last, as an index in [`Program::modules`].
@@ -215,6 +220,7 @@ impl Vm {
         heap.class_mut(object_metaclass).metaclass = Some(class);
         heap.class_mut(class).metaclass = Some(class);
 
+        let fiber = heap.new_fiber(Fiber::default());
         let mut vm = Self {
             config,
             heap,
@@ -240,6 +246,8 @@ impl Vm {
             stack: Vec::new(),
             frames: Vec::new(),
             open_upvalues: Vec::new(),
+            fiber,
+            spare_stack: Vec::new(),
             error: Value::NULL,
             last_module: 0,
             #[cfg(feature = "random")]

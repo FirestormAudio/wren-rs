@@ -117,19 +117,22 @@ impl Vm {
                 _ => break,
             }
         }
-        let upvalue = self.heap.new_upvalue(Upvalue::Open(slot));
+        let upvalue = self.heap.new_upvalue(Upvalue::Open {
+            fiber: self.fiber,
+            slot,
+        });
         self.open_upvalues.insert(position, upvalue);
         upvalue
     }
 
     fn open_slot(&self, upvalue: Id<Upvalue>) -> Option<u32> {
         match *self.heap.upvalue(upvalue) {
-            Upvalue::Open(slot) => Some(slot),
+            Upvalue::Open { slot, .. } => Some(slot),
             Upvalue::Closed(_) => None,
         }
     }
 
-    /// Move variables out of the stack, from slot `first` on.
+    /// Move variables of the running fiber out of its stack, from slot `first` on.
     pub(crate) fn close_upvalues(&mut self, stack: &[Value], first: u32) {
         while let Some(&upvalue) = self.open_upvalues.last() {
             if let Some(slot) = self.open_slot(upvalue) {
@@ -317,6 +320,7 @@ impl Vm {
         // refers to an object that was collected.
         let (used, unused) = self.stack.split_at_mut(size);
         unused.fill(Value::NULL);
+        self.spare_stack.clear();
 
         let Self {
             heap,
@@ -325,11 +329,13 @@ impl Vm {
             error,
             frames,
             open_upvalues,
+            fiber,
             ..
         } = self;
         heap.collect(|heap| {
             Self::mark_core(heap, core, *error);
             heap.mark(closure.into());
+            heap.mark((*fiber).into());
             for frame in frames {
                 heap.mark(frame.closure.into());
             }
@@ -360,8 +366,9 @@ impl Vm {
                 let function = &self.functions[function.0 as usize];
                 Some(StackFrame {
                     module: self.program.modules[function.module].name.clone()?,
-                    // `ip` is after the instruction that failed.
-                    line: self.program.lines[frame.ip as usize - 1],
+                    // `ip` is after the instruction that failed, except if
+                    // `Fiber.transferError` aborted a fiber before it started.
+                    line: self.program.lines[(frame.ip - 1).max(function.start) as usize],
                     function: function.name.clone(),
                 })
             })
