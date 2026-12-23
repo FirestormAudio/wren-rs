@@ -1,6 +1,6 @@
 # Using `wren-vm` from Rust
 
-How Rust programs embed the safe Rust VM. It is not implemented yet, and the C VM stays the default.
+How Rust programs embed the safe Rust VM. All of it is implemented, except the debugger and `set_budget`. The C VM stays the default.
 
 - Foreign classes are Rust structs with `#[derive(WrenForeign)]` and `#[wren_methods]`, with the same source as today.
 - Rust calls Wren with typed arguments and results. Handles release themselves. Errors are `Result`s.
@@ -179,8 +179,8 @@ returns. The `Rc` lets a method use its object and the whole VM at once.
 | Call Wren from a plain method; take a `List` in one with `&mut Vm`; send a `Vm` or `Handle` to another thread | compile error |
 | Call Wren from a `&mut self` method, and use the same object there; or pass it to itself as `&T` | Wren error: `Counter is already in use.` With `&self` on both sides it works |
 | Pass an argument of the wrong type | Wren error: `Argument 1 must be a number.` |
-| Nest calls through Rust deeper than `Config::max_nested_calls` | Wren error: `Stack overflow.` |
-| Resume a fiber that waits for a foreign method | Wren error |
+| Nest calls through Rust deeper than `Config::max_nested_calls`, which is 20 by default | Wren error: `Stack overflow.` |
+| Resume a fiber that waits for a foreign method, or return to it | Wren error: `Cannot transfer to a fiber that waits for a foreign method.` |
 | Yield out of a function that Rust called | `Err(Error::Yielded)`. Each call has its own fiber, which ends |
 | Use a handle after its VM is gone, so with another VM | `Err`. Dropping it is always fine |
 | Swap two VMs with `mem::swap` in a foreign method, or go on after catching a panic of one | panic |
@@ -191,23 +191,24 @@ when the handle is replaced or the VM dropped.
 - **Errors.** `Error` is `Compile`, `Runtime` (message and stack trace), `Yielded` or `Foreign` (a message from Rust; `?` makes it from a
   `&str` or `String`). If a method passes on the error of a call, the trace has the frames on both sides.
 - **Modules.** `Config::resolve_module` and `load_module` are optional callbacks. If there is no source for a module with bindings, the VM uses
-  the declarations from the macros. Names of foreign classes and methods are looked up once, when the `class` statement runs.
-- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. `vm.set_budget(Some(n))` allows `n` loop iterations and
+  the declarations from the macros. The modules of the VM come last. Names of foreign classes and methods are looked up once, when the `class` statement runs.
+- **Limits.** `max_heap_size`, `max_call_depth` and `max_nested_calls` are in `Config`. Not implemented yet: `vm.set_budget(Some(n))` allows `n` loop iterations and
   calls. All raise ordinary errors. A spent budget stays spent, so a script that catches the error fails again at its next loop or call.
-- **Debugger.** `vm.attach_debugger(Box<dyn Debugger>)`. Its method `event(&mut self, Event, &Paused) -> Flow` runs at each new line and error,
+- **Debugger.** Not implemented yet. `vm.attach_debugger(Box<dyn Debugger>)`. Its method `event(&mut self, Event, &Paused) -> Flow` runs at each new line and error,
   and can wait there, as `wren-dap` does. `Paused` shows fibers, frames, variables and fields. It can't call Wren, like today's evaluator.
 
 ## Speed
 
-A foreign method is a function pointer in the method table, next to `Method::Primitive`, and gets its arguments as a slice of the stack.
-For `&mut Vm`, the interpreter also puts its stack and code back into the `Vm` during the call. Measured in a throwaway copy of the VM,
-without fibers, on a busy PC, in ns per call from a Wren loop with one argument:
+A plain foreign method is a function pointer in the method table, next to `Method::Primitive`, and gets its arguments as a slice of the
+stack. One with `&mut Vm`, or that is a closure, is called by a small function in the method table: the interpreter puts its stack and
+code back into the `Vm` during the call. Measured on a PC (`tests/bindings/measure.rs`), in ns per call from a Wren loop:
 
-| primitive | plain foreign | with `&mut Vm` | with `&mut Vm`, calls a Wren function | today's macros, C VM |
-|---|---|---|---|---|
-| 7-10 | 7-11 | 12-21 | 16-26 | 113-147 |
+| primitive | Wren function | plain foreign, without or with arguments | with `&mut Vm` | closure | with `&mut Vm`, calls a Wren function | Rust calls a Wren function |
+|---|---|---|---|---|---|---|
+| 5 | 9 | 8 or 12 | 25 | 26 | 73 | 52 |
 
-Nested calls also worked there with a collection at every safe point. Each took about 500 bytes of native stack. The Deluge is not measured.
+Nested calls are slower than in the prototype, where they took 16-26 ns: each has its own fiber. They need about 2 KB of native stack, and
+55 KB in a build without optimizations, as most of it is the interpreter's. The Deluge is not measured.
 
 ## One set of bindings for both VMs
 
@@ -215,9 +216,12 @@ The macros can generate code that names only `::wren::...`, and each VM's crate 
 `wren = "0.5"` is C, `wren = { package = "wren-vm", version = "0.5" }` is Rust. Only the set-up of the VM differs. With a prototype
 of the macros, the bindings in three examples and `tests/macros.rs` of `crates/wren` compile unchanged for the new API.
 
-- **With both VMs:** all that works today, and after additions to `wren-core` also `&T`, `&str`, `Vec`, `Handle` and `Function`.
+- **With both VMs:** all that worked before, and `&T`, `&str`, `Vec`, `Handle` and `Function`. The tests in `crates/wren/tests/bindings` run
+  with both.
 - **Only with `wren-vm`:** `&mut Vm` in foreign methods, as the C VM can't be entered again. With C it is a compile error.
-- **Only with C:** `WrenSlotApi` and `#[wren_allocate]`.
+- **Only with C:** `WrenSlotApi` and `#[wren_allocate]`, `register`, `class_name` and `constructor_signature`.
+- **Different:** `wren-vm` doesn't catch panics of foreign methods. They pass through to the program, which can then only drop the VM. The C
+  VM aborts the fiber. The `Display` text of `Error::Foreign` is only the message. Calls are `vm.call(&function, args)`, as the VM is borrowed.
 - **Cost:** `wren-core` gets the conversions, safe handles, and the unsafe code that the macros now generate. All bindings need tests with
   both VMs. The macros also get `#[wren_class(no_constructor)]`, for objects that only Rust makes.
 

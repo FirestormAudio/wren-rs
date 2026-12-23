@@ -631,6 +631,7 @@ fn unreachable_fibers_are_freed() {
     }
 }
 
+#[cfg(feature = "meta")]
 #[test]
 fn compiled_code_belongs_to_the_module_that_a_fiber_runs() {
     let source = "
