@@ -689,9 +689,11 @@ fn a_finalizer_can_not_use_the_vm() {
     let vm = Rc::new(vm);
     SHARED_VM.set(Some(vm.clone()));
     let text = "garbage ".repeat(1000);
-    while DROPPED.get() < 200 {
+    // This is more than the VM allocates before it collects garbage.
+    for _ in 0..3000 {
         vm.set_slot_string(0, &text);
     }
+    assert!(DROPPED.get() > 0);
     assert_eq!(vm.get_slot_string(0).unwrap(), text);
     assert_eq!(vm.get_slot_count(), 1);
     SHARED_VM.set(None);
@@ -737,4 +739,14 @@ fn strings_can_be_searched_for_all_bytes() {
 System.write([text.indexOf(\"\\xff\\xfe\"), text.indexOf(\"b\\xff\"), text.split(\"\\xff\").count])";
     let (result, output) = run(script);
     assert_eq!((result, output.as_str()), (Ok(()), "[1, -1, 2]"));
+}
+
+#[test]
+#[ignore = "needs 7 GB of memory"]
+fn strings_can_be_longer_than_2_gb() {
+    let vm = CWrenVm::new(|_| {});
+    let length = (1 << 31) + 1;
+    vm.set_slot_bytes(0, &vec![b'a'; length]);
+    assert_eq!(vm.get_slot_bytes(0).unwrap().len(), length);
+    assert_eq!(String::from_slot(&vm, 0).unwrap().len(), length);
 }

@@ -533,10 +533,10 @@ void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value)
     vm->apiStack[slot] = value;
 }
 
-const char* shimValueString(uint64_t value, int* length)
+const char* shimValueString(uint64_t value, uint32_t* length)
 {
     if (!IS_STRING(value)) return NULL;
-    *length = (int)AS_STRING(value)->length;
+    *length = AS_STRING(value)->length;
     return AS_CSTRING(value);
 }
 

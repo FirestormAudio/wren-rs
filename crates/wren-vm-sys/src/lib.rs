@@ -311,7 +311,7 @@ extern "C" {
 
     pub fn shimSlotValue(vm: *mut WrenVM, slot: c_int) -> u64;
     pub fn shimSetSlotValue(vm: *mut WrenVM, slot: c_int, value: u64);
-    pub fn shimValueString(value: u64, length: *mut c_int) -> *const c_char;
+    pub fn shimValueString(value: u64, length: *mut u32) -> *const c_char;
     pub fn shimValueList(value: u64, elements: *mut *const u64, count: *mut c_int) -> bool;
     pub fn shimValueMap(
         value: u64,

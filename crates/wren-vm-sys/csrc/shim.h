@@ -146,7 +146,7 @@ uint64_t shimSlotValue(WrenVM* vm, int slot);
 void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value);
 
 // The bytes of a string, or NULL if [value] isn't one.
-const char* shimValueString(uint64_t value, int* length);
+const char* shimValueString(uint64_t value, uint32_t* length);
 
 // Get the elements of a list. Returns false if [value] isn't one.
 bool shimValueList(uint64_t value, const uint64_t** elements, int* count);

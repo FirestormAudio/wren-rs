@@ -299,7 +299,9 @@ pub trait WrenSlotApi: RawVm {
         // else can run and collect it.
         unsafe {
             let bytes = ffi::wrenGetSlotBytes(self.raw_vm(), c_slot(slot), &raw mut length);
-            Ok(std::slice::from_raw_parts(bytes.cast::<u8>(), length as usize).to_vec())
+            // The length of a string that is longer than 2 GB is negative.
+            let length = length as u32 as usize;
+            Ok(std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
         }
     }
 
