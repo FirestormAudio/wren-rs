@@ -2055,6 +2055,7 @@ impl<'src> Parser<'src> {
         // Parse parameters: { |a, b| body }
         let mut params = Vec::new();
         if self.match_token(TokenType::Pipe) {
+            while self.match_token(TokenType::Line) {}
             while !self.check(TokenType::Pipe) && !self.check(TokenType::Eof) {
                 self.consume(TokenType::Name, "Expected parameter name");
                 params.push(Param {
@@ -2067,6 +2068,7 @@ impl<'src> Parser<'src> {
                 }
                 if !self.check(TokenType::Pipe) {
                     self.consume(TokenType::Comma, "Expected ',' between parameters");
+                    while self.match_token(TokenType::Line) {}
                 }
             }
             self.consume(TokenType::Pipe, "Expected '|' after block parameters");

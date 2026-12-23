@@ -466,6 +466,10 @@ impl Compiler<'_> {
             }
         } else if let Some(ancestor_idx) = self.find_enclosing_class_ancestor() {
             if self.ancestors[ancestor_idx].resolve_local(name).is_none() {
+                if self.ancestors[ancestor_idx].locals.len() >= MAX_LOCALS {
+                    self.error_at_span(span, TOO_MANY_LOCALS);
+                    return;
+                }
                 let depth = self.ancestors[ancestor_idx].scope_depth;
                 self.ancestors[ancestor_idx].locals.push(Local {
                     name: name.to_string(),

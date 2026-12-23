@@ -329,6 +329,14 @@ fn edge_cases_behave_the_same() {
         "\u{feff}System.print(1)",
         "System.print(1) // no newline",
         "#!/usr/bin/wren\nSystem.print(1)",
+        "#!inline\nclass A {}\nSystem.print(A.attributes.self)",
+        "class A {\n construct new(l) {\n _x = l.map {|v|\n return v * 2\n }.toList\n }\n x { _x }\n}\nSystem.print(A.new([1, 2]).x)",
+        "class A {\n construct new() {\n var f = Fn.new {\n return\n }\n System.print(f.call())\n return\n }\n}\nSystem.print(A.new())",
+        "class A {\n construct new() {\n return 1\n }\n}\nA.new()",
+        "class A {\n construct new() {\n class B {\n m() {\n return 1\n }\n }\n System.print(B)\n return\n }\n}\nA.new()",
+        "{\nvar List = 1\nvar Map = 2\nvar Object = 3\nSystem.print([1, 2])\nSystem.print({1: 2})\nSystem.print(\"%(List)\")\nclass A {}\nSystem.print(A.supertype)\n}",
+        "#a = 1\nclass A {}\n{\nvar Map = 1\nvar List = 2\n#!b = 1\nclass B {}\nSystem.print(B.attributes.self)\n}",
+        "var f = Fn.new {|\na,\nb| a + b }\nSystem.print(f.call(1, 2))",
         "/* a /* nested */ comment */ System.print(1)",
         "/* unterminated",
         "System.print(\"unterminated",
@@ -400,4 +408,31 @@ fn edge_cases_behave_the_same() {
     ];
     let differences: Vec<_> = sources.iter().filter_map(|s| compare(s)).collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// Static fields are local variables around the class, with the same limit.
+#[test]
+fn many_static_fields_behave_the_same() {
+    for (locals, fields) in [(100, 100), (240, 14), (240, 15), (240, 16), (240, 40)] {
+        let mut source = String::from("{\n");
+        for i in 0..locals {
+            writeln!(source, "var a{i} = {i}").unwrap();
+        }
+        source.push_str("class A {\nstatic set() {\n");
+        for i in 0..fields {
+            writeln!(source, "__f{i} = \"f{i}\"").unwrap();
+        }
+        source.push_str("}\nstatic get {\nvar all = []\n");
+        for i in 0..fields {
+            writeln!(source, "all.add(__f{i})").unwrap();
+        }
+        source.push_str("return all\n}\n}\nA.set()\nSystem.print(A.get)\n");
+        for i in 0..locals {
+            writeln!(source, "System.write(a{i})").unwrap();
+        }
+        source.push('}');
+        if let Some(difference) = compare(&source) {
+            panic!("{locals} locals, {fields} fields\n{difference}");
+        }
+    }
 }

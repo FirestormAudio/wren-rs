@@ -11,6 +11,10 @@ use wren_syntax::ast::Diagnostic;
 
 // ─── Variable slots ───────────────────────────────────────────────────────
 
+/// How many locals a function can have. The first is the receiver.
+pub(crate) const MAX_LOCALS: usize = 256;
+pub(crate) const TOO_MANY_LOCALS: &str = "Cannot have more than 255 local variables in scope";
+
 /// Index into the compiler's locals array (compile-time)
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LocalIndex(pub(crate) usize);

@@ -255,6 +255,17 @@ impl<'src> Compiler<'src> {
         self.ancestors.iter().any(|a| a.enclosing_class.is_some())
     }
 
+    /// Whether this is the body of a constructor itself, and not that of a
+    /// function inside of it.
+    pub(crate) fn is_initializer(&self) -> bool {
+        // The class belongs to the scope around its methods.
+        let class = match self.ancestors.last() {
+            Some(parent) => parent.enclosing_class.as_ref(),
+            None => None,
+        };
+        class.is_some_and(|class| class.borrow().is_initializer)
+    }
+
     /// Walk up the ancestor chain to find the enclosing class info.
     /// Checks the current scope first, then ancestors from innermost to outermost.
     pub(crate) fn get_enclosing_class(&self) -> Option<Rc<RefCell<ClassInfo>>> {

@@ -201,10 +201,7 @@ impl Compiler<'_> {
                 self.compile_for_ast(variable, variable_span, sequence, body);
             }
             StmtKind::Return(expr) => {
-                let in_initializer = self
-                    .get_enclosing_class()
-                    .as_ref()
-                    .is_some_and(|c| c.borrow().is_initializer);
+                let in_initializer = self.is_initializer();
 
                 if let Some(return_expr) = expr {
                     if in_initializer {

@@ -734,7 +734,9 @@ impl<'src> Lexer<'src> {
             '*' => self.make_token(TokenType::Star),
             '%' => self.make_token(TokenType::Percent),
             '#' => {
-                if self.line == 1 && self.current == 1 && self.peek() == '!' {
+                // `#!key` is an attribute.
+                let is_shebang = self.peek() == '!' && self.peek_next() == '/';
+                if self.line == 1 && is_shebang {
                     while self.peek() != '\n' && self.peek() != '\0' {
                         self.advance_char();
                     }

@@ -172,32 +172,15 @@ impl Compiler<'_> {
         self.emit_instruction(Instruction::Call(arg_count as u8, symbol));
     }
 
-    /// Load a core library variable (List, Map, String, etc.)
+    /// Load a class that is built into every module, such as `List`. The code
+    /// that uses it does not name it, so local variables do not matter.
     pub(crate) fn load_core_variable(&mut self, name: &str) {
-        // Core variables like List and Map are defined in core.wren
-        // They should be available as module-level variables
-        let var = self.resolve_nonmodule(name);
-
-        match var {
-            Variable::Local(index) => {
-                let slot = index.to_stack_slot(self.in_function);
-                self.emit_instruction(Instruction::LoadLocal(slot.as_u8()));
-            }
-            Variable::Upvalue(index) => {
-                // Upvalues use direct indexing (no adjustment needed)
-                self.emit_instruction(Instruction::LoadUpvalue(index as u8));
-            }
-            Variable::Module => {
-                // Look up or declare as module variable
-                let line = self.line_for_span(self.current_span);
-                let mut module_index = self.find_module_variable(name);
-                if module_index == -1 {
-                    // Forward reference
-                    module_index = self.declare_module_variable(name, line, self.current_span);
-                }
-                self.emit_instruction(Instruction::LoadModuleVar(module_index as u16));
-            }
+        let mut index = self.find_module_variable(name);
+        if index == -1 {
+            let line = self.line_for_span(self.current_span);
+            index = self.declare_module_variable(name, line, self.current_span);
         }
+        self.emit_instruction(Instruction::LoadModuleVar(index as u16));
     }
 
     /// Add local variable
@@ -220,9 +203,8 @@ impl Compiler<'_> {
         }
 
         // Check if we've exceeded the maximum number of locals
-        // Slot 0 is reserved for closure/receiver, so we can have at most 255 user locals
-        if self.locals.len() >= 256 {
-            self.error("Cannot have more than 255 local variables in scope");
+        if self.locals.len() >= MAX_LOCALS {
+            self.error(TOO_MANY_LOCALS);
             return;
         }
 
