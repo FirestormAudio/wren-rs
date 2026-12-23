@@ -411,7 +411,8 @@ void shimSetCallForeignFn(ShimCallForeignFn fn)
 
 void shimCallForeign(WrenVM* vm, WrenForeignMethodFn method)
 {
-    callForeignFn(vm, (const void*)method);
+    callForeignFn(vm, (const void*)method, vm->apiStack,
+                  (int)(vm->fiber->stackTop - vm->apiStack));
 }
 
 ObjFn* wrenCompile(WrenVM* vm, ObjModule* module, const char* source,
@@ -445,7 +446,14 @@ void shimTypedFinalizer(void* data)
 // instance of it starts with a ShimForeignHeader.
 static bool isTypedForeignClass(WrenVM* vm, ObjClass* classObj)
 {
-    int symbol = wrenSymbolTableFind(&vm->methodNames, "<finalize>", 10);
+    // Symbols keep their index, and finding one takes long.
+    ShimUserData* data = (ShimUserData*)vm->config.userData;
+    if (data->finalizeSymbol < 0)
+    {
+        data->finalizeSymbol =
+            wrenSymbolTableFind(&vm->methodNames, "<finalize>", 10);
+    }
+    int symbol = data->finalizeSymbol;
     if (symbol < 0 || symbol >= classObj->methods.count) return false;
 
     Method* method = &classObj->methods.data[symbol];
@@ -457,15 +465,6 @@ bool shimSlotIsTypedClass(WrenVM* vm, int slot)
 {
     Value value = vm->apiStack[slot];
     return IS_CLASS(value) && isTypedForeignClass(vm, AS_CLASS(value));
-}
-
-void* shimSlotTypedForeign(WrenVM* vm, int slot)
-{
-    Value value = vm->apiStack[slot];
-    if (!IS_FOREIGN(value)) return NULL;
-
-    ObjForeign* foreign = AS_FOREIGN(value);
-    return isTypedForeignClass(vm, foreign->obj.classObj) ? foreign->data : NULL;
 }
 
 bool shimSlotIsMapKey(WrenVM* vm, int slot)
@@ -490,6 +489,80 @@ bool shimHasCallingModule(WrenVM* vm)
     ObjFiber* fiber = vm->fiber;
     return fiber->numFrames >= 2 &&
            fiber->frames[fiber->numFrames - 2].closure->fn->module != NULL;
+}
+
+// ── Values ─────────────────────────────────────────────────────────────
+
+// The host passes values around as uint64_t.
+typedef char ValuesAreNanTagged[WREN_NAN_TAGGING ? 1 : -1];
+
+const uint64_t* shimSlots(WrenVM* vm)
+{
+    return vm->apiStack;
+}
+
+uint64_t shimSlotValue(WrenVM* vm, int slot)
+{
+    return vm->apiStack[slot];
+}
+
+void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value)
+{
+    vm->apiStack[slot] = value;
+}
+
+const char* shimValueString(uint64_t value, int* length)
+{
+    if (!IS_STRING(value)) return NULL;
+    *length = (int)AS_STRING(value)->length;
+    return AS_CSTRING(value);
+}
+
+bool shimValueList(uint64_t value, const uint64_t** elements, int* count)
+{
+    if (!IS_LIST(value)) return false;
+    *elements = AS_LIST(value)->elements.data;
+    *count = AS_LIST(value)->elements.count;
+    return true;
+}
+
+bool shimValueMap(uint64_t value, const uint64_t** entries, int* capacity,
+                  int* count)
+{
+    if (!IS_MAP(value)) return false;
+    ObjMap* map = AS_MAP(value);
+    *entries = (const uint64_t*)map->entries;
+    *capacity = (int)map->capacity;
+    *count = (int)map->count;
+    return true;
+}
+
+bool shimValueIsFunction(uint64_t value)
+{
+    return IS_CLOSURE(value);
+}
+
+void* shimValueTypedForeign(WrenVM* vm, uint64_t value)
+{
+    if (!IS_FOREIGN(value)) return NULL;
+
+    ObjForeign* foreign = AS_FOREIGN(value);
+    return isTypedForeignClass(vm, foreign->obj.classObj) ? foreign->data : NULL;
+}
+
+WrenHandle* shimNewHandle(WrenVM* vm, uint64_t value)
+{
+    return wrenMakeHandle(vm, value);
+}
+
+uint64_t shimHandleValue(WrenHandle* handle)
+{
+    return handle->value;
+}
+
+uint64_t shimModuleVariable(ObjModule* module, int index)
+{
+    return module->variables.data[index];
 }
 
 // ── Debug inspection ───────────────────────────────────────────────────

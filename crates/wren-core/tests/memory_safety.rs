@@ -3,6 +3,8 @@
 //! The C VM guards its embedding contracts with asserts that are compiled out
 //! of release builds, so each of these must be rejected on the Rust side.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use wren_core::foreign::{
@@ -90,7 +92,10 @@ fn argument_of_the_wrong_type_is_a_wren_error() {
     for arg in ["12", "null", "true", "[]", "Greeter"] {
         let (result, _) = run(&format!("{CLASSES}\nGreeter.new().greet({arg})"));
         let error = result.expect_err(arg);
-        assert!(error.contains("expected a string"), "{arg}: {error}");
+        assert!(
+            error.starts_with("Argument 1 must be a string."),
+            "{arg}: {error}"
+        );
     }
 }
 
@@ -187,6 +192,33 @@ fn reentrant_call_is_an_error() {
         .interpret("main", "class P {\n foreign static go()\n}\nP.go()")
         .unwrap_err();
     assert!(error.to_string().contains("foreign method"), "{error}");
+}
+
+/// Another reference to the VM could change the arguments of the running method.
+#[test]
+fn a_foreign_method_can_not_use_the_vm_it_is_called_by() {
+    thread_local!(static VM: RefCell<Option<Rc<CWrenVm>>> = const { RefCell::new(None) });
+    fn probe(_: &dyn WrenSlotApi) -> wren_core::WrenResult<()> {
+        VM.with_borrow(|vm| vm.as_ref().unwrap().set_slot_null(0));
+        Ok(())
+    }
+    let mut methods = ForeignMethodRegistry::new();
+    methods.register("main", "P", true, "go()", ForeignMethodFn::Plain(probe));
+    let mut vm = CWrenVm::with_foreign(|_| {}, None, None, methods, ForeignClassRegistry::new());
+    vm.interpret("main", "class P {\n foreign static go()\n}")
+        .unwrap();
+    let vm = Rc::new(vm);
+    VM.set(Some(vm.clone()));
+    let method = vm.make_call_handle("go()");
+    vm.get_variable("main", "P", 0).unwrap();
+    // SAFETY: the handle was just created and is released once.
+    unsafe {
+        let error = vm.call(method).unwrap_err().to_string();
+        assert!(error.starts_with("foreign method panicked"), "{error}");
+        vm.release_handle(method);
+    }
+    vm.set_slot_null(0);
+    VM.set(None);
 }
 
 /// Tests run on 2 MB stacks, so this also checks that the deepest code the
