@@ -7,8 +7,64 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 
 use crate::span::Span;
+
+// ---- Chains ----
+
+/// A boxed node that can be part of a long chain of nodes, such as the left operand
+/// of `a + b + c`, or what follows an `else` in `else if`.
+///
+/// Dropping it does not recurse along the chain.
+#[derive(Debug, Clone)]
+pub struct Link<T: Chained>(Box<T>);
+
+/// A node with a [`Link`] to another one.
+pub trait Chained: Sized {
+    /// The next node of the chain.
+    fn next_link(&mut self) -> Option<&mut Link<Self>>;
+    /// A node without a link, to leave behind when taking one out of the tree.
+    fn placeholder() -> Self;
+}
+
+impl<T: Chained> From<T> for Link<T> {
+    fn from(node: T) -> Self {
+        Self(Box::new(node))
+    }
+}
+
+impl<T: Chained> Deref for Link<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Chained> DerefMut for Link<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Chained> Drop for Link<T> {
+    fn drop(&mut self) {
+        if self.next_link().is_some() {
+            drop_chain(self);
+        }
+    }
+}
+
+/// This has its own stack frame, so that nodes without a chain don't need it.
+#[inline(never)]
+fn drop_chain<T: Chained>(link: &mut Link<T>) {
+    let mut node = core::mem::replace(&mut **link, T::placeholder());
+    while let Some(next) = node.next_link() {
+        // The rest of the node is dropped here, without the next one.
+        node = core::mem::replace(&mut **next, T::placeholder());
+    }
+}
 
 // ---- Top-level ----
 
@@ -45,6 +101,22 @@ pub struct Stmt {
     pub span: Span,
 }
 
+impl Chained for Stmt {
+    fn next_link(&mut self) -> Option<&mut Link<Self>> {
+        match &mut self.kind {
+            StmtKind::If { else_branch, .. } => else_branch.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn placeholder() -> Self {
+        Self {
+            kind: StmtKind::Break,
+            span: Span::point(0),
+        }
+    }
+}
+
 /// The kind of statement.
 #[derive(Debug, Clone)]
 pub enum StmtKind {
@@ -54,7 +126,7 @@ pub enum StmtKind {
     If {
         condition: Expr,
         then_branch: Box<Stmt>,
-        else_branch: Option<Box<Stmt>>,
+        else_branch: Option<Link<Stmt>>,
     },
     /// `while (cond) body`
     While { condition: Expr, body: Box<Stmt> },
@@ -229,6 +301,59 @@ pub struct Expr {
     pub span: Span,
 }
 
+impl Expr {
+    /// The operand on the left of an operator, or what is called, accessed or
+    /// subscripted.
+    ///
+    /// Operators in a row nest here without a limit on their number, if the parser
+    /// was told [not to count them](crate::parser::Limits::count_chains). Code that
+    /// recurses over the tree should then follow this in a loop.
+    pub fn left_operand(&self) -> Option<&Expr> {
+        match &self.kind {
+            ExprKind::Binary { left, .. }
+            | ExprKind::LogicalAnd { left, .. }
+            | ExprKind::LogicalOr { left, .. }
+            | ExprKind::Is { value: left, .. }
+            | ExprKind::Conditional {
+                condition: left, ..
+            }
+            | ExprKind::DotCall { receiver: left, .. }
+            | ExprKind::Subscript { receiver: left, .. }
+            | ExprKind::SubscriptAssign { receiver: left, .. }
+            | ExprKind::SetterCall { receiver: left, .. }
+            | ExprKind::Call { callee: left, .. } => Some(left),
+            _ => None,
+        }
+    }
+}
+
+impl Chained for Expr {
+    fn next_link(&mut self) -> Option<&mut Link<Self>> {
+        match &mut self.kind {
+            ExprKind::Binary { left, .. }
+            | ExprKind::LogicalAnd { left, .. }
+            | ExprKind::LogicalOr { left, .. }
+            | ExprKind::Is { value: left, .. }
+            | ExprKind::Conditional {
+                condition: left, ..
+            }
+            | ExprKind::DotCall { receiver: left, .. }
+            | ExprKind::Subscript { receiver: left, .. }
+            | ExprKind::SubscriptAssign { receiver: left, .. }
+            | ExprKind::SetterCall { receiver: left, .. }
+            | ExprKind::Call { callee: left, .. } => Some(left),
+            _ => None,
+        }
+    }
+
+    fn placeholder() -> Self {
+        Self {
+            kind: ExprKind::Null,
+            span: Span::point(0),
+        }
+    }
+}
+
 /// The kind of expression.
 #[derive(Debug, Clone)]
 pub enum ExprKind {
@@ -267,29 +392,29 @@ pub enum ExprKind {
     },
     /// Binary operation: `a + b`, `a == b`, etc.
     Binary {
-        left: Box<Expr>,
+        left: Link<Expr>,
         op: BinaryOp,
         op_span: Span,
         right: Box<Expr>,
     },
     /// Logical AND: `a && b` (short-circuit)
-    LogicalAnd { left: Box<Expr>, right: Box<Expr> },
+    LogicalAnd { left: Link<Expr>, right: Box<Expr> },
     /// Logical OR: `a || b` (short-circuit)
-    LogicalOr { left: Box<Expr>, right: Box<Expr> },
+    LogicalOr { left: Link<Expr>, right: Box<Expr> },
     /// Type check: `value is Type`
     Is {
-        value: Box<Expr>,
+        value: Link<Expr>,
         type_expr: Box<Expr>,
     },
     /// Ternary conditional: `cond ? then : else`
     Conditional {
-        condition: Box<Expr>,
+        condition: Link<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
     /// Method call on a receiver: `obj.method(args)` or `obj.prop`
     DotCall {
-        receiver: Box<Expr>,
+        receiver: Link<Expr>,
         method: String,
         method_span: Span,
         args: Option<Vec<Expr>>,
@@ -297,12 +422,12 @@ pub enum ExprKind {
     },
     /// Subscript: `obj[args]`
     Subscript {
-        receiver: Box<Expr>,
+        receiver: Link<Expr>,
         args: Vec<Expr>,
     },
     /// Subscript assignment: `obj[args] = value`
     SubscriptAssign {
-        receiver: Box<Expr>,
+        receiver: Link<Expr>,
         args: Vec<Expr>,
         value: Box<Expr>,
     },
@@ -314,7 +439,7 @@ pub enum ExprKind {
     },
     /// Setter call: `obj.prop = value`
     SetterCall {
-        receiver: Box<Expr>,
+        receiver: Link<Expr>,
         name: String,
         name_span: Span,
         value: Box<Expr>,
@@ -335,7 +460,7 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     /// A bare function call: `name(args)` — only for `call()` on stack values
-    Call { callee: Box<Expr>, args: Vec<Expr> },
+    Call { callee: Link<Expr>, args: Vec<Expr> },
 }
 
 /// A part of string interpolation.

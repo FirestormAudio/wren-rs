@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod code;
 mod codegen_ast;
@@ -41,8 +43,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use hashbrown::HashMap;
 use wren_syntax::ast::{Diagnostic, Severity};
-use wren_syntax::parser::{parse, parse_expression};
+use wren_syntax::parser::{parse_expression_with_limits, parse_with_limits, Limits};
 use wren_syntax::span::Span;
 
 use code::Code;
@@ -69,7 +72,7 @@ pub struct Compiler<'src> {
     /// Compilation context (trait object — backed by CBackendContext)
     pub(crate) vm: &'src dyn CompilationContext,
 
-    /// Source text being compiled (for span → line conversion)
+    /// Source text being compiled, for errors.
     pub(crate) source: &'src str,
 
     /// Saved parent compiler states (index 0 = outermost/root).
@@ -86,9 +89,6 @@ pub struct Compiler<'src> {
     /// Has error occurred
     pub(crate) had_error: bool,
 
-    /// First error location (for reporting)
-    pub(crate) first_error_line: usize,
-
     /// Code of the current function
     pub(crate) code: Code,
 
@@ -99,10 +99,7 @@ pub struct Compiler<'src> {
     pub(crate) scope_depth: i32,
 
     /// Upvalues captured from enclosing functions
-    pub(crate) upvalues: [CompilerUpvalue; MAX_UPVALUES],
-
-    /// Number of upvalues captured
-    pub(crate) num_upvalues: usize,
+    pub(crate) upvalues: Vec<UpvalueCapture>,
 
     /// Current class being compiled (if any)
     pub(crate) enclosing_class: Option<Rc<RefCell<ClassInfo>>>,
@@ -112,6 +109,9 @@ pub struct Compiler<'src> {
 
     /// Module-level variables (only in root compiler)
     pub(crate) module_variables: Vec<ModuleVariable>,
+
+    /// Where each of them is in `module_variables`.
+    pub(crate) module_variable_positions: HashMap<String, usize>,
 
     /// Module-wide debug info for classes (accumulated across all classes, not swapped on push/pop).
     pub(crate) debug_classes: Vec<DebugClass>,
@@ -143,18 +143,14 @@ impl<'src> Compiler<'src> {
             current_span: Span::point(0),
             diagnostics: Vec::new(),
             had_error: false,
-            first_error_line: 0,
             code: Code::default(),
             locals: vec![reserved_local],
             scope_depth: -1,
-            upvalues: [CompilerUpvalue {
-                is_local: false,
-                index: 0,
-            }; MAX_UPVALUES],
-            num_upvalues: 0,
+            upvalues: Vec::new(),
             enclosing_class: None,
             current_loop: None,
             module_variables: Vec::new(),
+            module_variable_positions: HashMap::new(),
             debug_classes: Vec::new(),
             in_function: false,
             num_attributes: 0,
@@ -178,13 +174,11 @@ impl<'src> Compiler<'src> {
             code: core::mem::take(&mut self.code),
             locals: core::mem::take(&mut self.locals),
             scope_depth: self.scope_depth,
-            upvalues: self.upvalues,
-            num_upvalues: self.num_upvalues,
+            upvalues: core::mem::take(&mut self.upvalues),
             enclosing_class: self.enclosing_class.take(),
             current_loop: self.current_loop.take(),
             diagnostics: core::mem::take(&mut self.diagnostics),
             had_error: self.had_error,
-            first_error_line: self.first_error_line,
             in_function: self.in_function,
             num_attributes: self.num_attributes,
             attributes: self.attributes.take(),
@@ -200,16 +194,10 @@ impl<'src> Compiler<'src> {
         };
         self.locals = vec![reserved_local];
         self.scope_depth = -1;
-        self.upvalues = [CompilerUpvalue {
-            is_local: false,
-            index: 0,
-        }; MAX_UPVALUES];
-        self.num_upvalues = 0;
         self.enclosing_class = None;
         self.current_loop = None;
         self.diagnostics = Vec::new();
         self.had_error = false;
-        self.first_error_line = 0;
         self.in_function = true;
         self.num_attributes = 0;
         self.attributes = None;
@@ -228,13 +216,11 @@ impl<'src> Compiler<'src> {
             code: core::mem::take(&mut self.code),
             locals: core::mem::take(&mut self.locals),
             scope_depth: self.scope_depth,
-            upvalues: self.upvalues,
-            num_upvalues: self.num_upvalues,
+            upvalues: core::mem::take(&mut self.upvalues),
             enclosing_class: self.enclosing_class.take(),
             current_loop: self.current_loop.take(),
             diagnostics: core::mem::take(&mut self.diagnostics),
             had_error: self.had_error,
-            first_error_line: self.first_error_line,
             in_function: self.in_function,
             num_attributes: self.num_attributes,
             attributes: self.attributes.take(),
@@ -250,12 +236,10 @@ impl<'src> Compiler<'src> {
         self.locals = parent_state.locals;
         self.scope_depth = parent_state.scope_depth;
         self.upvalues = parent_state.upvalues;
-        self.num_upvalues = parent_state.num_upvalues;
         self.enclosing_class = parent_state.enclosing_class;
         self.current_loop = parent_state.current_loop;
         self.diagnostics = parent_state.diagnostics;
         self.had_error = parent_state.had_error;
-        self.first_error_line = parent_state.first_error_line;
         self.in_function = parent_state.in_function;
         self.num_attributes = parent_state.num_attributes;
         self.attributes = parent_state.attributes;
@@ -317,7 +301,7 @@ impl<'src> Compiler<'src> {
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> Result<CompiledUnit, CompileError> {
-        let parsed = parse(source);
+        let parsed = parse_with_limits(source, limits(vm));
         // Warnings alone don't stop the compilation.
         if parsed
             .diagnostics
@@ -344,7 +328,8 @@ impl<'src> Compiler<'src> {
         vm: &'src dyn CompilationContext,
         source: &'src str,
     ) -> Result<CompiledUnit, CompileError> {
-        let expr = parse_expression(source).map_err(|d| compile_error(vm, source, d))?;
+        let expr = parse_expression_with_limits(source, limits(vm))
+            .map_err(|d| compile_error(vm, source, d))?;
 
         let mut compiler = Compiler::new(vm, source);
         compiler.compile_expr_ast(&expr);
@@ -376,6 +361,14 @@ impl<'src> Compiler<'src> {
                 .into_function(String::from("(script)"), 0, Vec::new()),
             debug_classes: self.debug_classes,
         })
+    }
+}
+
+/// Generating code takes no stack for operators in a row.
+fn limits(vm: &dyn CompilationContext) -> Limits {
+    Limits {
+        nesting: vm.max_nesting(),
+        count_chains: false,
     }
 }
 

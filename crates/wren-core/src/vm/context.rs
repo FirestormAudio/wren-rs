@@ -31,8 +31,8 @@ pub struct CBackendContext {
     /// Method symbol cache: name → symbol index.
     method_symbols: RefCell<HashMap<String, u32>>,
 
-    /// Module variable names → indices.
-    module_variables: RefCell<Vec<String>>,
+    /// The variables that were defined by this compilation.
+    module_variables: RefCell<HashMap<String, usize>>,
 
     /// Interned string constants.
     strings: RefCell<StringPool>,
@@ -57,7 +57,7 @@ impl CBackendContext {
             vm,
             module,
             method_symbols: RefCell::new(HashMap::new()),
-            module_variables: RefCell::new(Vec::new()),
+            module_variables: RefCell::new(HashMap::new()),
             strings: RefCell::new(StringPool::new()),
             functions: RefCell::new(FunctionPool::new()),
         }
@@ -107,11 +107,8 @@ impl CompilationContext for CBackendContext {
     }
 
     fn find_module_variable(&self, name: &str) -> Option<usize> {
-        {
-            let vars = self.module_variables.borrow();
-            if let Some(pos) = vars.iter().position(|v| v == name) {
-                return Some(pos);
-            }
+        if let Some(&index) = self.module_variables.borrow().get(name) {
+            return Some(index);
         }
 
         let idx = unsafe {
@@ -135,8 +132,8 @@ impl CompilationContext for CBackendContext {
 
     fn define_module_variable(&self, name: &str) -> usize {
         let mut vars = self.module_variables.borrow_mut();
-        if let Some(idx) = vars.iter().position(|v| v == name) {
-            return idx;
+        if let Some(&index) = vars.get(name) {
+            return index;
         }
 
         let idx = unsafe {
@@ -149,19 +146,11 @@ impl CompilationContext for CBackendContext {
         };
 
         let idx = idx as usize;
-        if vars.len() <= idx {
-            vars.resize(idx + 1, String::new());
-        }
-        vars[idx] = name.to_string();
+        vars.insert(name.to_string(), idx);
         idx
     }
 
-    fn init_module_variables(&self, count: usize) {
-        let mut vars = self.module_variables.borrow_mut();
-        if vars.len() < count {
-            vars.resize(count, String::new());
-        }
-    }
+    fn init_module_variables(&self, _count: usize) {}
 
     fn module_name(&self) -> String {
         // SAFETY: the module is alive, and its name is NUL-terminated.

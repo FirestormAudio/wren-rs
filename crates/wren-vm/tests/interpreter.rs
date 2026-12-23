@@ -544,8 +544,8 @@ if (1 < 2) {
     assert_eq!(
         trace,
         [
-            ("main", 4, "<block>"),
-            ("main", 3, "run(_)"),
+            ("main", 5, "<block>"),
+            ("main", 6, "run(_)"),
             ("main", 11, "(script)")
         ]
     );
