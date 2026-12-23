@@ -86,3 +86,22 @@ about the Deluge.
 ```sh
 cargo run --release --target armv7-unknown-linux-gnueabihf
 ```
+
+## Results
+
+On a Deluge on 23 December 2026, at 390 MHz (measured), with all caches on:
+
+| | C ms | Rust ms | ratio | peak heap KiB, C / Rust | longest GC ms, C / Rust |
+|---|---|---|---|---|---|
+| fib | 1555.3 | 1186.2 | 0.76 | 131 / 232 | 0 / 0 |
+| for | 174.5 | 120.3 | 0.69 | 895 / 902 | 0 / 0 |
+| method_call | 1567.7 | 1581.7 | 1.01 | 143 / 250 | 0 / 0 |
+| binary_trees | 1437.0 | 1070.0 | 0.74 | 1013 / 1143 | 18.3 / 1.8 |
+| delta_blue | 4198.1 | 3904.7 | 0.93 | 1001 / 1244 | 24.5 / 6.8 |
+| map_numeric | 176.8 | 105.0 | 0.59 | 844 / 905 | 2.0 / 0 |
+| map_string | 238.1 | 179.5 | 0.75 | 1041 / 1180 | 16.8 / 12.4 |
+| fibers | 17.0 | 18.5 | 1.09 | 590 / 480 | 0 / 0 |
+| yield | 281.7 | 342.5 | 1.22 | 128 / 232 | 0 / 0 |
+| new VM | 13.2 | 19.8 | 1.49 | 125 / 232 | |
+
+The times are medians. All output was the same.
