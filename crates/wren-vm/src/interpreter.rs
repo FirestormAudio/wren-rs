@@ -660,7 +660,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                                     collect!();
                                 }
                                 let values = [values[0], values[1]];
-                                switch!(vm.switch(&mut stack, here!(), at + 1, action, values));
+                                switch!(vm.rarely_switch(&mut stack, here!(), at + 1, action, values));
                             }
                             Method::GetField(field) => {
                                 let Some(result) = vm.get_field(values[0], field) else {

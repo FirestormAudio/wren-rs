@@ -178,6 +178,20 @@ impl Vm {
         Some(self.resume(stack, next?, argument))
     }
 
+    /// [`Vm::switch`] for where that is unlikely.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rarely_switch(
+        &mut self,
+        stack: &mut Vec<Value>,
+        here: Frame,
+        top: usize,
+        action: Switch,
+        values: [Value; 2],
+    ) -> Option<Frame> {
+        self.switch(stack, here, top, action, values)
+    }
+
     /// Check that a fiber can run, and raise an error if not.
     #[inline(always)]
     fn prepare(&mut self, id: Id<Fiber>, action: Switch) -> bool {
