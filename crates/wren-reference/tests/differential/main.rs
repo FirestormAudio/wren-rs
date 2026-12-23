@@ -143,10 +143,10 @@ fn run_wren_vm(source: &str) -> Outcome {
         .collect();
     let mut vm = wren_vm::Vm::new(wren_vm::Config {
         write: Box::new(move |text| out.borrow_mut().extend_from_slice(text)),
-        load_module: Box::new(move |name| {
+        load_module: Some(Box::new(move |name| {
             let found = modules.iter().find(|module| module.0 == name);
             found.map(|module| module.1.clone())
-        }),
+        })),
         compile_error: Box::new(move |error| {
             let line = error.line(&error.diagnostics[0]);
             writeln!(errors.borrow_mut(), "compile error in line {line}").unwrap();
@@ -170,7 +170,7 @@ fn run_wren_vm(source: &str) -> Outcome {
                 calls.map(|call| format!("{}:{} {}", call.module, call.line, call.function)),
             );
         }
-        Err(wren_vm::Error::Compile(_)) => return Outcome::compile_error(),
+        Err(_) => return Outcome::compile_error(),
     }
     Outcome {
         output: String::from_utf8_lossy(&output).into_owned(),

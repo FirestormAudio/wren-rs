@@ -842,6 +842,7 @@ fn code_nests_up_to_the_limit() {
     }
 }
 
+#[cfg(feature = "random")]
 #[test]
 fn built_in_code_is_not_limited() {
     let config = Config {

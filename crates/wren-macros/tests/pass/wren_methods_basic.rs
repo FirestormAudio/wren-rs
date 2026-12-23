@@ -15,6 +15,12 @@ impl Calculator {
         self.result = a + b;
     }
 
+    /// These parameters have names that are keywords in Wren.
+    #[wren]
+    fn keywords(&self, this: f64, r#in: f64, last: f64) -> f64 {
+        this + r#in + last
+    }
+
     #[wren(getter)]
     fn get_result(&self) -> f64 {
         self.result
@@ -25,5 +31,6 @@ fn main() {
     let wren_code = Calculator::to_wren();
     assert!(wren_code.contains("foreign class Calculator"));
     assert!(wren_code.contains("foreign add("));
+    assert!(wren_code.contains("foreign keywords(arg0, arg1, last)"));
     assert!(wren_code.contains("foreign get_result"));
 }

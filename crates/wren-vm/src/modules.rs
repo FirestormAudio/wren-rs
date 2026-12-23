@@ -7,6 +7,7 @@ mod random;
 
 use alloc::borrow::Cow;
 use alloc::format;
+#[cfg(feature = "meta")]
 use alloc::string::String;
 
 use crate::heap::Closure;
@@ -48,7 +49,11 @@ impl Vm {
         let importer = self.module_of(importer);
         let importer = self.program.modules[importer].name.clone();
         let importer = importer.unwrap_or_default();
-        let Some(name) = (self.config.resolve_module)(&importer, &name) else {
+        let resolved = match &mut self.config.resolve_module {
+            Some(resolve) => resolve(&importer, &name),
+            None => Some(name.clone()),
+        };
+        let Some(name) = resolved else {
             return self.raise(&format!(
                 "Could not resolve module '{name}' imported from '{importer}'."
             ));
@@ -59,7 +64,9 @@ impl Vm {
         }
 
         let mut find_foreign = None;
-        let source = match (self.config.load_module)(&name) {
+        let load = self.config.load_module.as_mut();
+        let source = load.and_then(|load| load(&name));
+        let source = match source.or_else(|| self.host.declarations(&name)) {
             Some(source) => Cow::Owned(source),
             None => match BUILT_IN.iter().find(|module| module.name == name) {
                 Some(module) => {
@@ -105,6 +112,7 @@ impl Vm {
         self.functions[self.heap.closure(closure).function.0 as usize].module
     }
 
+    #[cfg(feature = "meta")]
     /// The text of a string up to the first NUL, which is where it ends for
     /// upstream's foreign methods.
     fn c_string(&self, value: Value) -> Option<String> {

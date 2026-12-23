@@ -10,7 +10,9 @@ description = "VM for the Wren programming language in safe Rust"
 readme = "README.md"
 
 [features]
-default = ["meta", "random"]
+default = ["macros", "meta", "random"]
+## The macros that make Rust types usable as foreign classes.
+macros = ["dep:wren-macros"]
 ## The module `meta`, which compiles code at run time.
 meta = []
 ## The module `random`.
@@ -20,6 +22,7 @@ random = []
 hashbrown = "0.16"
 libm = "0.2"
 wren-compiler = { workspace = true }
+wren-macros = { workspace = true, optional = true }
 wren-syntax = { workspace = true }
 
 [dev-dependencies]

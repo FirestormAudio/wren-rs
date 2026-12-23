@@ -1,6 +1,7 @@
 //! The module `random`.
 
-use alloc::boxed::Box;
+use alloc::rc::Rc;
+use core::cell::{RefCell, RefMut};
 
 use crate::heap::{Class, Foreign};
 use crate::modules::{BuiltIn, ALLOCATE};
@@ -89,18 +90,17 @@ fn allocate(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
     };
     let object = Foreign {
         class: Some(class),
-        data: Box::new(Well512::default()),
+        data: Some(Rc::new(RefCell::new(Well512::default()))),
     };
     Ok(vm.heap.new_foreign(object).into())
 }
 
-fn generator(vm: &mut Vm, this: Value) -> Result<&mut Well512, Raised> {
-    let is_generator = |id| vm.heap.foreign(id).data.is::<Well512>();
-    let Some(id) = this.as_object().filter(|&id| is_generator(id)) else {
+fn generator(vm: &mut Vm, this: Value) -> Result<RefMut<'_, Well512>, Raised> {
+    if vm.foreign_cell::<Well512>(this).is_none() {
         return vm.raise("Receiver must be a Random.");
-    };
-    let data = &mut vm.heap.foreign_mut(id).data;
-    Ok(data.downcast_mut().expect("it was checked"))
+    }
+    let cell = vm.foreign_cell(this).expect("it was checked");
+    Ok(cell.borrow_mut())
 }
 
 /// Always gives another sequence, even if the clock stands still.
@@ -137,7 +137,7 @@ fn seed_from_state(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
 
 /// A number from 0 to 1, without 1, that uses all 53 bits of precision.
 fn float(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
-    let generator = generator(vm, args[0])?;
+    let mut generator = generator(vm, args[0])?;
     let high = u64::from(generator.next()) << 21;
     let low = u64::from(generator.next()) & ((1 << 21) - 1);
     let range = (1u64 << 53) as f64;

@@ -1,13 +1,14 @@
 //! Runs the instructions.
 
 use alloc::vec::Vec;
+use core::hint::black_box;
 use core::mem::take;
 
 use crate::builtins::map;
 use crate::bytecode::{op, Word, NO_CONSTANT};
 use crate::error::{Error, RuntimeError};
-use crate::fibers::{Fiber, Invoked};
 use crate::heap::{Class, Closure, Instance, List, Map, Method, Range, Upvalue};
+use crate::host::Call;
 use crate::loader::WINDOW;
 use crate::symbols::operator;
 use crate::value::{Id, Kind, Value};
@@ -52,23 +53,16 @@ impl Vm {
         self.program.modules[module].find_foreign = None;
         let function = self.load(module, source, false);
         let function = function.map_err(Error::Compile)?;
-        self.call(function).map_err(Error::Runtime)
-    }
-
-    /// Run a function without parameters.
-    pub(crate) fn call(&mut self, function: FunctionId) -> Result<(), RuntimeError> {
-        let closure = self.heap.new_closure(Closure {
-            function,
-            ..Closure::default()
-        });
-        run(self, closure).map_err(|Raised| self.take_error())
+        self.run_function(function)
     }
 
     /// The error that stopped the interpreter. Leaves the VM ready to run again.
-    fn take_error(&mut self) -> RuntimeError {
+    pub(crate) fn take_error(&mut self) -> RuntimeError {
+        let mut trace = take(&mut self.host.trace);
+        trace.extend(self.stack_trace());
         let error = RuntimeError {
             message: self.error_text(),
-            trace: self.stack_trace(),
+            trace,
         };
         let stack = take(&mut self.stack);
         self.leave(&stack);
@@ -78,12 +72,47 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn method(&self, class: Id<Class>, symbol: u16) -> Method {
+    fn find_method(&self, class: Id<Class>, symbol: u16) -> Method {
         let methods = &self.heap.class(class).methods;
         methods
             .get(usize::from(symbol))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Call a foreign method that can't call Wren, or raise an error if there is no
+    /// method for `symbol`. The receiver and the arguments start at the stack slot
+    /// `first`, which gets the result. Returns `here`, where the caller continues.
+    ///
+    /// The interpreter is slower if it does more of this itself.
+    #[cold]
+    #[inline(never)]
+    fn call_foreign(
+        &mut self,
+        stack: &mut [Value],
+        here: Frame,
+        method: Method,
+        symbol: u16,
+        first: u32,
+        args: u8,
+    ) -> Frame {
+        let first = first as usize;
+        let values = &stack[first..=first + usize::from(args)];
+        if let Method::Foreign(method) = method {
+            match method(Call::new(self, values)) {
+                Ok(result) => stack[first] = result.value(),
+                Err(error) => {
+                    let _ = self.raise_error(error);
+                }
+            }
+        } else {
+            self.method_not_found(self.class_of(values[0]), symbol);
+        }
+        // Copying it as a whole is slow, as the caller just wrote each field.
+        Frame {
+            ip: black_box(here.ip),
+            ..here
+        }
     }
 
     #[cold]
@@ -102,7 +131,7 @@ impl Vm {
     fn equal(&self, symbol: u16, a: Value, b: Value) -> Option<bool> {
         if matches!(a.kind(), Some(Kind::Instance | Kind::Class | Kind::Foreign)) {
             // The only primitive that these can have is that of `Object`.
-            let Method::Primitive(_) = self.method(self.class_of(a), symbol) else {
+            let Method::Primitive(_) = self.find_method(self.class_of(a), symbol) else {
                 return None;
             };
         }
@@ -232,16 +261,9 @@ fn remainder(a: Value, b: Value) -> Option<Value> {
     (a != 0 && b != 0).then(|| Value::number((a % b) as f64))
 }
 
-/// Run a closure in a new fiber. It must not expect arguments. If there is an error
+/// Run the code from `next` on, until no fiber is left to run. If there is an error
 /// that no fiber catches, [`Vm::frames`] are left as they were at that time.
-fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<(), Raised> {
-    let fiber = vm.heap.new_fiber(Fiber {
-        invoked: Invoked::Root,
-        ..Fiber::new(closure)
-    });
-    let mut stack = take(&mut vm.stack);
-    let mut next = vm.resume(&mut stack, fiber, Value::NULL);
-    vm.stack = stack;
+pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
     while let Err(Raised) = execute(vm, next) {
         let mut stack = take(&mut vm.stack);
         let caller = vm.unwind(&mut stack);
@@ -252,6 +274,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<(), Raised> {
 }
 
 /// Run the code from `start` on, until a fiber fails or none is left to run.
+#[inline(never)]
 fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
     // Being local variables lets the compiler keep them in registers.
     let mut code = take(&mut vm.program.code);
@@ -631,7 +654,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         let Some(superclass) = superclass.as_object::<Class>() else {
                             unreachable!("methods are bound before they are called");
                         };
-                        let method = vm.method(superclass, symbol);
+                        let method = vm.find_method(superclass, symbol);
                         if let Method::None = method {
                             vm.method_not_found(superclass, symbol);
                             fail!();
@@ -652,7 +675,8 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         };
                         let class = superclass.unwrap_or_else(|| vm.class_of(values[0]));
                         let symbol = u16::from_le_bytes([next.b(), next.c()]);
-                        match vm.method(class, symbol) {
+                        let method = vm.find_method(class, symbol);
+                        match method {
                             Method::Primitive(method) => {
                                 let Ok(result) = method(vm, values[0], values[1], values[2]) else {
                                     fail!();
@@ -698,6 +722,17 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                                 stack[at] = values[1];
                                 frame = window(&mut stack, base);
                                 continue 'run;
+                            }
+                            Method::Foreign(_) => {
+                                let next = vm.call_foreign(
+                                    &mut stack,
+                                    here!(),
+                                    method,
+                                    symbol,
+                                    position,
+                                    word.b(),
+                                );
+                                switch!(Some(next));
                             }
                             Method::None => {
                                 vm.method_not_found(class, symbol);
@@ -780,7 +815,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 };
 
                 let class = vm.class_of(frame[usize::from(at)]);
-                (at, args, symbol, vm.method(class, symbol))
+                (at, args, symbol, vm.find_method(class, symbol))
             };
 
             let receiver = frame[usize::from(at)];
@@ -833,10 +868,17 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                     frame[usize::from(at)] = value;
                     continue 'run;
                 }
-                Method::None => {
-                    // Calls to `super` already failed.
-                    vm.method_not_found(vm.class_of(receiver), symbol);
-                    fail!();
+                // Calls to `super` already failed if there is no method.
+                Method::Foreign(_) | Method::None => {
+                    let first = base + u32::from(at);
+                    switch!(Some(vm.call_foreign(
+                        &mut stack,
+                        here!(),
+                        method,
+                        symbol,
+                        first,
+                        args
+                    )));
                 }
             }
         };

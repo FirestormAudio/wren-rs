@@ -1920,6 +1920,7 @@ dependencies = [
  "libm",
  "libtest-mimic",
  "wren-compiler",
+ "wren-macros",
  "wren-syntax",
 ]
 

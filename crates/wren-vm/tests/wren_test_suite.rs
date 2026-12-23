@@ -139,7 +139,7 @@ impl Expected {
                     ));
                 }
             }
-            (Err(Error::Runtime(error)), None) => return Err(error.to_string()),
+            (Err(error), _) => return Err(error.to_string()),
             (Ok(()), None) if self.compile_errors.is_empty() => (),
             (Ok(()), _) => return Err("an error was expected".into()),
         }
@@ -216,16 +216,16 @@ fn interpret(module: &str, source: &str, root: PathBuf) -> (String, Result<(), E
     let mut vm = Vm::new(Config {
         write: Box::new(move |text| written.borrow_mut().extend_from_slice(text)),
         // Errors mention other names as they are in the import.
-        resolve_module: Box::new(|importer, name| {
+        resolve_module: Some(Box::new(|importer, name| {
             Some(if modules::is_relative(name) {
                 modules::resolve_import(importer, importer, name)
             } else {
                 name.into()
             })
-        }),
-        load_module: Box::new(move |name| {
+        })),
+        load_module: Some(Box::new(move |name| {
             std::fs::read_to_string(root.join(modules::module_file(name))).ok()
-        }),
+        })),
         // A script that never stops should not use up all memory before the timeout.
         max_heap_size: 1 << 30,
         ..Config::default()
