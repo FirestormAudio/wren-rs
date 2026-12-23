@@ -3,7 +3,6 @@
 use std::any::TypeId;
 use std::cell::{Ref, RefCell, RefMut};
 use std::marker::PhantomData;
-use std::os::raw::c_int;
 use std::ptr;
 use std::slice;
 
