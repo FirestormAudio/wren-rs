@@ -65,6 +65,24 @@ fn run(script: &str) -> (Result<(), String>, String) {
     (result, text)
 }
 
+fn nested_closures(depth: usize) -> String {
+    let mut body = "System.print(\"x\")".to_string();
+    for _ in 0..depth {
+        body = format!("Fn.new {{\n{body}\n}}.call()");
+    }
+    body
+}
+
+/// The C VM has room for eight temporary roots.
+#[test]
+fn deeply_nested_closures_do_not_overflow_the_root_stack() {
+    for depth in [6, 7, 12, 40] {
+        let (result, output) = run(&nested_closures(depth));
+        assert_eq!(result, Ok(()), "depth {depth}");
+        assert_eq!(output, "x\n", "depth {depth}");
+    }
+}
+
 #[test]
 fn argument_of_the_wrong_type_is_a_wren_error() {
     for arg in ["12", "null", "true", "[]", "Greeter"] {

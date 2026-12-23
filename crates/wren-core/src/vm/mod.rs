@@ -375,16 +375,7 @@ unsafe extern "C" fn compile_module_trampoline(
 
     // Build the C ObjFn tree.
     let string_pool = ctx.string_pool_inner();
-    match unsafe {
-        build_c_function_static(
-            vm,
-            c_module,
-            &function,
-            &serialized,
-            &string_pool,
-            &function_pool,
-        )
-    } {
+    match unsafe { build_c_function_static(vm, c_module, &function, &serialized, &string_pool) } {
         Ok(c_fn) => c_fn,
         Err(e) => {
             log::error!("Failed to build C function for imported module: {e}");
@@ -398,14 +389,30 @@ unsafe extern "C" fn compile_module_trampoline(
 /// This is the same logic as `CWrenVm::build_c_function()` but callable as
 /// a standalone function so the compile-module trampoline can use it without
 /// requiring a `CWrenVm` reference.
-#[allow(clippy::only_used_in_recursion)]
 unsafe fn build_c_function_static(
     vm: *mut ffi::WrenVM,
     c_module: *mut ffi::ObjModule,
     function: &ObjFunction,
     serialized: &SerializedFunction,
     string_pool: &crate::pools::StringPool,
-    function_pool: &crate::pools::FunctionPool,
+) -> Result<*mut ffi::ObjFn> {
+    unsafe {
+        let c_fn = new_c_function(vm, c_module, function, serialized)?;
+        // The C VM has room for only eight temporary roots, so this is the only
+        // one taken here: nested functions are reachable through their parent.
+        ffi::shimPushRoot(vm, c_fn);
+        let result = fill_c_function(vm, c_module, c_fn, function, serialized, string_pool);
+        ffi::shimPopRoot(vm);
+        result.map(|()| c_fn)
+    }
+}
+
+/// Allocate an empty, unrooted C `ObjFn` for `function`.
+unsafe fn new_c_function(
+    vm: *mut ffi::WrenVM,
+    c_module: *mut ffi::ObjModule,
+    function: &ObjFunction,
+    serialized: &SerializedFunction,
 ) -> Result<*mut ffi::ObjFn> {
     let c_fn = unsafe {
         ffi::shimNewFunction(
@@ -419,14 +426,22 @@ unsafe fn build_c_function_static(
     if c_fn.is_null() {
         return Err(CBackendError::NullPointer("shimNewFunction"));
     }
+    Ok(c_fn)
+}
 
-    unsafe { ffi::shimPushRoot(vm, c_fn) };
-
+/// Fill in `c_fn`, which must be reachable by the garbage collector.
+unsafe fn fill_c_function(
+    vm: *mut ffi::WrenVM,
+    c_module: *mut ffi::ObjModule,
+    c_fn: *mut ffi::ObjFn,
+    function: &ObjFunction,
+    serialized: &SerializedFunction,
+    string_pool: &crate::pools::StringPool,
+) -> Result<()> {
     // Set debug name.
     if let Some(ref name) = function.name {
-        let c_name = CString::new(name.as_str()).unwrap();
         unsafe {
-            ffi::shimSetFunctionName(vm, c_fn, c_name.as_ptr(), name.len() as c_int);
+            ffi::shimSetFunctionName(vm, c_fn, name.as_ptr().cast(), name.len() as c_int);
         }
     }
 
@@ -438,17 +453,19 @@ unsafe fn build_c_function_static(
             .find(|(idx, _, _)| *idx == const_idx as u16);
 
         if let Some((_idx, nested_serialized, nested_fn)) = is_nested_fn {
-            let nested_c_fn = unsafe {
-                build_c_function_static(
+            unsafe {
+                // Attach the child before filling it in, so that it is reachable.
+                let nested = new_c_function(vm, c_module, nested_fn, nested_serialized)?;
+                ffi::shimAddFnConstant(vm, c_fn, nested);
+                fill_c_function(
                     vm,
                     c_module,
+                    nested,
                     nested_fn,
                     nested_serialized,
                     string_pool,
-                    function_pool,
-                )?
-            };
-            unsafe { ffi::shimAddFnConstant(vm, c_fn, nested_c_fn) };
+                )?;
+            }
         } else {
             unsafe { add_constant_to_c_fn_static(vm, c_fn, value, string_pool) };
         }
@@ -500,8 +517,7 @@ unsafe fn build_c_function_static(
         }
     }
 
-    unsafe { ffi::shimPopRoot(vm) };
-    Ok(c_fn)
+    Ok(())
 }
 
 /// Add a Rust `Value` as a constant in a C function's constant pool (free function version).
@@ -855,13 +871,7 @@ impl CWrenVm {
 
         // 6. Load into the C VM and execute.
         let string_pool = ctx.string_pool_inner();
-        self.load_and_execute(
-            c_module,
-            &function,
-            &serialized,
-            &string_pool,
-            &function_pool,
-        )
+        self.load_and_execute(c_module, &function, &serialized, &string_pool)
     }
 
     /// Execute pre-compiled Rust IR on the C VM.
@@ -894,7 +904,7 @@ impl CWrenVm {
 
         let serialized =
             serialize::serialize(&function, function_pool, &serialize::LineTable::empty());
-        self.load_and_execute(c_module, &function, &serialized, string_pool, function_pool)
+        self.load_and_execute(c_module, &function, &serialized, string_pool)
     }
 
     /// Load serialized bytecode into the C VM and execute it.
@@ -904,11 +914,10 @@ impl CWrenVm {
         function: &ObjFunction,
         serialized: &SerializedFunction,
         string_pool: &crate::pools::StringPool,
-        function_pool: &crate::pools::FunctionPool,
     ) -> Result<()> {
         unsafe {
             let c_fn =
-                self.build_c_function(c_module, function, serialized, string_pool, function_pool)?;
+                build_c_function_static(self.vm, c_module, function, serialized, string_pool)?;
 
             let result = ffi::shimRunClosure(self.vm, c_fn);
 
@@ -943,30 +952,6 @@ impl CWrenVm {
     #[cfg(feature = "debug")]
     pub fn detach_debugger(&mut self) {
         debug::uninstall();
-    }
-
-    /// Recursively build C `ObjFn` objects from serialized bytecode.
-    ///
-    /// # Safety
-    /// Caller ensures `c_module` is valid.
-    unsafe fn build_c_function(
-        &self,
-        c_module: *mut ffi::ObjModule,
-        function: &ObjFunction,
-        serialized: &SerializedFunction,
-        string_pool: &crate::pools::StringPool,
-        function_pool: &crate::pools::FunctionPool,
-    ) -> Result<*mut ffi::ObjFn> {
-        unsafe {
-            build_c_function_static(
-                self.vm,
-                c_module,
-                function,
-                serialized,
-                string_pool,
-                function_pool,
-            )
-        }
     }
 }
 
