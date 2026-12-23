@@ -442,6 +442,7 @@ fn instructions_that_run_again_count_once() {
             for (i in 1..100) {
                 // With this one, the next one doesn't fit.
                 var copy = text[-1..-500000]
+                copy = null
                 copy = text[-1..0]
                 copy = null
             }";

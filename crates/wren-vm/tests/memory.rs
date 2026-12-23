@@ -878,19 +878,19 @@ fn a_module_is_loaded_once() {
 
 #[test]
 fn garbage_does_not_keep_a_module_from_loading() {
-    let module: String = (0..60)
-        .map(|number| {
-            let name = number % 50;
-            format!(
-                "class A{number} {{
-                  construct new(x) {{ _x = x }}
-                  x {{ _x }}
-                  foo{name}(y) {{ [_x, y, \"text\"] }}
-                }}
-                "
-            )
-        })
-        .collect();
+    let mut module = String::new();
+    for number in 0..60 {
+        let name = number % 50;
+        writeln!(
+            module,
+            "class A{number} {{
+              construct new(x) {{ _x = x }}
+              x {{ _x }}
+              foo{name}(y) {{ [_x, y, \"text\"] }}
+            }}"
+        )
+        .unwrap();
+    }
     // Some objects stay between the garbage.
     let source = "
         var kept = []
