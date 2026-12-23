@@ -31,4 +31,4 @@ assert_eq!(index.occurrences(&symbol).len(), 2);
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for details.

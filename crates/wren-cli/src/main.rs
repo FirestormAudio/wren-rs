@@ -21,8 +21,6 @@ use std::env;
 use std::fs;
 use std::process;
 
-#[cfg(feature = "inspect")]
-use wren_cli::parse_inspect;
 use wren_cli::{Options, USAGE};
 use wren_core::{modules, WrenError};
 
@@ -45,7 +43,7 @@ fn main() {
     }
 
     #[cfg(feature = "inspect")]
-    if let Some(port) = parse_inspect(&args) {
+    if let Some(port) = options.inspect {
         match options.script {
             Some(path) => {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));

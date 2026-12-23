@@ -289,6 +289,8 @@ extern "C" {
         length: c_int,
     ) -> c_int;
 
+    pub fn shimHasMethodSymbol(vm: *mut WrenVM, signature: *const c_char, length: usize) -> bool;
+
     pub fn shimMakeClosureHandle(vm: *mut WrenVM, func: *mut ObjFn) -> *mut WrenHandle;
 
     pub fn shimRunClosure(vm: *mut WrenVM, func: *mut ObjFn) -> WrenInterpretResult;
@@ -305,9 +307,11 @@ extern "C" {
     pub fn shimHasCallingModule(vm: *mut WrenVM) -> bool;
 
     pub fn shimSlots(vm: *mut WrenVM) -> *const u64;
+    pub fn shimTruncateSlots(vm: *mut WrenVM, count: c_int);
+
     pub fn shimSlotValue(vm: *mut WrenVM, slot: c_int) -> u64;
     pub fn shimSetSlotValue(vm: *mut WrenVM, slot: c_int, value: u64);
-    pub fn shimValueString(value: u64, length: *mut c_int) -> *const c_char;
+    pub fn shimValueString(value: u64, length: *mut u32) -> *const c_char;
     pub fn shimValueList(value: u64, elements: *mut *const u64, count: *mut c_int) -> bool;
     pub fn shimValueMap(
         value: u64,

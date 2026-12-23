@@ -6,8 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "VM for the Wren programming language in safe Rust"
 readme = "README.md"
+# The tests share files with other crates of the workspace, and so only work in it.
+exclude = ["/benches", "/tests"]
 
 [features]
 default = ["macros", "meta", "random"]

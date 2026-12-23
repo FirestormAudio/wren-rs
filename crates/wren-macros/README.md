@@ -61,4 +61,4 @@ See [`crates/wren/examples/`](../wren/examples/) for complete working examples.
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for details.

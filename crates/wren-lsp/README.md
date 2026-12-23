@@ -31,4 +31,4 @@ A companion VS Code extension is available in [`editors/vscode/`](../../editors/
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for details.

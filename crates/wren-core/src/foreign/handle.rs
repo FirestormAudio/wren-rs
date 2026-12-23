@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::error::WrenResult;
 use crate::vm::{ffi, handle_table, CWrenVm};
 
-use super::{parameter_count, Args, Value, WrenSlotApi};
+use super::{is_signature, new_call_handle, parameter_count, Args, Value, WrenSlotApi};
 
 /// The handles of a VM that release themselves. It can outlive the VM.
 pub(crate) struct HandleTable {
@@ -119,14 +119,19 @@ impl Handle {
         signature: &str,
         args: A,
     ) -> WrenResult<Value<'a>> {
+        if !is_signature(signature) {
+            return Err(format!("{signature:?} is not the signature of a method.").into());
+        }
         let expected = parameter_count(signature);
         if expected != A::COUNT {
-            let message = format!("{signature} has {expected} parameters, not {}", A::COUNT);
+            let message = format!("{signature} has {expected} parameters, not {}.", A::COUNT);
             return Err(message.into());
         }
-        let method = vm.make_call_handle(signature);
+        // SAFETY: the VM is live, and the signature is valid. There are fewer
+        // arguments than there can be parameters.
+        let method = unsafe { new_call_handle(vm.raw(), signature) };
         if method.is_null() {
-            return Err(format!("{signature:?} is not the signature of a method").into());
+            return Err("There are too many different methods.".into());
         }
         // SAFETY: the handle was just created, and is not used again.
         unsafe {
@@ -156,7 +161,7 @@ impl Handle {
             WrenSlotApi::call(vm, method)?;
         }
         if vm.get_slot_count() == 0 {
-            return Err("the function yielded instead of returning".into());
+            return Err("The function yielded instead of returning.".into());
         }
         Ok(())
     }

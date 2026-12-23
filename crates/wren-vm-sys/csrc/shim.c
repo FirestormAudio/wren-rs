@@ -195,6 +195,14 @@ int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length)
                                 signature, (size_t)length);
 }
 
+bool shimHasMethodSymbol(WrenVM* vm, const char* signature, size_t length)
+{
+    // Finding a symbol takes long.
+    if (vm->methodNames.count <= MAX_METHODS) return true;
+    int symbol = wrenSymbolTableFind(&vm->methodNames, signature, length);
+    return symbol != -1 && symbol <= MAX_METHODS;
+}
+
 // ── Execution ──────────────────────────────────────────────────────────
 
 WrenHandle* shimMakeClosureHandle(WrenVM* vm, ObjFn* fn)
@@ -442,6 +450,15 @@ void shimTypedFinalizer(void* data)
     ((ShimForeignHeader*)data)->drop(data);
 }
 
+void shimFinalize(WrenVM* vm, WrenFinalizerFn finalizer, void* data)
+{
+    ShimUserData* user = (ShimUserData*)vm->config.userData;
+    bool before = user->lent;
+    user->lent = true;
+    finalizer(data);
+    user->lent = before;
+}
+
 // Whether [classObj] was bound with shimTypedFinalizer, which means that every
 // instance of it starts with a ShimForeignHeader.
 static bool isTypedForeignClass(WrenVM* vm, ObjClass* classObj)
@@ -501,6 +518,11 @@ const uint64_t* shimSlots(WrenVM* vm)
     return vm->apiStack;
 }
 
+void shimTruncateSlots(WrenVM* vm, int count)
+{
+    if (count < wrenGetSlotCount(vm)) vm->fiber->stackTop = vm->apiStack + count;
+}
+
 uint64_t shimSlotValue(WrenVM* vm, int slot)
 {
     return vm->apiStack[slot];
@@ -511,10 +533,10 @@ void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value)
     vm->apiStack[slot] = value;
 }
 
-const char* shimValueString(uint64_t value, int* length)
+const char* shimValueString(uint64_t value, uint32_t* length)
 {
     if (!IS_STRING(value)) return NULL;
-    *length = (int)AS_STRING(value)->length;
+    *length = AS_STRING(value)->length;
     return AS_CSTRING(value);
 }
 

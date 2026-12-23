@@ -74,6 +74,10 @@ int shimModuleVariableCount(ObjModule* module);
 // Intern a method signature in vm->methodNames. Returns its symbol index.
 int shimEnsureMethodSymbol(WrenVM* vm, const char* signature, int length);
 
+// Whether instructions can refer to the method, which wrenMakeCallHandle()
+// requires. They only have 16 bits for it.
+bool shimHasMethodSymbol(WrenVM* vm, const char* signature, size_t length);
+
 // ── Execution ──────────────────────────────────────────────────────────
 
 // Create a WrenHandle* wrapping an ObjClosure for the given ObjFn.
@@ -113,12 +117,17 @@ void shimTypedFinalizer(void* data);
 // Whether [slot] holds a class bound with shimTypedFinalizer.
 bool shimSlotIsTypedClass(WrenVM* vm, int slot);
 
-// The start of the user data of each VM that has typed foreign objects.
+// The start of the user data of each VM that has foreign objects.
 typedef struct
 {
     // The symbol of the finalizers, or -1 if it is not known yet.
     int finalizeSymbol;
+    // Whether the host can't use the VM now, as in a finalizer.
+    bool lent;
 } ShimUserData;
+
+// Call [finalizer]. build.rs makes wren_vm.c use this for all finalizers.
+void shimFinalize(WrenVM* vm, WrenFinalizerFn finalizer, void* data);
 
 // Whether the value in [slot] can be used as a key in a map.
 bool shimSlotIsMapKey(WrenVM* vm, int slot);
@@ -130,11 +139,14 @@ bool shimSlotIsMapKey(WrenVM* vm, int slot);
 // All slots. They move when more are created.
 const uint64_t* shimSlots(WrenVM* vm);
 
+// Remove all slots from [count] on.
+void shimTruncateSlots(WrenVM* vm, int count);
+
 uint64_t shimSlotValue(WrenVM* vm, int slot);
 void shimSetSlotValue(WrenVM* vm, int slot, uint64_t value);
 
 // The bytes of a string, or NULL if [value] isn't one.
-const char* shimValueString(uint64_t value, int* length);
+const char* shimValueString(uint64_t value, uint32_t* length);
 
 // Get the elements of a list. Returns false if [value] isn't one.
 bool shimValueList(uint64_t value, const uint64_t** elements, int* count);
