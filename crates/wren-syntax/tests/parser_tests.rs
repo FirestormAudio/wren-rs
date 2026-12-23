@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use wren_syntax::ast::{
     AssignTarget, BinaryOp, DefinitionKind, ExprKind, InterpolationPart, MethodBody, SignatureKind,
-    StmtKind, SuperExpr, UnaryOp,
+    StmtKind, UnaryOp,
 };
 use wren_syntax::parser::parse;
 
@@ -867,8 +867,8 @@ fn test_super_named() {
     match &defs[0].kind {
         DefinitionKind::Statement(stmt) => match &stmt.kind {
             StmtKind::Expression(e) => match &e.kind {
-                ExprKind::Super(SuperExpr::Named { method, .. }) => {
-                    assert_eq!(method, "speak");
+                ExprKind::Super(call) => {
+                    assert_eq!(call.method.as_ref().unwrap().0, "speak");
                 }
                 other => panic!("{other:?}"),
             },

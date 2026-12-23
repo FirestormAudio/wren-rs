@@ -610,140 +610,58 @@ impl Compiler<'_> {
 
     // ─── Super ────────────────────────────────────────────────────────
 
-    fn compile_super_ast(&mut self, super_expr: &SuperExpr, span: Span) {
-        let enclosing_class = self.get_enclosing_class();
-        if enclosing_class.is_none() {
+    fn compile_super_ast(&mut self, call: &SuperExpr, span: Span) {
+        let Some(class) = self.get_enclosing_class() else {
             self.error_at_span(span, "Cannot use 'super' outside of a method.");
-            self.emit_at(Instruction::Null, span);
             return;
-        }
-
-        let class_rc = enclosing_class.as_ref().unwrap();
-        let in_static = class_rc.borrow().in_static;
-
-        if in_static {
-            self.emit_at(Instruction::LoadLocal(0), span);
-            return;
-        }
+        };
 
         // Load 'this'
         let variable = self.resolve_nonmodule("this");
         self.emit_variable_load(variable, span);
 
-        match super_expr {
-            SuperExpr::Named { method, args, .. } => {
-                let mut arg_count: u8 = 0;
-                if let Some(arg_list) = args {
-                    for arg in arg_list {
-                        self.compile_expr_ast(arg);
-                        arg_count += 1;
-                    }
-                }
-                self.emit_super_call_ast(arg_count, method, span);
-            }
-            SuperExpr::Unnamed { args } => {
-                let signature = {
-                    let sig_option = class_rc.borrow().current_signature.clone();
-                    sig_option
-                };
-                let enclosing_sig = match &signature {
-                    Some(sig) => sig.clone(),
-                    None => {
-                        self.error_at_span(span, "super() requires an enclosing method");
-                        return;
-                    }
-                };
-                let mut arg_count: u8 = 0;
-                for arg in args {
-                    self.compile_expr_ast(arg);
-                    arg_count += 1;
-                }
-                // Create a signature with the enclosing method's name and type,
-                // but with the arity from this super call
-                let super_sig = MethodSignature::new(
-                    enclosing_sig.name.clone(),
-                    enclosing_sig.sig_type,
-                    arg_count as usize,
-                );
-                self.emit_super_call_with_signature(arg_count, &super_sig, span);
-            }
-            SuperExpr::Bare => {
-                let is_in_initializer = class_rc.borrow().is_initializer;
-                if is_in_initializer {
-                    self.error_at_span(span, "A constructor must have parentheses.");
-                    return;
-                }
-                let signature = class_rc.borrow().current_signature.clone();
-                let enclosing_sig = match &signature {
-                    Some(sig) => sig.clone(),
-                    None => {
-                        self.error_at_span(span, "super requires an enclosing method");
-                        return;
-                    }
-                };
-                // Bare `super` always calls the getter with the same name (0 arity)
-                let getter_sig = MethodSignature::new(
-                    enclosing_sig.name.clone(),
-                    MethodSignatureType::Getter,
-                    0,
-                );
-                self.emit_super_call_with_signature(0, &getter_sig, span);
-            }
+        for child in call.children() {
+            self.compile_expr_ast(child);
         }
-    }
 
-    /// Emit a Super* instruction using the enclosing method's signature.
-    /// This is used for `super()` and `super` (bare) calls.
-    fn emit_super_call_with_signature(
-        &mut self,
-        arg_count: u8,
-        enclosing_sig: &MethodSignature,
-        span: Span,
-    ) {
-        // Use the enclosing method's signature type for the super call
-        let signature_string = enclosing_sig.to_signature_string();
-        let method_symbol = self.method_symbol(&signature_string);
-
-        if arg_count > MAX_ARGUMENTS {
-            self.error_at_span(span, "Too many arguments");
-            return;
-        }
-        // The superclass is filled in when the method is bound. Every super call
-        // in a function has the same one, so they can share a constant.
-        let superclass = self.make_constant(Value::Null);
-        let instruction = Instruction::Super(arg_count, method_symbol, superclass);
-        self.emit_at(instruction, span);
-    }
-
-    /// Emit a Super* instruction for named super calls like `super.foo()`.
-    fn emit_super_call_ast(&mut self, arg_count: u8, method_name: &str, span: Span) {
-        let is_in_initializer = self
-            .get_enclosing_class()
-            .as_ref()
-            .is_some_and(|c| c.borrow().is_initializer);
-
-        let sig_type = if is_in_initializer {
-            MethodSignatureType::Initializer
-        } else if arg_count == 0 {
-            MethodSignatureType::Getter
-        } else {
+        let arity = call.children().count();
+        let mut sig_type = if call.value.is_some() {
+            MethodSignatureType::Setter
+        } else if call.args.is_some() || call.block_arg.is_some() {
             MethodSignatureType::Method
+        } else {
+            MethodSignatureType::Getter
+        };
+        let name = if let Some((name, _)) = &call.method {
+            name.clone()
+        } else {
+            let enclosing = class.borrow().current_signature.clone();
+            let Some(enclosing) = enclosing else {
+                self.error_at_span(span, "Cannot use 'super' outside of a method.");
+                return;
+            };
+            if enclosing.sig_type == MethodSignatureType::Initializer {
+                if sig_type != MethodSignatureType::Method {
+                    self.error_at_span(
+                        span,
+                        "A superclass constructor must have an argument list.",
+                    );
+                }
+                sig_type = MethodSignatureType::Initializer;
+            }
+            enclosing.name
         };
 
-        let signature =
-            MethodSignature::new(String::from(method_name), sig_type, arg_count as usize);
-        let signature_string = signature.to_signature_string();
-        let method_symbol = self.method_symbol(&signature_string);
-
-        if arg_count > MAX_ARGUMENTS {
+        if arity > MAX_ARGUMENTS as usize {
             self.error_at_span(span, "Too many arguments");
             return;
         }
+        let symbol =
+            self.method_symbol(&MethodSignature::new(name, sig_type, arity).to_signature_string());
         // The superclass is filled in when the method is bound. Every super call
         // in a function has the same one, so they can share a constant.
         let superclass = self.make_constant(Value::Null);
-        let instruction = Instruction::Super(arg_count, method_symbol, superclass);
-        self.emit_at(instruction, span);
+        self.emit_at(Instruction::Super(arity as u8, symbol, superclass), span);
     }
 
     // ─── Block / Closure ──────────────────────────────────────────────

@@ -743,17 +743,16 @@ impl SyntaxVisitor for IndexBuilder {
                 }
                 self.scope_depth -= 1;
             }
-            ExprKind::Super(SuperExpr::Named {
-                method,
-                method_span,
-                args,
-            }) => {
-                self.add_ref(method, *method_span, RefKind::Read);
-                if let Some(args) = args {
-                    for a in args {
-                        self.visit_expr(a);
-                    }
+            ExprKind::Super(call) => {
+                if let Some((method, span)) = &call.method {
+                    let kind = if call.value.is_some() {
+                        RefKind::Write
+                    } else {
+                        RefKind::Read
+                    };
+                    self.add_ref(method, *span, kind);
                 }
+                wren_syntax::visitor::walk_super(self, call);
             }
             _ => {
                 wren_syntax::visitor::walk_expr(self, expr);

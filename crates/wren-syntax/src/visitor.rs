@@ -119,6 +119,16 @@ pub fn walk_stmt<V: SyntaxVisitor + ?Sized>(visitor: &mut V, stmt: &Stmt) {
     }
 }
 
+/// Visits the expressions in a `super` call.
+///
+/// Separate from [`walk_expr`] to keep the stack frame of that function, which
+/// recurses deeply, small.
+pub fn walk_super<V: SyntaxVisitor + ?Sized>(visitor: &mut V, call: &SuperExpr) {
+    for child in call.children() {
+        visitor.visit_expr(child);
+    }
+}
+
 pub fn walk_expr<V: SyntaxVisitor + ?Sized>(visitor: &mut V, expr: &Expr) {
     match &expr.kind {
         ExprKind::Number(_)
@@ -139,21 +149,7 @@ pub fn walk_expr<V: SyntaxVisitor + ?Sized>(visitor: &mut V, expr: &Expr) {
             }
         }
 
-        ExprKind::Super(sup) => match sup {
-            SuperExpr::Named { args, .. } => {
-                if let Some(args) = args {
-                    for arg in args {
-                        visitor.visit_expr(arg);
-                    }
-                }
-            }
-            SuperExpr::Unnamed { args } => {
-                for arg in args {
-                    visitor.visit_expr(arg);
-                }
-            }
-            SuperExpr::Bare => {}
-        },
+        ExprKind::Super(call) => walk_super(visitor, call),
 
         ExprKind::Grouping(inner) => visitor.visit_expr(inner),
 

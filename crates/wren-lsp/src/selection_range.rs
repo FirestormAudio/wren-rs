@@ -416,26 +416,16 @@ fn collect_spans_expr(expr: &Expr, offset: usize, spans: &mut Vec<Span>) {
             }
         }
 
-        ExprKind::Super(sup) => match sup {
-            SuperExpr::Named {
-                method_span, args, ..
-            } => {
-                if contains(*method_span, offset) {
-                    spans.push(*method_span);
-                }
-                if let Some(args) = args {
-                    for arg in args {
-                        collect_spans_expr(arg, offset, spans);
-                    }
+        ExprKind::Super(call) => {
+            if let Some((_, span)) = &call.method {
+                if contains(*span, offset) {
+                    spans.push(*span);
                 }
             }
-            SuperExpr::Unnamed { args } => {
-                for arg in args {
-                    collect_spans_expr(arg, offset, spans);
-                }
+            for child in call.children() {
+                collect_spans_expr(child, offset, spans);
             }
-            SuperExpr::Bare => {}
-        },
+        }
     }
 }
 

@@ -163,16 +163,10 @@ impl SyntaxVisitor for HintCollector<'_, '_> {
                 }
                 return;
             }
-            ExprKind::Super(SuperExpr::Named {
-                method,
-                args: Some(args),
-                ..
-            }) => {
-                self.emit_param_hints(None, method, args);
-                for a in args {
-                    self.visit_expr(a);
+            ExprKind::Super(call) => {
+                if let (Some((method, _)), Some(args)) = (&call.method, &call.args) {
+                    self.emit_param_hints(None, method, args);
                 }
-                return;
             }
             _ => {}
         }

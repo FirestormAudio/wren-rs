@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_super_without_args_in_constructor() {
-        let src = "class Bar {}\nclass Foo is Bar {\n  construct new() {\n    super.new\n  }\n}";
+        let src = "class Bar {}\nclass Foo is Bar {\n  construct new() {\n    super\n  }\n}";
         let e = errors(src);
         assert!(
             e.iter()

@@ -355,19 +355,29 @@ pub struct MapEntry {
     pub span: Span,
 }
 
-/// Super expression variants.
+/// A call to a method of the superclass.
 #[derive(Debug, Clone)]
-pub enum SuperExpr {
-    /// `super.method(args)`
-    Named {
-        method: String,
-        method_span: Span,
-        args: Option<Vec<Expr>>,
-    },
-    /// `super(args)` — calls same-named method on superclass
-    Unnamed { args: Vec<Expr> },
-    /// bare `super` — calls same-named method with no args
-    Bare,
+pub struct SuperExpr {
+    /// The method and where it is named, as in `super.method`. Without it, the
+    /// call is to the method with the same name as the enclosing one.
+    pub method: Option<(String, Span)>,
+    /// The argument list. `None` if there are no parentheses.
+    pub args: Option<Vec<Expr>>,
+    /// Block argument, as in `super.method { ... }`.
+    pub block_arg: Option<Box<Expr>>,
+    /// The value being assigned, as in `super.name = value`.
+    pub value: Option<Box<Expr>>,
+}
+
+impl SuperExpr {
+    /// The expressions in this call, in evaluation order.
+    pub fn children(&self) -> impl Iterator<Item = &Expr> {
+        self.args
+            .iter()
+            .flatten()
+            .chain(self.block_arg.as_deref())
+            .chain(self.value.as_deref())
+    }
 }
 
 /// A block/closure expression.

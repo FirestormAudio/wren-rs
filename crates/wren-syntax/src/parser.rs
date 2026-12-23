@@ -1380,7 +1380,7 @@ impl<'src> Parser<'src> {
             TokenType::Field => self.field_expr(can_assign),
             TokenType::StaticField => self.static_field_expr(can_assign),
             TokenType::This => self.this_expr(),
-            TokenType::Super => self.super_expr(),
+            TokenType::Super => self.super_expr(can_assign),
             TokenType::LeftParen => self.grouping_expr(),
             TokenType::LeftBracket => self.list_literal(),
             TokenType::LeftBrace => self.map_literal(),
@@ -1632,44 +1632,42 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn super_expr(&mut self) -> Expr {
+    fn super_expr(&mut self, can_assign: bool) -> Expr {
         let start = self.previous.span.start;
 
-        if self.match_token(TokenType::Dot) {
-            // super.method(args) or super.method
+        let method = if self.match_token(TokenType::Dot) {
             self.consume(TokenType::Name, "Expected method name after 'super.'");
-            let method = self.previous.lexeme.clone();
-            let method_span = self.previous.span;
-
-            let args = if self.match_token(TokenType::LeftParen) {
-                Some(self.parse_argument_list())
-            } else {
-                None
-            };
-            let end = self.previous.span.end;
-            Expr {
-                kind: ExprKind::Super(SuperExpr::Named {
-                    method,
-                    method_span,
-                    args,
-                }),
-                span: Span::new(start, end),
-            }
-        } else if self.match_token(TokenType::LeftParen) {
-            // super(args)
-            let args = self.parse_argument_list();
-            let end = self.previous.span.end;
-            Expr {
-                kind: ExprKind::Super(SuperExpr::Unnamed { args }),
-                span: Span::new(start, end),
-            }
+            Some((self.previous.lexeme.clone(), self.previous.span))
         } else {
-            // bare super
-            let end = self.previous.span.end;
-            Expr {
-                kind: ExprKind::Super(SuperExpr::Bare),
-                span: Span::new(start, end),
+            None
+        };
+        let named = method.is_some();
+
+        let mut expr = SuperExpr {
+            method,
+            args: None,
+            block_arg: None,
+            value: None,
+        };
+        if named && can_assign && self.match_token(TokenType::Eq) {
+            self.ignore_newlines();
+            expr.value = Some(Box::new(self.expression()));
+        } else {
+            if self.match_token(TokenType::LeftParen) {
+                expr.args = Some(self.parse_argument_list());
             }
+            if self.match_token(TokenType::LeftBrace) {
+                expr.block_arg = Some(Box::new(self.block_argument()));
+            }
+        }
+
+        let span = Span::new(start, self.previous.span.end);
+        if named {
+            self.allow_line_before_dot();
+        }
+        Expr {
+            kind: ExprKind::Super(expr),
+            span,
         }
     }
 
@@ -1916,6 +1914,7 @@ impl<'src> Parser<'src> {
             self.allow_line_before_dot();
             expr
         } else if can_assign && self.match_token(TokenType::Eq) {
+            self.ignore_newlines();
             let value = self.expression();
             let end = value.span.end;
             Expr {
