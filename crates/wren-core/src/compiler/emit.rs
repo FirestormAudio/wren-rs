@@ -171,30 +171,11 @@ impl Compiler<'_> {
     /// Call a method with given arity
     pub(crate) fn call_method(&mut self, arg_count: usize, signature: &str) {
         let symbol = self.vm.intern_method(signature);
-        let opcode = match arg_count {
-            0 => Instruction::Call0(symbol as u16),
-            1 => Instruction::Call1(symbol as u16),
-            2 => Instruction::Call2(symbol as u16),
-            3 => Instruction::Call3(symbol as u16),
-            4 => Instruction::Call4(symbol as u16),
-            5 => Instruction::Call5(symbol as u16),
-            6 => Instruction::Call6(symbol as u16),
-            7 => Instruction::Call7(symbol as u16),
-            8 => Instruction::Call8(symbol as u16),
-            9 => Instruction::Call9(symbol as u16),
-            10 => Instruction::Call10(symbol as u16),
-            11 => Instruction::Call11(symbol as u16),
-            12 => Instruction::Call12(symbol as u16),
-            13 => Instruction::Call13(symbol as u16),
-            14 => Instruction::Call14(symbol as u16),
-            15 => Instruction::Call15(symbol as u16),
-            16 => Instruction::Call16(symbol as u16),
-            _ => {
-                self.error("Too many arguments to method call");
-                return;
-            }
-        };
-        self.emit_instruction(opcode);
+        if arg_count > MAX_ARGUMENTS as usize {
+            self.error("Too many arguments to method call");
+            return;
+        }
+        self.emit_instruction(Instruction::Call(arg_count as u8, symbol as u16));
     }
 
     /// Load a core library variable (List, Map, String, etc.)

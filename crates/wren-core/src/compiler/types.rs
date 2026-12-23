@@ -148,6 +148,9 @@ pub(crate) struct CompilerUpvalue {
 
 pub(crate) const MAX_UPVALUES: usize = 256;
 
+/// The most arguments a method can take: the C VM has opcodes for 0 to 16.
+pub(crate) const MAX_ARGUMENTS: u8 = 16;
+
 /// Where a class variable is stored (matching C wren's Variable struct)
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ClassVariable {

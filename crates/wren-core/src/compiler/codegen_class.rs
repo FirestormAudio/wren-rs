@@ -308,24 +308,9 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        let mut body_bytecode = child_state.bytecode;
-        let mut body_constants = child_state.constants;
-        let mut body_spans = child_state.source_spans;
-
-        // Run optimization passes on the method body.
-        if !child_state.had_error {
-            let intern_fn = |name: &str| -> u32 { self.vm.intern_method(name) };
-            super::optimize::optimize_function_body(
-                &mut body_bytecode,
-                &mut body_constants,
-                &mut body_spans,
-                &intern_fn,
-            );
-        }
-
-        function.instructions = body_bytecode;
-        function.constants = body_constants;
-        function.source_spans = body_spans;
+        function.instructions = child_state.bytecode;
+        function.constants = child_state.constants;
+        function.source_spans = child_state.source_spans;
         function.debug_locals = child_state.debug_locals;
         function.upvalue_count = child_state.num_upvalues;
 
@@ -493,50 +478,19 @@ impl Compiler<'_> {
             self.emit_at(Instruction::Construct, span);
         }
 
-        let call_instruction = match arity {
-            0 => Instruction::Call0(init_symbol as u16),
-            1 => Instruction::Call1(init_symbol as u16),
-            2 => Instruction::Call2(init_symbol as u16),
-            3 => Instruction::Call3(init_symbol as u16),
-            4 => Instruction::Call4(init_symbol as u16),
-            5 => Instruction::Call5(init_symbol as u16),
-            6 => Instruction::Call6(init_symbol as u16),
-            7 => Instruction::Call7(init_symbol as u16),
-            8 => Instruction::Call8(init_symbol as u16),
-            9 => Instruction::Call9(init_symbol as u16),
-            10 => Instruction::Call10(init_symbol as u16),
-            11 => Instruction::Call11(init_symbol as u16),
-            12 => Instruction::Call12(init_symbol as u16),
-            13 => Instruction::Call13(init_symbol as u16),
-            14 => Instruction::Call14(init_symbol as u16),
-            15 => Instruction::Call15(init_symbol as u16),
-            16 => Instruction::Call16(init_symbol as u16),
-            _ => {
-                self.error_at_span(span, "Too many constructor parameters");
-                Instruction::Call0(init_symbol as u16)
-            }
-        };
-        self.emit_at(call_instruction, span);
+        if arity > MAX_ARGUMENTS as usize {
+            self.error_at_span(span, "Too many constructor parameters");
+        }
+        self.emit_at(Instruction::Call(arity as u8, init_symbol as u16), span);
         self.emit_at(Instruction::Return, span);
 
-        let mut ctor_bytecode = core::mem::take(&mut self.bytecode);
-        let mut ctor_constants = core::mem::take(&mut self.constants);
-        let mut ctor_spans = core::mem::take(&mut self.source_spans);
+        let ctor_bytecode = core::mem::take(&mut self.bytecode);
+        let ctor_constants = core::mem::take(&mut self.constants);
+        let ctor_spans = core::mem::take(&mut self.source_spans);
         // The synthetic constructor wrapper declares no locals, so there should
         // be nothing still open when we take its debug info.
         debug_assert!(self.open_locals.is_empty());
         let ctor_debug_locals = core::mem::take(&mut self.debug_locals);
-
-        // Run optimization passes on the constructor wrapper body.
-        {
-            let intern_fn = |name: &str| -> u32 { self.vm.intern_method(name) };
-            super::optimize::optimize_function_body(
-                &mut ctor_bytecode,
-                &mut ctor_constants,
-                &mut ctor_spans,
-                &intern_fn,
-            );
-        }
 
         constructor_fn.instructions = ctor_bytecode;
         constructor_fn.constants = ctor_constants;
@@ -695,7 +649,7 @@ impl Compiler<'_> {
 
         // Call ClassAttributes.new(class_attrs, method_attrs)
         let new_sym = self.vm.intern_method("new(_,_)");
-        self.emit_instruction(Instruction::Call2(new_sym as u16));
+        self.emit_instruction(Instruction::Call(2, new_sym as u16));
     }
 
     /// Emit code to construct a method attributes map at runtime
@@ -707,7 +661,7 @@ impl Compiler<'_> {
         // Create the result map
         self.load_core_variable("Map");
         let new_sym = self.vm.intern_method("new()");
-        self.emit_instruction(Instruction::Call0(new_sym as u16));
+        self.emit_instruction(Instruction::Call(0, new_sym as u16));
 
         // Populate with method signatures -> attribute maps
         for (signature_key, attrs) in method_attr_list {
@@ -720,7 +674,7 @@ impl Compiler<'_> {
 
             // Call result_map.addCore_(signature, attrs_map) — returns the map
             let add2_sym = self.vm.intern_method("addCore_(_,_)");
-            self.emit_instruction(Instruction::Call2(add2_sym as u16));
+            self.emit_instruction(Instruction::Call(2, add2_sym as u16));
         }
     }
 
@@ -729,7 +683,7 @@ impl Compiler<'_> {
         // Create the result map
         self.load_core_variable("Map");
         let new_sym = self.vm.intern_method("new()");
-        self.emit_instruction(Instruction::Call0(new_sym as u16));
+        self.emit_instruction(Instruction::Call(0, new_sym as u16));
 
         // Populate the map with attribute data
         for group in &attributes.groups {
@@ -739,7 +693,7 @@ impl Compiler<'_> {
 
             // Create a new map for this group
             self.load_core_variable("Map");
-            self.emit_instruction(Instruction::Call0(new_sym as u16));
+            self.emit_instruction(Instruction::Call(0, new_sym as u16));
 
             // Populate the group map with entries
             for entry in &group.entries {
@@ -749,24 +703,24 @@ impl Compiler<'_> {
 
                 // Create a list for the values
                 self.load_core_variable("List");
-                self.emit_instruction(Instruction::Call0(new_sym as u16));
+                self.emit_instruction(Instruction::Call(0, new_sym as u16));
 
                 // Add each value to the list using addCore_ (returns receiver)
                 let add_sym = self.vm.intern_method("addCore_(_)");
                 for &value in &entry.values {
                     let val_const = self.make_constant(value);
                     self.emit_instruction(Instruction::Constant(val_const));
-                    self.emit_instruction(Instruction::Call1(add_sym as u16));
+                    self.emit_instruction(Instruction::Call(1, add_sym as u16));
                 }
 
                 // Call group_map.addCore_(attr_key, attr_list) — returns the map
                 let add2_sym = self.vm.intern_method("addCore_(_,_)");
-                self.emit_instruction(Instruction::Call2(add2_sym as u16));
+                self.emit_instruction(Instruction::Call(2, add2_sym as u16));
             }
 
             // Call result_map.addCore_(group_key, group_map) — returns the map
             let add2_sym = self.vm.intern_method("addCore_(_,_)");
-            self.emit_instruction(Instruction::Call2(add2_sym as u16));
+            self.emit_instruction(Instruction::Call(2, add2_sym as u16));
         }
 
         // The result map is now on the stack

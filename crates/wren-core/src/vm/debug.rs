@@ -1084,9 +1084,8 @@ extern "C" fn debug_error_hook_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber)
     });
 }
 
-/// True iff a debug hook is installed on the current thread. Used to force
-/// unoptimized compilation (so ip-range debug info stays valid) and to gate
-/// `debug_locals` emission.
+/// True iff a debug hook is installed on the current thread. The compiler only
+/// records debug info for locals and classes while it is.
 pub(crate) fn is_attached() -> bool {
     HOOK.with(|h| h.borrow().is_some())
 }
@@ -2032,47 +2031,6 @@ mod tests {
             handle.join().unwrap(),
             "interpret should succeed after resume"
         );
-    }
-
-    #[test]
-    fn optimizer_is_skipped_while_a_debugger_is_attached() {
-        use crate::compiler::optimize::optimize;
-        use crate::compiler::Instruction;
-        use std::collections::HashSet;
-        use wren_syntax::Span;
-
-        let intern = |_: &str| 0u32;
-        // Instructions after `Return` are unreachable; DCE removes them.
-        let make = || {
-            (
-                vec![
-                    Instruction::Null,
-                    Instruction::Return,
-                    Instruction::Null,
-                    Instruction::Pop,
-                ],
-                Vec::new(),
-                vec![Span::point(0); 4],
-            )
-        };
-
-        // No debugger attached: the optimizer runs and shrinks the stream.
-        assert!(!super::is_attached());
-        let (mut b, mut c, mut s) = make();
-        optimize(&mut b, &mut c, &mut s, &intern);
-        assert!(
-            b.len() < 4,
-            "optimizer should run when no debugger is attached"
-        );
-
-        // Debugger attached: the optimizer is a no-op.
-        let (_session, hook) = DebugSession::new(HashSet::new());
-        super::install(hook);
-        assert!(super::is_attached());
-        let (mut b2, mut c2, mut s2) = make();
-        optimize(&mut b2, &mut c2, &mut s2, &intern);
-        assert_eq!(b2.len(), 4, "optimizer must be skipped while attached");
-        super::uninstall();
     }
 
     #[test]

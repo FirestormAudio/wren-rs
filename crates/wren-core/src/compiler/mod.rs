@@ -8,11 +8,7 @@ mod codegen_class;
 mod codegen_expr;
 mod context;
 mod emit;
-pub(crate) mod escape_analysis;
 mod instruction;
-pub(crate) mod optimize;
-mod optimize_fold;
-mod scalar_replacement;
 pub(crate) mod types;
 
 pub use instruction::Instruction;
@@ -369,24 +365,6 @@ impl<'src> Compiler<'src> {
             vm.define_module_variable(&var.name);
         }
         vm.init_module_variables(vm_count + compiler.module_variables.len());
-
-        // Phase 3: Bytecode optimization passes (constant folding, peephole, DCE)
-        // Run before appending the EndModule/Null/Return trailer so the optimizer
-        // only sees user code.
-        if success && !compiler.had_error {
-            let intern_fn = |name: &str| -> u32 { vm.intern_method(name) };
-            optimize::optimize(
-                &mut compiler.bytecode,
-                &mut compiler.constants,
-                &mut compiler.source_spans,
-                &intern_fn,
-            );
-            log::debug!(
-                "compile: optimized to {} instructions, {} constants",
-                compiler.bytecode.len(),
-                compiler.constants.len()
-            );
-        }
 
         // Use usize::MAX as a sentinel span for synthetic trailer instructions so
         // that the debug-hook line table maps them to 0 (skipped by the hook),

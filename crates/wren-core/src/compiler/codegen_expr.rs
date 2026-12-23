@@ -85,23 +85,7 @@ impl Compiler<'_> {
             } => {
                 self.compile_expr_ast(left);
                 self.compile_expr_ast(right);
-                // For common arithmetic/comparison operators, emit specialized
-                // numeric fast-path instructions that inline the Num case and
-                // fall back to normal method dispatch for non-Num operands.
-                if let Some(fast_instr_fn) = numeric_fast_path_instruction(*op) {
-                    let method_name = binary_op_method(*op);
-                    let sig = MethodSignature::new(
-                        String::from(method_name),
-                        MethodSignatureType::Method,
-                        1,
-                    );
-                    let sig_string = sig.to_signature_string();
-                    let symbol = self.vm.intern_method(&sig_string) as u16;
-                    self.emit_at(fast_instr_fn(symbol), span);
-                } else {
-                    let method_name = binary_op_method(*op);
-                    self.emit_call_ast(1, method_name, false, span);
-                }
+                self.emit_call_ast(1, binary_op_method(*op), false, span);
             }
             ExprKind::LogicalAnd { left, right } => {
                 self.compile_expr_ast(left);
@@ -570,29 +554,11 @@ impl Compiler<'_> {
         let signature_string = signature.to_signature_string();
         let method_symbol = self.vm.intern_method(&signature_string);
 
-        let instruction = match arg_count {
-            0 => Instruction::Call0(method_symbol as u16),
-            1 => Instruction::Call1(method_symbol as u16),
-            2 => Instruction::Call2(method_symbol as u16),
-            3 => Instruction::Call3(method_symbol as u16),
-            4 => Instruction::Call4(method_symbol as u16),
-            5 => Instruction::Call5(method_symbol as u16),
-            6 => Instruction::Call6(method_symbol as u16),
-            7 => Instruction::Call7(method_symbol as u16),
-            8 => Instruction::Call8(method_symbol as u16),
-            9 => Instruction::Call9(method_symbol as u16),
-            10 => Instruction::Call10(method_symbol as u16),
-            11 => Instruction::Call11(method_symbol as u16),
-            12 => Instruction::Call12(method_symbol as u16),
-            13 => Instruction::Call13(method_symbol as u16),
-            14 => Instruction::Call14(method_symbol as u16),
-            15 => Instruction::Call15(method_symbol as u16),
-            16 => Instruction::Call16(method_symbol as u16),
-            _ => {
-                self.error_at_span(span, "Too many arguments");
-                return;
-            }
-        };
+        if arg_count > MAX_ARGUMENTS {
+            self.error_at_span(span, "Too many arguments");
+            return;
+        }
+        let instruction = Instruction::Call(arg_count, method_symbol as u16);
         self.emit_at(instruction, span);
     }
 
@@ -738,29 +704,14 @@ impl Compiler<'_> {
         let signature_string = enclosing_sig.to_signature_string();
         let method_symbol = self.vm.intern_method(&signature_string);
 
-        let instruction = match arg_count {
-            0 => Instruction::Super0(method_symbol as u16, 0xFFFF),
-            1 => Instruction::Super1(method_symbol as u16, 0xFFFF),
-            2 => Instruction::Super2(method_symbol as u16, 0xFFFF),
-            3 => Instruction::Super3(method_symbol as u16, 0xFFFF),
-            4 => Instruction::Super4(method_symbol as u16, 0xFFFF),
-            5 => Instruction::Super5(method_symbol as u16, 0xFFFF),
-            6 => Instruction::Super6(method_symbol as u16, 0xFFFF),
-            7 => Instruction::Super7(method_symbol as u16, 0xFFFF),
-            8 => Instruction::Super8(method_symbol as u16, 0xFFFF),
-            9 => Instruction::Super9(method_symbol as u16, 0xFFFF),
-            10 => Instruction::Super10(method_symbol as u16, 0xFFFF),
-            11 => Instruction::Super11(method_symbol as u16, 0xFFFF),
-            12 => Instruction::Super12(method_symbol as u16, 0xFFFF),
-            13 => Instruction::Super13(method_symbol as u16, 0xFFFF),
-            14 => Instruction::Super14(method_symbol as u16, 0xFFFF),
-            15 => Instruction::Super15(method_symbol as u16, 0xFFFF),
-            16 => Instruction::Super16(method_symbol as u16, 0xFFFF),
-            _ => {
-                self.error_at_span(span, "Too many arguments");
-                return;
-            }
-        };
+        if arg_count > MAX_ARGUMENTS {
+            self.error_at_span(span, "Too many arguments");
+            return;
+        }
+        // The superclass is filled in when the method is bound. Every super call
+        // in a function has the same one, so they can share a constant.
+        let superclass = self.make_constant(Value::Null);
+        let instruction = Instruction::Super(arg_count, method_symbol as u16, superclass);
         self.emit_at(instruction, span);
     }
 
@@ -784,29 +735,14 @@ impl Compiler<'_> {
         let signature_string = signature.to_signature_string();
         let method_symbol = self.vm.intern_method(&signature_string);
 
-        let instruction = match arg_count {
-            0 => Instruction::Super0(method_symbol as u16, 0xFFFF),
-            1 => Instruction::Super1(method_symbol as u16, 0xFFFF),
-            2 => Instruction::Super2(method_symbol as u16, 0xFFFF),
-            3 => Instruction::Super3(method_symbol as u16, 0xFFFF),
-            4 => Instruction::Super4(method_symbol as u16, 0xFFFF),
-            5 => Instruction::Super5(method_symbol as u16, 0xFFFF),
-            6 => Instruction::Super6(method_symbol as u16, 0xFFFF),
-            7 => Instruction::Super7(method_symbol as u16, 0xFFFF),
-            8 => Instruction::Super8(method_symbol as u16, 0xFFFF),
-            9 => Instruction::Super9(method_symbol as u16, 0xFFFF),
-            10 => Instruction::Super10(method_symbol as u16, 0xFFFF),
-            11 => Instruction::Super11(method_symbol as u16, 0xFFFF),
-            12 => Instruction::Super12(method_symbol as u16, 0xFFFF),
-            13 => Instruction::Super13(method_symbol as u16, 0xFFFF),
-            14 => Instruction::Super14(method_symbol as u16, 0xFFFF),
-            15 => Instruction::Super15(method_symbol as u16, 0xFFFF),
-            16 => Instruction::Super16(method_symbol as u16, 0xFFFF),
-            _ => {
-                self.error_at_span(span, "Too many arguments");
-                return;
-            }
-        };
+        if arg_count > MAX_ARGUMENTS {
+            self.error_at_span(span, "Too many arguments");
+            return;
+        }
+        // The superclass is filled in when the method is bound. Every super call
+        // in a function has the same one, so they can share a constant.
+        let superclass = self.make_constant(Value::Null);
+        let instruction = Instruction::Super(arg_count, method_symbol as u16, superclass);
         self.emit_at(instruction, span);
     }
 
@@ -848,24 +784,9 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        let mut body_bytecode = child_state.bytecode;
-        let mut body_constants = child_state.constants;
-        let mut body_spans = child_state.source_spans;
-
-        // Run optimization passes on the closure body.
-        if !child_state.had_error {
-            let intern_fn = |name: &str| -> u32 { self.vm.intern_method(name) };
-            super::optimize::optimize_function_body(
-                &mut body_bytecode,
-                &mut body_constants,
-                &mut body_spans,
-                &intern_fn,
-            );
-        }
-
-        function.instructions = body_bytecode;
-        function.constants = body_constants;
-        function.source_spans = body_spans;
+        function.instructions = child_state.bytecode;
+        function.constants = child_state.constants;
+        function.source_spans = child_state.source_spans;
         function.debug_locals = child_state.debug_locals;
         function.upvalue_count = child_state.num_upvalues;
 
@@ -903,24 +824,6 @@ impl Compiler<'_> {
 }
 
 // ─── Utility functions ──────────────────────────────────────────────────────
-
-/// Returns a constructor for the specialized numeric fast-path instruction
-/// for the given binary operator, or `None` if no fast-path exists.
-fn numeric_fast_path_instruction(op: BinaryOp) -> Option<fn(u16) -> Instruction> {
-    match op {
-        BinaryOp::Add => Some(Instruction::AddNumFallback),
-        BinaryOp::Subtract => Some(Instruction::SubNumFallback),
-        BinaryOp::Multiply => Some(Instruction::MulNumFallback),
-        BinaryOp::Divide => Some(Instruction::DivNumFallback),
-        BinaryOp::Modulo => Some(Instruction::ModNumFallback),
-        BinaryOp::LessThan => Some(Instruction::LtNumFallback),
-        BinaryOp::GreaterThan => Some(Instruction::GtNumFallback),
-        BinaryOp::LessEqual => Some(Instruction::LteNumFallback),
-        BinaryOp::GreaterEqual => Some(Instruction::GteNumFallback),
-        // ==, !=, bitwise ops, range ops — no fast path (need special semantics)
-        _ => None,
-    }
-}
 
 /// Map a `BinaryOp` to the Wren method name.
 fn binary_op_method(op: BinaryOp) -> &'static str {

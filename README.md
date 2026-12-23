@@ -135,8 +135,7 @@ C-style FFI bindings, class registries, fibers, and a REPL.
 
 The `debug` feature supports line breakpoints, pause/resume, call-stack
 inspection, **stepping (over/into/out), and in-scope local-variable inspection**
-via `wren_core::vm::DebugSession`. Debug sessions compile unoptimized so stepping
-and variable scopes map cleanly to source. Build with `--features debug`.
+via `wren_core::vm::DebugSession`. Build with `--features debug`.
 
 VS Code users can debug `.wren` files directly: press **F5** with a `.wren` file
 open (zero-config) using the `wren-language` extension and `wren-dap` adapter.

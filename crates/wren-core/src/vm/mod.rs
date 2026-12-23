@@ -10,8 +10,7 @@
 //! .wren source
 //!   → wren-syntax (lexer + parser → AST)
 //!   → Compiler::compile() (AST → Vec<Instruction>)
-//!   → optimize() (constant fold, peephole, DCE)
-//!   → serialize.rs (defuse superinstrs, remap jumps, encode bytes)
+//!   → serialize.rs (remap jumps, encode bytes)
 //!   → shim.c (construct ObjFn, populate code/constants)
 //!   → wrenCall() (execute on C VM with computed gotos)
 //! ```
@@ -464,11 +463,6 @@ unsafe fn fill_c_function(
         } else {
             unsafe { add_constant_to_c_fn_static(vm, c_fn, value, string_pool) };
         }
-    }
-
-    // Extra NULL constants for super-call placeholder slots.
-    for _ in 0..serialized.extra_null_constants {
-        unsafe { ffi::shimAddNullConstant(vm, c_fn) };
     }
 
     // Emit bytecode.
