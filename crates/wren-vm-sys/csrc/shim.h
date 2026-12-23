@@ -127,7 +127,11 @@ bool shimSlotIsMapKey(WrenVM* vm, int slot);
 
 // The number of slots wrenCall() needs for [method] (receiver included), or
 // one of the SHIM_CALL_* codes if calling it now would be invalid.
-int shimCallArity(WrenVM* vm, WrenHandle* method);
+int shimCallSlots(WrenVM* vm, WrenHandle* method);
+
+// Whether the method that called the running foreign method was itself called
+// from code in a module. The "meta" module compiles code for that module.
+bool shimHasCallingModule(WrenVM* vm);
 
 // ── Compiler callback ──────────────────────────────────────────────────
 

@@ -99,12 +99,45 @@ fn configure_wasi(build: &mut cc::Build) {
 type Patch = (&'static str, usize, &'static str);
 
 /// Foreign methods are bound to pointers that only Rust knows how to call.
-const FOREIGN_CALLS: [Patch; 2] = [
+///
+/// They can also use more slots than they were called with. That can move the
+/// stack, and leaves more values on it than there were.
+const FOREIGN_CALLS: [Patch; 6] = [
+    // The callback also looks in the built-in modules. If it finds nothing, the
+    // VM would do so again, and store a pointer of another kind.
+    (
+        "  if (method == NULL)\n  {\n#if WREN_OPT_META",
+        1,
+        "  if (false)\n  {\n#if WREN_OPT_META",
+    ),
     ("  foreign(vm);\n", 1, "  shimCallForeign(vm, foreign);\n"),
     (
         "  method->as.foreign(vm);\n",
         1,
-        "  shimCallForeign(vm, method->as.foreign);\n",
+        "  int numSlots = (int)(fiber->stackTop - stack);
+  shimCallForeign(vm, method->as.foreign);
+  fiber->stackTop = vm->apiStack + numSlots;\n",
+    ),
+    (
+        "callForeign(vm, fiber, method->as.foreign, numArgs);\n",
+        1,
+        "callForeign(vm, fiber, method->as.foreign, numArgs);
+          stackStart = frame->stackStart;\n",
+    ),
+    (
+        "createForeign(vm, fiber, stackStart);\n",
+        1,
+        "createForeign(vm, fiber, stackStart);
+      stackStart = frame->stackStart;\n",
+    ),
+    // The garbage collector looks at all slots, so new ones need a value.
+    (
+        "  vm->fiber->stackTop = vm->apiStack + numSlots;\n",
+        1,
+        "  while (vm->fiber->stackTop < vm->apiStack + numSlots)
+  {
+    *vm->fiber->stackTop++ = NULL_VAL;
+  }\n",
     ),
 ];
 

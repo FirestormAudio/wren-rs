@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::error::WrenError;
-use crate::foreign::{RawVm, WrenSlotApi};
+use crate::error::{WrenError, WrenResult};
+use crate::foreign::{RawVm, WrenSlotApi, WrenType};
 use crate::objects::ForeignMethodFn;
 
 use super::ffi;
@@ -20,12 +20,46 @@ pub(super) enum BoundMethod {
     /// A method registered by the host.
     Rust(ForeignMethodFn),
     /// A method of one of the optional modules that are written in C.
-    C(unsafe extern "C" fn(*mut ffi::WrenVM)),
+    BuiltIn(BuiltIn),
+}
+
+/// A C function that a script can call directly, with any arguments. It does
+/// not check them.
+pub(super) struct BuiltIn {
+    pub(super) function: unsafe extern "C" fn(*mut ffi::WrenVM),
+    /// What the first slots must hold.
+    pub(super) slots: &'static [WrenType],
+    /// What all slots after these must hold, unless that does not matter.
+    pub(super) rest: Option<WrenType>,
+    /// Whether it looks up the module it was called from.
+    pub(super) needs_caller: bool,
+}
+
+impl BuiltIn {
+    fn call(&self, vm: &CSlotApi) -> WrenResult<()> {
+        for slot in 0..vm.get_slot_count() {
+            // The receiver of a static method is the class.
+            if let Some(expected) = self.slots.get(slot).copied().or(self.rest) {
+                vm.expect_slot_type(slot, expected)?;
+            }
+        }
+        // SAFETY: a foreign method is running, and the slots hold what the
+        // function expects.
+        unsafe {
+            if self.needs_caller && !ffi::shimHasCallingModule(vm.vm) {
+                let message = "this has to be called from a method".to_string();
+                return Err(WrenError::Foreign(message));
+            }
+            (self.function)(vm.vm);
+        }
+        Ok(())
+    }
 }
 
 /// What a foreign method is bound by: module, class, whether it is static, and
-/// signature. An allocator has no signature.
-pub(super) type MethodKey = (String, String, bool, Option<String>);
+/// signature. An allocator has no signature. The last is whether the module is a
+/// built-in one, and not another with the same name.
+pub(super) type MethodKey = (String, String, bool, Option<String>, bool);
 
 /// The foreign methods a VM has bound. It has to outlive the VM.
 #[derive(Default)]
@@ -66,15 +100,14 @@ impl BoundMethods {
 /// `method` must come from the [`BoundMethods`] of `vm`, which must be in a
 /// foreign method call.
 pub(super) unsafe extern "C" fn call_foreign(vm: *mut ffi::WrenVM, method: *const c_void) {
-    let method = match unsafe { &*method.cast::<BoundMethod>() } {
-        BoundMethod::Rust(method) => method,
-        BoundMethod::C(method) => return unsafe { method(vm) },
-    };
-
+    let method = unsafe { &*method.cast::<BoundMethod>() };
     let slot_api = CSlotApi { vm };
     // A panic must not unwind into C, so it aborts the fiber like an error does.
-    let result = catch_unwind(AssertUnwindSafe(|| method.call(&slot_api)))
-        .unwrap_or_else(|_| Err(WrenError::Foreign("foreign method panicked".to_string())));
+    let result = catch_unwind(AssertUnwindSafe(|| match method {
+        BoundMethod::Rust(method) => method.call(&slot_api),
+        BoundMethod::BuiltIn(method) => method.call(&slot_api),
+    }))
+    .unwrap_or_else(|_| Err(WrenError::Foreign("foreign method panicked".to_string())));
     if let Err(e) = result {
         slot_api.set_slot_string(0, &e.to_string());
         slot_api.abort_fiber(0);

@@ -101,8 +101,23 @@ fn c_string(text: &str) -> WrenResult<CString> {
     CString::new(text).map_err(|_| WrenError::Foreign(format!("{text:?} contains a NUL byte")))
 }
 
+/// More slots than anything needs, and few enough for the size of the stack to
+/// fit in a C int.
+const MAX_SLOTS: usize = 1 << 24;
+
 fn c_slot(slot: usize) -> c_int {
-    c_int::try_from(slot).expect("slot index does not fit in a C int")
+    assert!(slot <= MAX_SLOTS, "slot {slot} is out of range");
+    slot as c_int
+}
+
+/// The number of parameters in the signature of a method.
+fn parameter_count(signature: &str) -> usize {
+    let list = if signature.starts_with('[') {
+        signature
+    } else {
+        signature.find('(').map_or("", |start| &signature[start..])
+    };
+    list.matches('_').count()
 }
 
 /// Fail unless `slot` exists and holds something that can be a key in a map.
@@ -133,7 +148,10 @@ pub trait WrenSlotApi: RawVm {
         unsafe { ffi::wrenGetSlotCount(self.raw_vm()) as usize }
     }
 
-    /// Ensure at least `count` slots are available.
+    /// Ensure at least `count` slots are available. New ones hold null.
+    ///
+    /// Panics if `count` is more than 16 million. So do the methods that write
+    /// to a slot.
     fn ensure_slots(&self, count: usize) {
         unsafe { ffi::wrenEnsureSlots(self.raw_vm(), c_slot(count)) };
     }
@@ -484,10 +502,11 @@ pub trait WrenSlotApi: RawVm {
     /// (e.g. `"call()"`, `"call(_)"`, `"someMethod(_,_)"`).
     ///
     /// Release it with [`release_handle`](WrenSlotApi::release_handle). Returns
-    /// null if `signature` is empty or contains a NUL byte.
+    /// null if `signature` is empty, contains a NUL byte or has more than 16
+    /// parameters.
     fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
         match CString::new(signature) {
-            Ok(text) if !signature.is_empty() => unsafe {
+            Ok(text) if !signature.is_empty() && parameter_count(signature) <= 16 => unsafe {
                 ffi::wrenMakeCallHandle(self.raw_vm(), text.as_ptr())
             },
             _ => std::ptr::null_mut(),
@@ -509,7 +528,7 @@ pub trait WrenSlotApi: RawVm {
             return foreign_error("cannot call a null handle".to_string());
         }
         let vm = self.raw_vm();
-        let needed = match unsafe { ffi::shimCallArity(vm, method) } {
+        let needed = match unsafe { ffi::shimCallSlots(vm, method) } {
             ffi::SHIM_CALL_NO_SLOTS => {
                 return foreign_error("no receiver has been stored in slot 0".to_string())
             }
@@ -519,7 +538,7 @@ pub trait WrenSlotApi: RawVm {
             ffi::SHIM_CALL_NOT_A_METHOD => {
                 return foreign_error("the handle is not a call handle".to_string())
             }
-            arity => arity as usize,
+            slots => slots as usize,
         };
         let count = self.get_slot_count();
         if count < needed {

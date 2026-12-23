@@ -41,16 +41,19 @@ pub use self::debug::{
 };
 mod trampolines;
 
-use self::trampolines::{call_foreign, BoundMethod, BoundMethods};
+use self::trampolines::{call_foreign, BoundMethod, BoundMethods, BuiltIn};
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 
 use crate::compiler::Compiler;
 use crate::error::{CompileError, RuntimeError, StackFrame, WrenError, WrenResult};
-use crate::foreign::{Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi};
-use crate::objects::{FinalizerFn, ObjFunction};
+use crate::foreign::{
+    Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi, WrenType,
+};
+use crate::objects::{FinalizerFn, ForeignMethodFn, ObjFunction};
 use crate::value::Value;
 
 use wren_syntax::modules;
@@ -81,9 +84,23 @@ struct UserData {
     class_registry: Option<ForeignClassRegistry>,
     /// Foreign methods the C VM refers to.
     bound_methods: RefCell<BoundMethods>,
+    /// Modules that are not the built-in ones, although they have such a name.
+    replaced_modules: RefCell<HashSet<String>>,
 }
 
 impl UserData {
+    /// Note that the host provides the code for `module`.
+    fn provides(&self, module: &str) {
+        if modules::BUILT_IN.contains(&module) {
+            let mut replaced = self.replaced_modules.borrow_mut();
+            replaced.insert(module.to_string());
+        }
+    }
+
+    fn is_built_in(&self, module: &str) -> bool {
+        modules::BUILT_IN.contains(&module) && !self.replaced_modules.borrow().contains(module)
+    }
+
     /// Take the errors reported during a call into the VM that just ended.
     fn take_errors(&self) -> RuntimeError {
         self.errors.take()
@@ -215,11 +232,14 @@ unsafe extern "C" fn load_module_trampoline(
 
     match load_fn(name_str) {
         Some(source) => match CString::new(source) {
-            Ok(c_str) => ffi::WrenLoadModuleResult {
-                source: c_str.into_raw().cast_const(),
-                on_complete: Some(load_module_complete),
-                user_data: std::ptr::null_mut(),
-            },
+            Ok(c_str) => {
+                ud.provides(name_str);
+                ffi::WrenLoadModuleResult {
+                    source: c_str.into_raw().cast_const(),
+                    on_complete: Some(load_module_complete),
+                    user_data: std::ptr::null_mut(),
+                }
+            }
             Err(_) => empty,
         },
         None => empty,
@@ -486,19 +506,38 @@ unsafe extern "C" fn bind_foreign_method_trampoline(
         let method = registry.bind(module, class, is_static, signature)?;
         Some(BoundMethod::Rust(method))
     };
-    let built_in = || unsafe {
-        let method = match module {
-            "random" => ffi::wrenRandomBindForeignMethod(vm, c_class, is_static, c_signature),
-            "meta" => ffi::wrenMetaBindForeignMethod(vm, c_class, is_static, c_signature),
-            _ => None,
+    let is_built_in = ud.is_built_in(module);
+    let built_in = || {
+        // SAFETY: the names are from the VM.
+        let (function, slots, rest) = match (module, class) {
+            _ if !is_built_in => return None,
+            ("random", "Random") if !is_static => {
+                let function = unsafe {
+                    ffi::wrenRandomBindForeignMethod(vm, c_class, is_static, c_signature)
+                };
+                (function, &[WrenType::Foreign][..], Some(WrenType::Num))
+            }
+            ("meta", "Meta") if is_static => {
+                let function =
+                    unsafe { ffi::wrenMetaBindForeignMethod(vm, c_class, is_static, c_signature) };
+                let slots = &[WrenType::Unknown, WrenType::String][..];
+                (function, slots, Some(WrenType::Bool))
+            }
+            _ => return None,
         };
-        method.map(BoundMethod::C)
+        Some(BoundMethod::BuiltIn(BuiltIn {
+            function: function?,
+            slots,
+            rest,
+            needs_caller: signature.starts_with("compile_("),
+        }))
     };
     let key = (
         module.to_string(),
         class.to_string(),
         is_static,
         Some(signature.to_string()),
+        is_built_in,
     );
     let mut bound = ud.bound_methods.borrow_mut();
     bound.bind(key, || registered().or_else(built_in))
@@ -518,6 +557,7 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
         .class_registry
         .as_ref()
         .and_then(|registry| registry.bind(module, class));
+    let is_built_in = ud.is_built_in(module);
     let (allocate, finalize) = match registered {
         Some(methods) => {
             let finalize = match methods.finalize {
@@ -527,13 +567,35 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
             };
             (Some(BoundMethod::Rust(methods.allocate)), finalize)
         }
-        None if module == "random" => {
+        None if is_built_in && (module, class) == ("random", "Random") => {
+            // SAFETY: the names are from the VM.
             let methods = unsafe { ffi::wrenRandomBindForeignClass(vm, c_module, c_class) };
-            (methods.allocate.map(BoundMethod::C), methods.finalize)
+            let allocate = methods.allocate.map(|function| {
+                BoundMethod::BuiltIn(BuiltIn {
+                    function,
+                    // The arguments are for the constructor.
+                    slots: &[],
+                    rest: None,
+                    needs_caller: false,
+                })
+            });
+            (allocate, methods.finalize)
         }
-        None => (None, None),
+        // The VM would call a null pointer to create an object.
+        None => {
+            let message = format!("there is no foreign class '{class}' in module '{module}'");
+            let allocate = move |_: &dyn WrenSlotApi| Err(WrenError::Foreign(message.clone()));
+            let allocate = ForeignMethodFn::Closure(std::rc::Rc::new(allocate));
+            (Some(BoundMethod::Rust(allocate)), None)
+        }
     };
-    let key = (module.to_string(), class.to_string(), true, None);
+    let key = (
+        module.to_string(),
+        class.to_string(),
+        true,
+        None,
+        is_built_in,
+    );
     ffi::WrenForeignClassMethods {
         allocate: ud.bound_methods.borrow_mut().bind(key, || allocate),
         finalize,
@@ -547,7 +609,7 @@ unsafe extern "C" fn bind_foreign_class_trampoline(
 pub struct CWrenVm {
     vm: *mut ffi::WrenVM,
     /// Only used through the C VM's user data pointer, but owned here.
-    _user_data: Box<UserData>,
+    user_data: Box<UserData>,
 }
 
 impl CWrenVm {
@@ -582,14 +644,18 @@ impl CWrenVm {
     /// Create a new `CWrenVm` that loads imported modules from files.
     ///
     /// `program` is the name of the module that will be interpreted. See
-    /// [`modules`] for how it should be named and how
-    /// imports are resolved.
+    /// [`modules`] for how it should be named and how imports are resolved.
     pub fn with_files(write_fn: impl Fn(&str) + 'static, program: &str) -> Self {
         let program = program.to_string();
         Self::with_modules(
             write_fn,
             move |importer, name| Some(modules::resolve_import(&program, importer, name)),
-            |module| std::fs::read_to_string(modules::module_file(module)).ok(),
+            |module| {
+                if modules::BUILT_IN.contains(&module) {
+                    return None;
+                }
+                std::fs::read_to_string(modules::module_file(module)).ok()
+            },
         )
     }
 
@@ -635,6 +701,7 @@ impl CWrenVm {
             method_registry,
             class_registry,
             bound_methods: RefCell::default(),
+            replaced_modules: RefCell::default(),
         });
 
         unsafe {
@@ -675,10 +742,7 @@ impl CWrenVm {
             ffi::wrenInterpret(vm, module.as_ptr(), source.as_ptr());
             log::debug!("CWrenVm::new_internal: core init done");
 
-            Self {
-                vm,
-                _user_data: user_data,
-            }
+            Self { vm, user_data }
         }
     }
 
@@ -691,6 +755,8 @@ impl CWrenVm {
         let c_module_name = CString::new(module_name)
             .map_err(|_| WrenError::InvalidModuleName(module_name.to_string()))?;
         let c_module = unsafe { ffi::shimGetOrCreateModule(self.vm, c_module_name.as_ptr()) };
+
+        self.user_data.provides(module_name);
 
         // 2. Compile with the Rust frontend.
         let c_fn = unsafe { compile_source(self.vm, c_module, source, false)? };
@@ -743,7 +809,7 @@ pub(crate) unsafe fn finish_run(
 
 impl Drop for CWrenVm {
     fn drop(&mut self) {
-        // `_user_data` is dropped after this: finalizers run here, and the VM
+        // `user_data` is dropped after this: finalizers run here, and the VM
         // refers to the bound methods.
         unsafe { ffi::wrenFreeVM(self.vm) };
     }

@@ -473,12 +473,23 @@ bool shimSlotIsMapKey(WrenVM* vm, int slot)
     return wrenMapIsValidKey(vm->apiStack[slot]);
 }
 
-int shimCallArity(WrenVM* vm, WrenHandle* method)
+int shimCallSlots(WrenVM* vm, WrenHandle* method)
 {
     if (vm->fiber == NULL || vm->apiStack == NULL) return SHIM_CALL_NO_SLOTS;
     if (vm->fiber->numFrames != 0) return SHIM_CALL_REENTRANT;
     if (!IS_CLOSURE(method->value)) return SHIM_CALL_NOT_A_METHOD;
-    return AS_CLOSURE(method->value)->fn->arity;
+
+    // Call handles hold a function that wrenMakeCallHandle() makes, which is
+    // not in a module. It has as many slots as the call needs.
+    ObjFn* fn = AS_CLOSURE(method->value)->fn;
+    return fn->module == NULL ? fn->maxSlots : SHIM_CALL_NOT_A_METHOD;
+}
+
+bool shimHasCallingModule(WrenVM* vm)
+{
+    ObjFiber* fiber = vm->fiber;
+    return fiber->numFrames >= 2 &&
+           fiber->frames[fiber->numFrames - 2].closure->fn->module != NULL;
 }
 
 // ── Debug inspection ───────────────────────────────────────────────────

@@ -302,7 +302,8 @@ extern "C" {
     pub fn shimSlotIsTypedClass(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
     pub fn shimSlotIsMapKey(vm: *mut WrenVM, slot: c_int) -> bool;
-    pub fn shimCallArity(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
+    pub fn shimCallSlots(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
+    pub fn shimHasCallingModule(vm: *mut WrenVM) -> bool;
 
     pub fn shimSetCallForeignFn(
         func: Option<unsafe extern "C" fn(vm: *mut WrenVM, method: *const c_void)>,
@@ -321,11 +322,11 @@ extern "C" {
     );
 }
 
-/// `shimCallArity`: no slots have been set up.
+/// `shimCallSlots`: no slots have been set up.
 pub const SHIM_CALL_NO_SLOTS: c_int = -1;
-/// `shimCallArity`: a foreign method is running.
+/// `shimCallSlots`: a foreign method is running.
 pub const SHIM_CALL_REENTRANT: c_int = -2;
-/// `shimCallArity`: the handle does not hold a method.
+/// `shimCallSlots`: the handle does not hold a method.
 pub const SHIM_CALL_NOT_A_METHOD: c_int = -3;
 
 // ── Debug hook API (feature = "debug") ─────────────────────────────────
