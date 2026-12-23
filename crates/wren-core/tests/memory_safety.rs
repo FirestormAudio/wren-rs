@@ -3,7 +3,7 @@
 //! The C VM guards its embedding contracts with asserts that are compiled out
 //! of release builds, so each of these must be rejected on the Rust side.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -622,4 +622,77 @@ fn there_are_at_most_65536_methods() {
     object.invoke(&mut vm, "last", ()).unwrap();
     assert!(vm.interpret("main", "a.another").is_err());
     vm.interpret("main", "a.last").unwrap();
+}
+
+/// The C VM represents all other values by the bits of a NaN.
+#[test]
+fn strings_do_not_become_nans_that_look_like_other_values() {
+    let mut script = String::from("var numbers = []\n");
+    for sign in ["", "-"] {
+        for bits in [
+            "0x4000000000001",
+            "0x4000000000004",
+            "0x4000000001234",
+            "",
+            "1",
+        ] {
+            let line = format!("numbers.add(Num.fromString(\"{sign}nan({bits})\"))\n");
+            script.push_str(&line);
+        }
+    }
+    script.push_str(
+        "for (number in numbers) {
+  if (number != null) System.write([number.type, number, -number, number + 1])
+}
+System.gc()",
+    );
+    let (result, output) = run(&script);
+    result.unwrap();
+    assert_eq!(output.replace("[Num, nan, nan, nan]", ""), "");
+    // Not all C libraries accept the bits.
+    assert!(!output.is_empty() || !cfg!(target_env = "gnu"));
+}
+
+thread_local! {
+    static SHARED_VM: RefCell<Option<Rc<CWrenVm>>> = const { RefCell::new(None) };
+    static DROPPED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Default, WrenForeign)]
+struct UsesVm;
+
+#[wren_methods]
+impl UsesVm {}
+
+impl Drop for UsesVm {
+    fn drop(&mut self) {
+        let Some(vm) = SHARED_VM.with_borrow(Clone::clone) else {
+            return;
+        };
+        DROPPED.set(DROPPED.get() + 1);
+        for slot in 3..200 {
+            vm.set_slot_string(slot, &"finalizer".repeat(10));
+        }
+    }
+}
+
+/// A garbage collection can start whenever the VM needs memory.
+#[test]
+fn a_finalizer_can_not_use_the_vm() {
+    let mut classes = ForeignClassRegistry::new();
+    let mut methods = ForeignMethodRegistry::new();
+    UsesVm::register(&mut classes, &mut methods);
+    let mut vm = CWrenVm::with_foreign(|_| {}, None, None, methods, classes);
+    vm.interpret("main", &UsesVm::to_wren()).unwrap();
+    vm.interpret("main", "for (i in 1..200) UsesVm.new()")
+        .unwrap();
+    let vm = Rc::new(vm);
+    SHARED_VM.set(Some(vm.clone()));
+    let text = "garbage ".repeat(1000);
+    while DROPPED.get() < 200 {
+        vm.set_slot_string(0, &text);
+    }
+    assert_eq!(vm.get_slot_string(0).unwrap(), text);
+    assert_eq!(vm.get_slot_count(), 1);
+    SHARED_VM.set(None);
 }

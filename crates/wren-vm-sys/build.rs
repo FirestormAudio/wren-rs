@@ -1,7 +1,7 @@
 //! Compiles the C sources of Wren and `csrc/shim.c`.
 //!
-//! The shim needs a few changes to `wren_vm.c`. These are made in a copy, so
-//! that the submodule with the sources stays unmodified.
+//! A few changes to `wren_vm.c` and `wren_core.c` are made in copies, so that the
+//! submodule with the sources stays unmodified.
 
 use std::env;
 use std::fs;
@@ -19,19 +19,21 @@ fn main() {
         .expect("the ext/wren submodule is missing. Run: git submodule update --init");
     let (vm, optional) = (wren.join("vm"), wren.join("optional"));
 
-    let patched = out.join("wren_vm.c");
-    let source = fs::read_to_string(vm.join("wren_vm.c")).unwrap();
-    // Git can check out files with other line endings, which the patches would
-    // not match.
-    fs::write(&patched, patch(source.replace("\r\n", "\n"))).unwrap();
+    let mut vm_patches = FOREIGN_CALLS.to_vec();
+    if env::var_os("CARGO_FEATURE_DEBUG").is_some() {
+        vm_patches.extend(DEBUG_HOOKS);
+    }
+    let patched = [
+        patched_copy(&vm.join("wren_vm.c"), &out, &vm_patches, RUN_CLOSURE),
+        patched_copy(&vm.join("wren_core.c"), &out, &[NAN_BITS], ""),
+    ];
 
     let mut build = cc::Build::new();
     build
         .files(
-            ["core", "debug", "primitive", "utils", "value"]
-                .map(|name| vm.join(format!("wren_{name}.c"))),
+            ["debug", "primitive", "utils", "value"].map(|name| vm.join(format!("wren_{name}.c"))),
         )
-        .file(patched)
+        .files(patched)
         .file(optional.join("wren_opt_meta.c"))
         .file(optional.join("wren_opt_random.c"))
         .file(manifest.join("csrc/shim.c"))
@@ -94,7 +96,7 @@ fn configure_wasi(build: &mut cc::Build) {
     println!("cargo:rustc-link-lib=static=wasi-emulated-process-clocks");
 }
 
-/// Changes to `wren_vm.c`: a piece of code, how often it occurs, and what to
+/// A change to a file: a piece of code, how often it occurs, and what to
 /// replace it with.
 type Patch = (&'static str, usize, &'static str);
 
@@ -193,6 +195,15 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)"
     ),
 ];
 
+/// The NaNs that `strtod` makes from strings such as `nan(0x4000000000001)` have
+/// the bits of other values, or of pointers to objects.
+const NAN_BITS: Patch = (
+    "  double number = strtod(string->value, &end);\n",
+    1,
+    "  double number = strtod(string->value, &end);
+  if (isnan(number)) number = WREN_DOUBLE_NAN;\n",
+);
+
 /// This has to be in `wren_vm.c` because `runInterpreter` is static.
 const RUN_CLOSURE: &str = "
 // Runs a function without parameters on a new fiber.
@@ -211,15 +222,18 @@ WrenInterpretResult shimRunClosure(WrenVM* vm, ObjFn* fn)
 }
 ";
 
-fn patch(mut source: String) -> String {
-    let mut patches = FOREIGN_CALLS.to_vec();
-    if env::var_os("CARGO_FEATURE_DEBUG").is_some() {
-        patches.extend(DEBUG_HOOKS);
-    }
+/// Write a copy of `file` with the changes, and `added` at the end, to `out`.
+fn patched_copy(file: &Path, out: &Path, patches: &[Patch], added: &str) -> PathBuf {
+    // Git can check out files with other line endings, which the patches would not
+    // match.
+    let mut source = fs::read_to_string(file).unwrap().replace("\r\n", "\n");
     for (code, count, replacement) in patches {
         let found = source.matches(code).count();
-        assert_eq!(found, count, "wren_vm.c has changed. Not found: {code}");
+        let file = file.display();
+        assert_eq!(found, *count, "{file} has changed. Not found: {code}");
         source = source.replace(code, replacement);
     }
-    format!("#include \"shim.h\"\n{source}{RUN_CLOSURE}")
+    let copy = out.join(file.file_name().unwrap());
+    fs::write(&copy, format!("#include \"shim.h\"\n{source}{added}")).unwrap();
+    copy
 }
