@@ -17,6 +17,8 @@ fn wren_file(source: &str) -> (TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+mod same;
+
 mod c_vm {
     const VM: &str = "c";
     include!("tests.rs");

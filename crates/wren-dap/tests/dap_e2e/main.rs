@@ -86,6 +86,8 @@ fn read_n(pipe: &Pipe, count: usize) -> Vec<serde_json::Value> {
     out
 }
 
+mod same;
+
 mod c_vm {
     const VM: wren_dap::VmKind = wren_dap::VmKind::C;
     include!("tests.rs");

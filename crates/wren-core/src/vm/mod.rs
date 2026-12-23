@@ -142,9 +142,7 @@ unsafe extern "C" fn write_trampoline(vm: *mut ffi::WrenVM, text: *const c_char)
         return;
     }
     let ud = unsafe { &*(user_data as *const UserData) };
-    if let Ok(s) = unsafe { CStr::from_ptr(text) }.to_str() {
-        (ud.write_fn)(s);
-    }
+    (ud.write_fn)(&unsafe { CStr::from_ptr(text) }.to_string_lossy());
 }
 
 unsafe extern "C" fn error_trampoline(
@@ -635,7 +633,8 @@ pub struct CWrenVm {
 impl CWrenVm {
     /// Create a new `CWrenVm` with the given write function for `System.print`.
     ///
-    /// The write function receives each piece of text output by the Wren program.
+    /// The write function receives each piece of text output by the Wren program, with
+    /// other characters in place of invalid UTF-8.
     pub fn new(write_fn: impl Fn(&str) + 'static) -> Self {
         Self::new_internal(write_fn, None, None, None, None)
     }

@@ -6,7 +6,7 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uchar};
 
 use super::super::ffi::{self, ObjFiber, WrenVM};
-use super::super::opcodes::CODE_LOOP;
+use super::super::opcodes::{CODE_LOOP, CODE_POP};
 use super::hook::DebugHook;
 use super::info::{self, class_fields, FunctionInfo, DEBUG_INFO};
 use super::program::{render_primitive, NewLine, Program, Resume, ValueKind};
@@ -106,14 +106,15 @@ extern "C" fn line_trampoline(vm: *mut WrenVM, fiber: *mut ObjFiber, ip: *mut c_
             _ => Line::At(frame.line_at(offset - 1)),
         };
         let line = frame.line_at(offset);
-        let is_loop = unsafe { *ip } == CODE_LOOP;
+        let instruction = unsafe { *ip };
         let mut place = |line| attached.last = Some(Place { fiber, depth, line });
-        if is_loop {
+        if instruction == CODE_LOOP {
             // The jump back belongs to the iteration that starts after it.
             place(Line::Loop);
             return;
         }
-        if line <= 0 || before == Line::At(line) {
+        // At the end of a block, variables are removed. That is not worth a stop.
+        if line <= 0 || before == Line::At(line) || instruction == CODE_POP {
             place(before);
             return;
         }
