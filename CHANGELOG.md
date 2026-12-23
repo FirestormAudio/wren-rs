@@ -31,7 +31,7 @@ Embedding:
 Running scripts:
 
 - `wren dir/main.wren` looks for `import "lib"` in `dir`, instead of in the current directory
-- Code that nests too deeply is a compile error. The limit is several hundred parentheses, or about a hundred closures, so that compiling fits on a stack of 256 KB. `CompilationContext::max_nesting` can change it. Operators in a row don't count, except in the language server, which allows a thousand
+- Code that nests too deeply is a compile error. The limit is several hundred parentheses, or about a hundred closures, so that compiling fits on a stack of 256 KB (300 KB if panics unwind). `CompilationContext::max_nesting` can change it. Operators in a row don't count, except in the language server, which allows a thousand
 
 Compiler and tools:
 
