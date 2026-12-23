@@ -332,6 +332,14 @@ pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
     }
 }
 
+/// The constant that an instruction refers to. The interpreter is faster if it only
+/// has one copy of this, for the most frequent instruction.
+#[cold]
+#[inline(never)]
+fn constant(code: &[Word], word: Word, ip: usize) -> Value {
+    Value::from_bits(code[word.target(ip)].0)
+}
+
 /// Run the code from `start` on, until a fiber fails or none is left to run. Returns
 /// which function failed, and the instruction after the one that did.
 #[inline(never)]
@@ -710,7 +718,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                     op::SUPER => {
                         let next = code[ip];
                         ip += 1;
-                        let superclass = Value::from_bits(code[next.target(ip)].0);
+                        let superclass = constant(&code, next, ip);
                         let symbol = word.d() as u16;
                         let Some(superclass) = superclass.as_object::<Class>() else {
                             unreachable!("methods are bound before they are called");
@@ -732,7 +740,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                         values[..count].copy_from_slice(&stack[at..at + count]);
                         let superclass = match next.d() {
                             NO_CONSTANT => None,
-                            _ => Value::from_bits(code[next.target(ip)].0).as_object(),
+                            _ => constant(&code, next, ip).as_object(),
                         };
                         let class = superclass.unwrap_or_else(|| vm.class_of(values[0]));
                         let symbol = u16::from_le_bytes([next.b(), next.c()]);
@@ -864,7 +872,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Frame> {
                         continue 'run;
                     }
                     op::IMPORT_VARIABLE => {
-                        let name = Value::from_bits(code[word.target(ip)].0);
+                        let name = constant(&code, word, ip);
                         let Ok(value) = vm.import_variable(name) else {
                             fail!();
                         };
