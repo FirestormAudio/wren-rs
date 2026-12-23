@@ -122,7 +122,7 @@ fn wren_core(source: &str) -> Outcome {
 fn wren_vm(source: &str) -> Outcome {
     let (sender, receiver) = mpsc::channel();
     let source = source.to_string();
-    std::thread::spawn(move || drop(sender.send(run_wren_vm(&source))));
+    std::thread::spawn(move || drop(sender.send(run_wren_vm(&source, 1 << 30, 0))));
     let outcome = receiver.recv_timeout(Duration::from_secs(20));
     outcome.unwrap_or_else(|_| Outcome {
         output: "the VM panicked or did not finish".into(),
@@ -131,7 +131,8 @@ fn wren_vm(source: &str) -> Outcome {
     })
 }
 
-fn run_wren_vm(source: &str) -> Outcome {
+/// Runs the script `repeat` more times in the same VM, without comparing that.
+fn run_wren_vm(source: &str, max_heap_size: usize, repeat: usize) -> Outcome {
     let output = Rc::new(RefCell::new(Vec::new()));
     let (out, errors) = (output.clone(), output.clone());
     let mut parts = source.split('\x01');
@@ -154,11 +155,14 @@ fn run_wren_vm(source: &str) -> Outcome {
         initial_heap_size: 0,
         min_heap_size: 1 << 16,
         heap_growth_percent: 10,
-        max_heap_size: 1 << 30,
+        max_heap_size,
         ..wren_vm::Config::default()
     });
     let result = vm.interpret("main", source);
     let mut output = output.borrow().clone();
+    for number in 0..repeat {
+        drop(vm.interpret(&format!("again {number}"), source));
+    }
     let mut trace = Vec::new();
     match result {
         Ok(()) => (),
@@ -457,6 +461,56 @@ fn fibers_behave_the_same_in_wren_vm() {
 #[test]
 fn random_modules_behave_the_same_in_wren_vm() {
     compare_programs(wren_vm, modules::program);
+}
+
+/// With too little memory, programs end with an error, or do what they should.
+#[test]
+fn random_programs_with_little_memory_fail_cleanly() {
+    let limited = Mutex::new(0);
+    // Nothing if it takes too long.
+    let run = |source: &str, limit| {
+        let (sender, receiver) = mpsc::channel();
+        let script = source.to_string();
+        std::thread::spawn(move || drop(sender.send(run_wren_vm(&script, limit, 2))));
+        match receiver.recv_timeout(Duration::from_secs(20)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("panic with {limit}:\n{source}"),
+            outcome => outcome.ok(),
+        }
+    };
+    let check = |source: &str, seed: u64| {
+        // Some programs take very long with upstream too.
+        let Some(expected) = run(source, 1 << 30) else {
+            return;
+        };
+        for step in 0..8 {
+            // A new VM uses about 160 KB.
+            let limit = 150_000 + step * 40_000 + seed as usize * 7919 % 40_000;
+            let actual = run(source, limit).unwrap_or_else(|| panic!("too slow: {source}"));
+            let errors = ["Out of memory.", "Stack overflow."];
+            if errors.iter().any(|error| actual.output.contains(error)) {
+                *limited.lock().unwrap() += 1;
+            } else {
+                assert_eq!(actual, expected, "{source}");
+            }
+        }
+    };
+    let seconds = std::env::var("DIFFERENTIAL_SECONDS").ok();
+    let seconds = seconds.map(|seconds| seconds.parse().expect("not a number of seconds"));
+    let (count, seconds) = seconds.map_or((40, 20), |seconds| (u64::MAX, seconds));
+    let start = Instant::now();
+    for seed in 1..=count {
+        if start.elapsed() > Duration::from_secs(seconds) {
+            break;
+        }
+        check(&Generator { state: seed }.program(), seed);
+        check(&Programs::new(seed).program().concat(), seed);
+        check(&Programs::new(seed).map_program().concat(), seed);
+        check(&Programs::new(seed).fiber_program().concat(), seed);
+        check(&modules::program(seed).concat(), seed);
+    }
+    let limited = limited.into_inner().unwrap();
+    println!("{limited} programs had too little memory");
+    assert!(limited > 0);
 }
 
 const SUPER_CLASSES: &str = "
