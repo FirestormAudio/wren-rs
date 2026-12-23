@@ -1325,3 +1325,16 @@ fn long_but_reasonable_code_is_not_too_deep() {
         assert!(diagnostics.is_empty(), "{:?}", &diagnostics[..1]);
     }
 }
+
+#[test]
+fn newlines_that_upstream_allows() {
+    let sources = [
+        "\"%(\na.b\n) c %(\nd\n)\"",
+        "a\n.b\n.c",
+        "class A {\nfoo {\nbar =\n1\n}\n}",
+    ];
+    for source in sources {
+        assert!(parse(source).diagnostics.is_empty(), "{source}");
+    }
+    assert!(!parse("a\n..b").diagnostics.is_empty());
+}

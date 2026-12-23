@@ -277,12 +277,7 @@ impl<'src> Parser<'src> {
 
     fn allow_line_before_dot(&mut self) {
         if self.current.token_type == TokenType::Line {
-            let saved_pos = self.lexer.current;
-            let saved_line = self.lexer.line;
-            let next = self.lexer.scan_token();
-            let is_dot = next.token_type == TokenType::Dot;
-            self.lexer.current = saved_pos;
-            self.lexer.line = saved_line;
+            let is_dot = self.lexer.next_is_dot();
             if is_dot {
                 self.advance();
             }
@@ -1611,6 +1606,7 @@ impl<'src> Parser<'src> {
                 return expr;
             } else if can_assign && self.match_token(TokenType::Eq) {
                 // setter
+                self.ignore_newlines();
                 let value = self.expression();
                 let end = value.span.end;
                 return Expr {
