@@ -48,6 +48,12 @@ fn main() -> ExitCode {
     let mut files = BTreeMap::new();
     for root in [&upstream, &workspace] {
         for category in CATEGORIES {
+            // These test modules that are optional.
+            if category == "meta" && cfg!(not(feature = "meta"))
+                || category == "random" && cfg!(not(feature = "random"))
+            {
+                continue;
+            }
             find_files(root, &format!("test/{category}"), &mut files);
         }
     }

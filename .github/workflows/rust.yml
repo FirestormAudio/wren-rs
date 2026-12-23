@@ -110,7 +110,7 @@ jobs:
         run: cargo test -p wren-core --test wren_test_suite
 
   wren-vm-features:
-    name: wren-vm (${{ matrix.features || 'no features' }})
+    name: wren-vm (${{ matrix.features || 'default features' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -128,6 +128,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p wren-vm --all-targets --features "${{ matrix.features }}" -- -D warnings
       - run: cargo test -p wren-vm --features "${{ matrix.features }}"
+      - run: cargo test -p wren-vm --no-default-features --features "${{ matrix.features }}"
       - run: cargo test -p wren-reference --features watched
         if: matrix.features == 'budget,debugger,std'
 
