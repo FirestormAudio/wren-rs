@@ -14,7 +14,7 @@ pub fn hover(index: &SymbolIndex, offset: usize) -> Option<Hover> {
     // Check if cursor is on a reference — find the definition for it
     if let Some(sym_ref) = index.reference_at(offset) {
         // Try to find the definition
-        if let Some(def) = index.find_definition(&sym_ref.name) {
+        if let Some(def) = index.definitions_of(sym_ref).first() {
             return Some(make_hover(def));
         }
         // Show what we know about the reference

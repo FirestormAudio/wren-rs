@@ -1,11 +1,16 @@
-//! Document management — tracks open files and caches parse results.
+//! Document management — caches the parse results of open files and of the other
+//! files in the workspace.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use dashmap::DashMap;
+use tower_lsp::lsp_types::Url;
 use wren_analyzer::index::SymbolIndex;
 use wren_analyzer::AnalyzerDiagnostic;
 use wren_syntax::ast::Module;
 
-/// Cached state for a single open document.
+/// Cached state for a single document.
 pub struct DocumentState {
     /// The raw source text.
     pub source: String,
@@ -15,11 +20,14 @@ pub struct DocumentState {
     pub diagnostics: Vec<AnalyzerDiagnostic>,
     /// Symbol index for IDE features.
     pub index: SymbolIndex,
+    /// Whether the editor has the file open. Its contents can then differ from
+    /// what is on disk.
+    pub is_open: bool,
 }
 
 /// Thread-safe document store.
 pub struct DocumentStore {
-    docs: DashMap<String, DocumentState>,
+    docs: DashMap<Url, Arc<DocumentState>>,
 }
 
 impl DocumentStore {
@@ -29,36 +37,85 @@ impl DocumentStore {
         }
     }
 
-    /// Update (or insert) a document, re-parsing and re-analyzing.
-    pub fn update(&self, uri: String, source: String) -> Vec<AnalyzerDiagnostic> {
+    fn analyze(source: String, is_open: bool) -> Arc<DocumentState> {
         let parse_result = wren_syntax::parser::parse(&source);
-        let diagnostics = wren_analyzer::analyze(&source);
         let index = SymbolIndex::build(&parse_result.module);
-        let state = DocumentState {
+        let diagnostics = wren_analyzer::analyze_parsed(&parse_result, &index);
+        Arc::new(DocumentState {
             source,
             module: parse_result.module,
-            diagnostics: diagnostics.clone(),
+            diagnostics,
             index,
-        };
-        self.docs.insert(uri, state);
-        diagnostics
+            is_open,
+        })
     }
 
-    /// Remove a document.
-    pub fn remove(&self, uri: &str) {
+    /// Set the contents of a document that is open in the editor.
+    pub fn open(&self, uri: &Url, source: String) -> Arc<DocumentState> {
+        let state = Self::analyze(source, true);
+        self.docs.insert(uri.clone(), state.clone());
+        state
+    }
+
+    /// Go back to the contents on disk of a document that was open.
+    pub fn close(&self, uri: &Url) {
         self.docs.remove(uri);
+        self.load(uri);
     }
 
-    /// Get a reference to a document's state.
-    pub fn get(&self, uri: &str) -> Option<dashmap::mapref::one::Ref<'_, String, DocumentState>> {
-        self.docs.get(uri)
+    /// Read a document from disk, unless it is open.
+    pub fn load(&self, uri: &Url) {
+        let source = uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let state = source.map(|source| Self::analyze(source, false));
+        // The document may have been opened in the meantime.
+        self.docs.remove_if(uri, |_, doc| !doc.is_open);
+        if let Some(state) = state {
+            self.docs.entry(uri.clone()).or_insert(state);
+        }
     }
 
-    /// Iterate all documents.
-    pub fn iter(
-        &self,
-    ) -> impl Iterator<Item = dashmap::mapref::multiple::RefMulti<'_, String, DocumentState>> {
-        self.docs.iter()
+    /// Load all Wren files in a directory and the directories in it.
+    pub fn load_directory(&self, directory: &Path) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // This does not follow links, so there cannot be cycles.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let is_ignored = name.to_string_lossy().starts_with('.')
+                || name == "node_modules"
+                || name == "target";
+            if kind.is_dir() && !is_ignored {
+                self.load_directory(&path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "wren") {
+                if let Ok(uri) = Url::from_file_path(&path) {
+                    self.load(&uri);
+                }
+            }
+        }
+    }
+
+    /// Get a document's state.
+    pub fn get(&self, uri: &Url) -> Option<Arc<DocumentState>> {
+        self.docs.get(uri).map(|doc| doc.clone())
+    }
+
+    /// All documents, in a fixed order.
+    pub fn all(&self) -> Vec<(Url, Arc<DocumentState>)> {
+        let mut all: Vec<_> = self
+            .docs
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
     }
 }
 
@@ -66,95 +123,51 @@ impl DocumentStore {
 mod tests {
     use super::*;
 
-    const VALID_SRC: &str = r"
-var x = 42
-System.print(x)
-";
-
-    const INVALID_SRC: &str = r"
-class Foo {
-    // missing closing brace
-";
-
-    const UNUSED_VAR_SRC: &str = r#"
-var unused = "hello"
-System.print("world")
-"#;
-
     #[test]
-    fn update_caches_document() {
+    fn closed_documents_have_the_contents_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wren");
+        std::fs::write(&path, "var a = 1").unwrap();
+        let uri = Url::from_file_path(&path).unwrap();
         let store = DocumentStore::new();
-        store.update("file:///a.wren".to_string(), VALID_SRC.to_string());
-        let doc = store
-            .get("file:///a.wren")
-            .expect("document should be stored");
-        assert_eq!(doc.source, VALID_SRC);
+        let source = || store.get(&uri).map(|doc| doc.source.clone());
+
+        store.load(&uri);
+        assert_eq!(source().unwrap(), "var a = 1");
+        store.open(&uri, "var b = 2".to_string());
+        store.load(&uri);
+        assert_eq!(source().unwrap(), "var b = 2");
+        store.close(&uri);
+        assert_eq!(source().unwrap(), "var a = 1");
+        std::fs::write(&path, "var c = 3").unwrap();
+        store.load(&uri);
+        assert_eq!(source().unwrap(), "var c = 3");
+        std::fs::remove_file(&path).unwrap();
+        store.load(&uri);
+        assert_eq!(source(), None);
     }
 
     #[test]
-    fn update_returns_diagnostics_for_invalid_code() {
+    fn loads_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["lib", "node_modules", ".git"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("a.wren"), "").unwrap();
+        }
+        std::fs::write(dir.path().join("b.wren"), "").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "").unwrap();
         let store = DocumentStore::new();
-        let diags = store.update("file:///bad.wren".to_string(), INVALID_SRC.to_string());
-        assert!(!diags.is_empty(), "invalid code should produce diagnostics");
+        store.load_directory(dir.path());
+        assert_eq!(store.all().len(), 2);
     }
 
     #[test]
-    fn update_returns_no_errors_for_valid_code() {
+    fn diagnostics_include_parse_and_analyzer_messages() {
         let store = DocumentStore::new();
-        let diags = store.update("file:///ok.wren".to_string(), VALID_SRC.to_string());
-        let errors: Vec<_> = diags
-            .iter()
-            .filter(|d| d.severity == wren_analyzer::Severity::Error)
-            .collect();
-        assert!(
-            errors.is_empty(),
-            "valid code should not produce error diagnostics"
-        );
-    }
-
-    #[test]
-    fn diagnostics_cached_in_state_match_returned_diagnostics() {
-        let store = DocumentStore::new();
-        let returned = store.update("file:///c.wren".to_string(), UNUSED_VAR_SRC.to_string());
-        let cached = store
-            .get("file:///c.wren")
-            .map(|d| d.diagnostics.clone())
-            .unwrap_or_default();
-        assert_eq!(
-            returned.len(),
-            cached.len(),
-            "returned and cached diagnostics should be identical"
-        );
-    }
-
-    #[test]
-    fn remove_clears_document() {
-        let store = DocumentStore::new();
-        store.update("file:///rm.wren".to_string(), VALID_SRC.to_string());
-        store.remove("file:///rm.wren");
-        assert!(
-            store.get("file:///rm.wren").is_none(),
-            "document should be removed"
-        );
-    }
-
-    #[test]
-    fn iter_yields_all_open_documents() {
-        let store = DocumentStore::new();
-        store.update("file:///a.wren".to_string(), VALID_SRC.to_string());
-        store.update("file:///b.wren".to_string(), VALID_SRC.to_string());
-        let uris: Vec<String> = store.iter().map(|e| e.key().clone()).collect();
-        assert!(uris.contains(&"file:///a.wren".to_string()));
-        assert!(uris.contains(&"file:///b.wren".to_string()));
-    }
-
-    #[test]
-    fn symbol_index_is_populated_for_class_definitions() {
-        let src = "class Animal { speak() { } }";
-        let store = DocumentStore::new();
-        store.update("file:///animal.wren".to_string(), src.to_string());
-        let doc = store.get("file:///animal.wren").unwrap();
-        let has_animal = doc.index.definitions.iter().any(|d| d.name == "Animal");
-        assert!(has_animal, "class Animal should appear in symbol index");
+        let uri = Url::parse("file:///a.wren").unwrap();
+        let count = |source: &str| store.open(&uri, source.to_string()).diagnostics.len();
+        assert_eq!(count("class Foo {"), 1);
+        assert_eq!(count("var unused = 1"), 1);
+        assert_eq!(count("System.print(1)"), 0);
     }
 }

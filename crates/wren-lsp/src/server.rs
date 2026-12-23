@@ -1,22 +1,26 @@
 //! LSP server implementation using tower-lsp.
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Error, ErrorCode, Result};
 use tower_lsp::lsp_types::request::{GotoImplementationParams, GotoImplementationResponse};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::document::DocumentStore;
+use crate::program::Program;
 use crate::workspace_symbols;
 use crate::{actions, call_hierarchy, code_lens, completion, definition, document_links, folding};
 use crate::{formatter, highlights, hover, implementation, imports, inlay_hints, on_type_format};
 use crate::{references, rename, selection_range, semantic_tokens, signature_help, symbols};
 
+/// The error code for requests that are valid but cannot be done.
+const REQUEST_FAILED: i64 = -32803;
+
 /// The Wren language server.
 pub struct WrenLanguageServer {
     client: Client,
-    documents: DocumentStore,
+    documents: Arc<DocumentStore>,
     workspace_roots: RwLock<Vec<Url>>,
 }
 
@@ -24,15 +28,16 @@ impl WrenLanguageServer {
     pub fn new(client: Client) -> Self {
         Self {
             client,
-            documents: DocumentStore::new(),
+            documents: Arc::new(DocumentStore::new()),
             workspace_roots: RwLock::new(Vec::new()),
         }
     }
 
     async fn publish_diagnostics(&self, uri: Url, source: &str) {
-        let diags = self.documents.update(uri.to_string(), source.to_string());
+        let doc = self.documents.open(&uri, source.to_string());
 
-        let lsp_diags: Vec<Diagnostic> = diags
+        let lsp_diags: Vec<Diagnostic> = doc
+            .diagnostics
             .iter()
             .map(|d| {
                 let range = symbols::span_to_range(d.span, source);
@@ -72,6 +77,18 @@ impl WrenLanguageServer {
             .collect();
 
         self.client.publish_diagnostics(uri, lsp_diags, None).await;
+    }
+
+    /// The program that the file belongs to, and the offset of a position in it.
+    fn program_at(&self, at: &TextDocumentPositionParams) -> Option<(Program, usize)> {
+        let program = self.program(&at.text_document.uri)?;
+        let offset = Self::position_to_offset(&program.files[0].doc.source, at.position);
+        Some((program, offset))
+    }
+
+    fn program(&self, uri: &Url) -> Option<Program> {
+        let roots = self.workspace_roots.read().unwrap().clone();
+        Program::new(&self.documents, &roots, uri)
     }
 
     /// Convert an LSP Position to a byte offset in the source.
@@ -199,6 +216,18 @@ impl LanguageServer for WrenLanguageServer {
             ),
         };
         let _ = self.client.register_capability(vec![registration]).await;
+
+        // Files that are not open can also use what the open ones define
+        let documents = self.documents.clone();
+        let roots = self.workspace_roots.read().unwrap().clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for root in roots {
+                if let Ok(path) = root.to_file_path() {
+                    documents.load_directory(&path);
+                }
+            }
+        })
+        .await;
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -221,32 +250,14 @@ impl LanguageServer for WrenLanguageServer {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        let uri = params.text_document.uri.to_string();
-        self.documents.remove(&uri);
+        // The file is still part of the workspace
+        self.documents.close(&params.text_document.uri);
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         for event in params.changes {
-            let uri = event.uri;
-            let uri_str = uri.to_string();
-
-            if event.typ == FileChangeType::DELETED {
-                // Remove deleted files from the index
-                self.documents.remove(&uri_str);
-                continue;
-            }
-
-            // Skip if the file is already open (managed by didOpen/didChange)
-            if self.documents.get(&uri_str).is_some() {
-                continue;
-            }
-
-            // For created/changed files, read from disk and index them
-            if let Ok(path) = uri.to_file_path() {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    self.documents.update(uri_str, content);
-                }
-            }
+            // Also forgets files that were deleted
+            self.documents.load(&event.uri);
         }
     }
 
@@ -256,7 +267,7 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
-        let uri = params.text_document.uri.to_string();
+        let uri = params.text_document.uri;
         if let Some(doc) = self.documents.get(&uri) {
             let syms = symbols::document_symbols(&doc.module, &doc.source);
             Ok(Some(DocumentSymbolResponse::Nested(syms)))
@@ -271,36 +282,28 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
-        let uri = params.text_document_position_params.text_document.uri;
-        let pos = params.text_document_position_params.position;
-        let uri_str = uri.to_string();
+        let at = params.text_document_position_params;
+        let Some((program, offset)) = self.program_at(&at) else {
+            return Ok(None);
+        };
 
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let offset = Self::position_to_offset(&doc.source, pos);
-
-            // Try within-file definition first
-            if let Some(response) =
-                definition::goto_definition(&doc.index, offset, &uri, &doc.source)
-            {
-                return Ok(Some(response));
-            }
-
-            // Try cross-file import resolution
-            for imp in &doc.index.imports {
-                if imp.module_span.start <= offset && offset < imp.module_span.end {
-                    let roots = self.workspace_roots.read().unwrap().clone();
-                    if let Some(target_uri) =
-                        imports::resolve_module(&imp.module_name, &uri, &roots)
-                    {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                            uri: target_uri,
-                            range: Range::default(),
-                        })));
-                    }
-                }
-            }
+        // The name of a module is a link to its file
+        let imports = &program.files[0].doc.index.imports;
+        let import = imports
+            .iter()
+            .find(|import| import.module_span.start <= offset && offset < import.module_span.end);
+        if let Some(import) = import {
+            let roots = self.workspace_roots.read().unwrap().clone();
+            let target =
+                imports::resolve_module(&import.module_name, &at.text_document.uri, &roots);
+            return Ok(target.map(|uri| {
+                GotoDefinitionResponse::Scalar(Location {
+                    uri,
+                    range: Range::default(),
+                })
+            }));
         }
-        Ok(None)
+        Ok(definition::goto_definition(&program, offset))
     }
 
     // ---- Go to implementation ----
@@ -311,17 +314,10 @@ impl LanguageServer for WrenLanguageServer {
     ) -> Result<Option<GotoImplementationResponse>> {
         let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
-        let uri_str = uri.to_string();
 
-        if let Some(doc) = self.documents.get(&uri_str) {
+        if let Some(doc) = self.documents.get(&uri) {
             let offset = Self::position_to_offset(&doc.source, pos);
-            match implementation::goto_implementation(
-                &self.documents,
-                &uri_str,
-                &doc.index,
-                offset,
-                &doc.source,
-            ) {
+            match implementation::goto_implementation(&self.documents, &doc.index, offset) {
                 Some(locs) if locs.len() == 1 => Ok(Some(GotoImplementationResponse::Scalar(
                     locs.into_iter().next().unwrap(),
                 ))),
@@ -336,23 +332,11 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Find references ----
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
-        let uri = params.text_document_position.text_document.uri;
-        let pos = params.text_document_position.position;
         let include_decl = params.context.include_declaration;
-        let uri_str = uri.to_string();
-
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let offset = Self::position_to_offset(&doc.source, pos);
-            let locs =
-                references::find_references(&doc.index, offset, &uri, &doc.source, include_decl);
-            if locs.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(locs))
-            }
-        } else {
-            Ok(None)
-        }
+        let locations = self
+            .program_at(&params.text_document_position)
+            .map(|(program, offset)| references::find_references(&program, offset, include_decl));
+        Ok(locations.filter(|locations| !locations.is_empty()))
     }
 
     // ---- Rename ----
@@ -361,45 +345,28 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
-        let uri = params.text_document.uri.to_string();
-        let pos = params.position;
-
-        if let Some(doc) = self.documents.get(&uri) {
-            let offset = Self::position_to_offset(&doc.source, pos);
-            Ok(rename::prepare_rename(&doc.index, offset, &doc.source))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .program_at(&params)
+            .and_then(|(program, offset)| rename::prepare_rename(&program, offset)))
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
-        let uri = params.text_document_position.text_document.uri;
-        let pos = params.text_document_position.position;
-        let new_name = params.new_name;
-        let uri_str = uri.to_string();
-
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let offset = Self::position_to_offset(&doc.source, pos);
-            Ok(rename::rename(
-                &doc.index,
-                offset,
-                &new_name,
-                &uri,
-                &doc.source,
-            ))
-        } else {
-            Ok(None)
-        }
+        let Some((program, offset)) = self.program_at(&params.text_document_position) else {
+            return Ok(None);
+        };
+        rename::rename(&program, offset, &params.new_name)
+            .map(Some)
+            .map_err(|message| Error {
+                code: ErrorCode::ServerError(REQUEST_FAILED),
+                message: message.into(),
+                data: None,
+            })
     }
 
     // ---- Hover ----
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        let uri = params
-            .text_document_position_params
-            .text_document
-            .uri
-            .to_string();
+        let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -413,7 +380,7 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Completion ----
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        let uri = params.text_document_position.text_document.uri.to_string();
+        let uri = params.text_document_position.text_document.uri;
         let pos = params.text_document_position.position;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -428,11 +395,7 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Signature help ----
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
-        let uri = params
-            .text_document_position_params
-            .text_document
-            .uri
-            .to_string();
+        let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -449,7 +412,7 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
-        let uri = params.text_document.uri.to_string();
+        let uri = params.text_document.uri;
 
         if let Some(doc) = self.documents.get(&uri) {
             let tokens = semantic_tokens::semantic_tokens(&doc.index, &doc.module, &doc.source);
@@ -465,7 +428,7 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Formatting ----
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
-        let uri = params.text_document.uri.to_string();
+        let uri = params.text_document.uri;
         let tab_size = params.options.tab_size;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -491,10 +454,9 @@ impl LanguageServer for WrenLanguageServer {
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = params.text_document.uri;
-        let uri_str = uri.to_string();
         let range = params.range;
 
-        if let Some(doc) = self.documents.get(&uri_str) {
+        if let Some(doc) = self.documents.get(&uri) {
             let result = actions::code_actions(&uri, &doc.diagnostics, &doc.source, range);
             if result.is_empty() {
                 Ok(None)
@@ -512,11 +474,7 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: DocumentHighlightParams,
     ) -> Result<Option<Vec<DocumentHighlight>>> {
-        let uri = params
-            .text_document_position_params
-            .text_document
-            .uri
-            .to_string();
+        let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -535,7 +493,7 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Folding ranges ----
 
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
-        let uri = params.text_document.uri.to_string();
+        let uri = params.text_document.uri;
 
         if let Some(doc) = self.documents.get(&uri) {
             let ranges = folding::folding_ranges(&doc.module, &doc.source);
@@ -553,9 +511,8 @@ impl LanguageServer for WrenLanguageServer {
 
     async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
         let uri = params.text_document.uri;
-        let uri_str = uri.to_string();
 
-        if let Some(doc) = self.documents.get(&uri_str) {
+        if let Some(doc) = self.documents.get(&uri) {
             let roots = self.workspace_roots.read().unwrap().clone();
             let links = document_links::document_links(&doc.index, &doc.source, &uri, &roots);
             if links.is_empty() {
@@ -571,7 +528,7 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Inlay hints ----
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
-        let uri = params.text_document.uri.to_string();
+        let uri = params.text_document.uri;
         let range = params.range;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -592,7 +549,7 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: SelectionRangeParams,
     ) -> Result<Option<Vec<SelectionRange>>> {
-        let uri = params.text_document.uri.to_string();
+        let uri = params.text_document.uri;
 
         if let Some(doc) = self.documents.get(&uri) {
             let offsets: Vec<usize> = params
@@ -624,19 +581,8 @@ impl LanguageServer for WrenLanguageServer {
     // ---- Code lens ----
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
-        let uri = params.text_document.uri;
-        let uri_str = uri.to_string();
-
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let lenses = code_lens::code_lenses(&uri, &doc.index, &doc.source);
-            if lenses.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(lenses))
-            }
-        } else {
-            Ok(None)
-        }
+        let program = self.program(&params.text_document.uri);
+        Ok(program.map(|program| code_lens::code_lenses(&program)))
     }
 
     // ---- On-type formatting ----
@@ -645,7 +591,7 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: DocumentOnTypeFormattingParams,
     ) -> Result<Option<Vec<TextEdit>>> {
-        let uri = params.text_document_position.text_document.uri.to_string();
+        let uri = params.text_document_position.text_document.uri;
         let pos = params.text_document_position.position;
         let trigger = &params.ch;
 
@@ -667,60 +613,38 @@ impl LanguageServer for WrenLanguageServer {
         &self,
         params: CallHierarchyPrepareParams,
     ) -> Result<Option<Vec<CallHierarchyItem>>> {
-        let uri = params.text_document_position_params.text_document.uri;
-        let pos = params.text_document_position_params.position;
-        let uri_str = uri.to_string();
-
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let offset = Self::position_to_offset(&doc.source, pos);
-            Ok(call_hierarchy::prepare(
-                &doc.index,
-                offset,
-                &uri,
-                &doc.source,
-            ))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .program_at(&params.text_document_position_params)
+            .and_then(|(program, offset)| call_hierarchy::prepare(&program, offset)))
     }
 
     async fn incoming_calls(
         &self,
         params: CallHierarchyIncomingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
-        let item = &params.item;
-        let uri_str = item.uri.to_string();
-
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let calls =
-                call_hierarchy::incoming_calls(&doc.index, &item.name, &item.uri, &doc.source);
-            if calls.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(calls))
-            }
-        } else {
-            Ok(None)
-        }
+        let calls = self
+            .program_at(&position_of(&params.item))
+            .map(|(program, offset)| call_hierarchy::incoming_calls(&program, offset));
+        Ok(calls.filter(|calls| !calls.is_empty()))
     }
 
     async fn outgoing_calls(
         &self,
         params: CallHierarchyOutgoingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
-        let item = &params.item;
-        let uri_str = item.uri.to_string();
+        let calls = self
+            .program_at(&position_of(&params.item))
+            .map(|(program, offset)| call_hierarchy::outgoing_calls(&program, offset));
+        Ok(calls.filter(|calls| !calls.is_empty()))
+    }
+}
 
-        if let Some(doc) = self.documents.get(&uri_str) {
-            let calls =
-                call_hierarchy::outgoing_calls(&doc.index, &item.name, &item.uri, &doc.source);
-            if calls.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(calls))
-            }
-        } else {
-            Ok(None)
-        }
+/// Where the method of a call hierarchy item is defined.
+fn position_of(item: &CallHierarchyItem) -> TextDocumentPositionParams {
+    TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier {
+            uri: item.uri.clone(),
+        },
+        position: item.selection_range.start,
     }
 }

@@ -19,11 +19,9 @@ extern crate alloc;
 
 pub mod index;
 mod rules;
-mod scope;
 
 pub use index::SymbolIndex;
-pub use rules::analyze;
-pub use scope::SymbolTable;
+pub use rules::{analyze, analyze_parsed};
 pub use wren_syntax::ast::Severity;
 
 use alloc::string::String;

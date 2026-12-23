@@ -17,10 +17,8 @@ use crate::symbols::span_to_range;
 /// - Method implementations in other classes (when cursor is on a method)
 pub fn goto_implementation(
     documents: &DocumentStore,
-    current_uri: &str,
     current_index: &SymbolIndex,
     offset: usize,
-    source: &str,
 ) -> Option<Vec<Location>> {
     // Is cursor on a definition?
     if let Some(def) = current_index.definition_at(offset) {
@@ -38,12 +36,8 @@ pub fn goto_implementation(
             | SymKind::Getter
             | SymKind::Setter
             | SymKind::Constructor => {
-                let locations = find_method_implementations(
-                    documents,
-                    &def.name,
-                    def.container.as_deref(),
-                    current_uri,
-                );
+                let locations =
+                    find_method_implementations(documents, &def.name, def.container.as_deref());
                 if locations.is_empty() {
                     None
                 } else {
@@ -57,24 +51,21 @@ pub fn goto_implementation(
     // Is cursor on a reference?
     if let Some(sym_ref) = current_index.reference_at(offset) {
         // Check if it refers to a class
-        if let Some(def) = current_index.find_definition(&sym_ref.name) {
-            if def.kind == SymKind::Class {
+        if let Some(def) = current_index.definitions_of(sym_ref).first() {
+            if matches!(def.kind, SymKind::Class | SymKind::ImportedSymbol) {
                 let locations = find_subclasses(documents, &sym_ref.name);
                 if !locations.is_empty() {
                     return Some(locations);
                 }
             }
         }
-        // Otherwise try to find method implementations
-        let locations = find_method_implementations(documents, &sym_ref.name, None, current_uri);
+        sym_ref.member.as_ref()?;
+        let locations = find_method_implementations(documents, &sym_ref.name, None);
         if !locations.is_empty() {
             return Some(locations);
         }
     }
 
-    // Also check if cursor is on a class name at the definition line
-    // (the class keyword + name area)
-    let _ = source;
     None
 }
 
@@ -82,14 +73,7 @@ pub fn goto_implementation(
 fn find_subclasses(documents: &DocumentStore, class_name: &str) -> Vec<Location> {
     let mut locations = Vec::new();
 
-    for entry in documents.iter() {
-        let uri_str = entry.key();
-        let doc = entry.value();
-        let uri = match Url::parse(uri_str) {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-
+    for (uri, doc) in documents.all() {
         for sub in doc.index.subclasses(class_name) {
             locations.push(Location {
                 uri: uri.clone(),
@@ -107,18 +91,10 @@ fn find_method_implementations(
     documents: &DocumentStore,
     method_name: &str,
     exclude_container: Option<&str>,
-    _current_uri: &str,
 ) -> Vec<Location> {
     let mut locations = Vec::new();
 
-    for entry in documents.iter() {
-        let uri_str = entry.key();
-        let doc = entry.value();
-        let uri = match Url::parse(uri_str) {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-
+    for (uri, doc) in documents.all() {
         for def in &doc.index.definitions {
             if def.name == method_name
                 && matches!(

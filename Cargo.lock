@@ -1792,6 +1792,7 @@ dependencies = [
  "dashmap 6.1.0",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower-lsp",
  "wren-analyzer",

@@ -146,12 +146,6 @@ impl SyntaxVisitor for ContextChecker {
                         "'this' cannot be used outside of a method",
                         expr.span,
                     );
-                } else if self.in_static_method {
-                    self.report(
-                        Severity::Error,
-                        "'this' cannot be used in a static method",
-                        expr.span,
-                    );
                 }
             }
             ExprKind::Super(super_expr) => {
