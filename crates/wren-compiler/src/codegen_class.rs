@@ -46,12 +46,14 @@ impl Compiler<'_> {
             self.load_core_variable("Object");
         }
 
+        let header_span = class.superclass.as_ref().map_or(span, |it| it.span);
+
         // Placeholder Class instruction (field count patched later)
         let class_instruction_index = self.code.len();
         if class.is_foreign {
-            self.emit_at(Instruction::ForeignClass, span);
+            self.emit_at(Instruction::ForeignClass, header_span);
         } else {
-            self.emit_at(Instruction::Class(0), span);
+            self.emit_at(Instruction::Class(0), header_span);
         }
 
         // Define class variable
@@ -62,8 +64,8 @@ impl Compiler<'_> {
         } else {
             let index = self.define_module_variable(&class.name, span);
             if let Some(index) = index {
-                self.emit_at(Instruction::StoreModuleVar(index), span);
-                self.emit_at(Instruction::Pop, span);
+                self.emit_at(Instruction::StoreModuleVar(index), header_span);
+                self.emit_at(Instruction::Pop, header_span);
             }
             ClassVariable::Module(index.unwrap_or(0))
         };
@@ -116,6 +118,8 @@ impl Compiler<'_> {
         }
 
         // End static fields scope
+        let span = class.span;
+        self.current_span = span;
         self.end_scope();
 
         // Emit ClassAttributes if any

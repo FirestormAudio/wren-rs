@@ -47,6 +47,9 @@ Compiler and tools:
 
 ### Fixed
 
+- Stack traces give the same line as upstream for calls that span several lines
+- More than 65536 variables in a module are a compile error. They used to be mixed up
+- Compiling took time quadratic in the number of variables, methods and calls
 - Crashes and memory corruption:
   - foreign methods that got arguments of an unexpected type, or an object of another class
   - closures nested seven or more levels deep

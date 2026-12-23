@@ -51,14 +51,14 @@ impl Compiler<'_> {
                 self.compile_expr_ast(right);
                 self.emit_call_ast(1, binary_op_method(*op), false, span);
             }
-            ExprKind::LogicalAnd { right, .. } | ExprKind::LogicalOr { right, .. } => {
+            ExprKind::LogicalAnd { left, right } | ExprKind::LogicalOr { left, right } => {
                 let is_and = matches!(expr.kind, ExprKind::LogicalAnd { .. });
                 let jump = if is_and {
                     Instruction::And(0)
                 } else {
                     Instruction::Or(0)
                 };
-                jumps.push(self.emit_jump(jump, span));
+                jumps.push(self.emit_jump(jump, left.span));
                 self.compile_expr_ast(right);
                 let continues = match next.map(|next| &next.kind) {
                     Some(ExprKind::LogicalAnd { .. }) => is_and,
@@ -76,19 +76,18 @@ impl Compiler<'_> {
                 self.emit_call_ast(1, "is", false, span);
             }
             ExprKind::Conditional {
+                condition,
                 then_expr,
                 else_expr,
-                ..
             } => {
-                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
+                let if_jump = self.emit_jump(Instruction::JumpIf(0), condition.span);
                 self.compile_expr_ast(then_expr);
-                let else_jump = self.emit_jump(Instruction::Jump(0), span);
+                let else_jump = self.emit_jump(Instruction::Jump(0), then_expr.span);
                 self.patch_jump(if_jump, then_expr.span);
                 self.compile_expr_ast(else_expr);
                 self.patch_jump(else_jump, else_expr.span);
             }
             ExprKind::DotCall {
-                receiver,
                 method,
                 args,
                 block_arg,
@@ -96,11 +95,11 @@ impl Compiler<'_> {
             } => {
                 let is_getter = args.is_none() && block_arg.is_none();
                 let arg_count = self.compile_arguments_ast(args, block_arg);
-                self.emit_call_ast(arg_count, method, is_getter, receiver.span);
+                self.emit_call_ast(arg_count, method, is_getter, span);
             }
-            ExprKind::Subscript { args, .. } => self.compile_subscript_ast(args),
+            ExprKind::Subscript { args, .. } => self.compile_subscript_ast(args, span),
             ExprKind::SubscriptAssign { args, value, .. } => {
-                self.compile_subscript_assign_ast(args, value);
+                self.compile_subscript_assign_ast(args, value, span);
             }
             ExprKind::SetterCall { name, value, .. } => {
                 self.compile_expr_ast(value);
@@ -112,6 +111,7 @@ impl Compiler<'_> {
                     self.compile_expr_ast(arg);
                 }
                 let sig = build_call_signature(args.len());
+                self.current_span = span;
                 self.call_method(args.len(), &sig);
             }
             _ => unreachable!("no left operand"),
@@ -191,9 +191,9 @@ impl Compiler<'_> {
             }
             ExprKind::ImplicitThisCall {
                 method,
+                method_span,
                 args,
                 block_arg,
-                ..
             } => {
                 // The parser produces ImplicitThisCall inside classes for lowercase
                 // names, but the name might actually be a local/upvalue.
@@ -213,11 +213,15 @@ impl Compiler<'_> {
                 }
                 // Load this
                 let variable = self.resolve_nonmodule("this");
-                self.emit_variable_load(variable, span);
+                self.emit_variable_load(variable, *method_span);
                 let arg_count = self.compile_arguments_ast(args, block_arg);
                 self.emit_call_ast(arg_count, method, is_getter, span);
             }
-            ExprKind::ImplicitThisSetter { name, value, .. } => {
+            ExprKind::ImplicitThisSetter {
+                name,
+                name_span,
+                value,
+            } => {
                 // The parser produces ImplicitThisSetter for `name = value` inside
                 // classes, but `name` might be a local/upvalue. Check first.
                 let resolved = self.resolve_nonmodule(name);
@@ -234,7 +238,7 @@ impl Compiler<'_> {
                     Variable::Module => {
                         // True implicit this setter: this.name = value
                         let this_var = self.resolve_nonmodule("this");
-                        self.emit_variable_load(this_var, span);
+                        self.emit_variable_load(this_var, *name_span);
                         self.compile_expr_ast(value);
                         let setter_name = format!("{name}=");
                         self.emit_call_ast(1, &setter_name, false, span);
@@ -498,7 +502,7 @@ impl Compiler<'_> {
     }
 
     #[inline(never)]
-    fn compile_subscript_ast(&mut self, args: &[Expr]) {
+    fn compile_subscript_ast(&mut self, args: &[Expr], span: Span) {
         for arg in args {
             self.compile_expr_ast(arg);
         }
@@ -511,11 +515,12 @@ impl Compiler<'_> {
             sig.push('_');
         }
         sig.push(']');
+        self.current_span = span;
         self.call_method(args.len(), &sig);
     }
 
     #[inline(never)]
-    fn compile_subscript_assign_ast(&mut self, args: &[Expr], value: &Expr) {
+    fn compile_subscript_assign_ast(&mut self, args: &[Expr], value: &Expr, span: Span) {
         for arg in args {
             self.compile_expr_ast(arg);
         }
@@ -529,6 +534,7 @@ impl Compiler<'_> {
             sig.push('_');
         }
         sig.push_str("]=(_)");
+        self.current_span = span;
         self.call_method(args.len() + 1, &sig);
     }
 
@@ -558,6 +564,8 @@ impl Compiler<'_> {
     #[inline(never)]
     fn compile_interpolation_ast(&mut self, parts: &[InterpolationPart], span: Span) {
         // List.new()
+        let mut last = Span::point(span.start);
+        self.current_span = last;
         self.load_core_variable("List");
         self.call_method(0, "new()");
 
@@ -566,38 +574,45 @@ impl Compiler<'_> {
                 InterpolationPart::String(bytes) => {
                     let string_value = self.vm.new_string_from_bytes(bytes.clone());
                     let idx = self.make_constant(string_value);
-                    self.emit_at(Instruction::Constant(idx), span);
+                    self.emit_at(Instruction::Constant(idx), last);
                     self.call_method(1, "addCore_(_)");
                 }
                 InterpolationPart::Expr(expr) => {
                     self.compile_expr_ast(expr);
+                    last = expr.span;
+                    self.current_span = last;
                     self.call_method(1, "addCore_(_)");
                 }
             }
         }
 
+        self.current_span = span;
         self.call_method(0, "join()");
     }
 
     // ─── List / Map literals ──────────────────────────────────────────
 
     #[inline(never)]
-    fn compile_list_ast(&mut self, elements: &[Expr], _span: Span) {
+    fn compile_list_ast(&mut self, elements: &[Expr], span: Span) {
+        self.current_span = Span::point(span.start);
         self.load_core_variable("List");
         self.call_method(0, "new()");
         for elem in elements {
             self.compile_expr_ast(elem);
+            self.current_span = elem.span;
             self.call_method(1, "addCore_(_)");
         }
     }
 
     #[inline(never)]
-    fn compile_map_ast(&mut self, entries: &[MapEntry], _span: Span) {
+    fn compile_map_ast(&mut self, entries: &[MapEntry], span: Span) {
+        self.current_span = Span::point(span.start);
         self.load_core_variable("Map");
         self.call_method(0, "new()");
         for entry in entries {
             self.compile_expr_ast(&entry.key);
             self.compile_expr_ast(&entry.value);
+            self.current_span = entry.value.span;
             self.call_method(2, "addCore_(_,_)");
         }
     }
@@ -613,7 +628,7 @@ impl Compiler<'_> {
 
         // Load 'this'
         let variable = self.resolve_nonmodule("this");
-        self.emit_variable_load(variable, span);
+        self.emit_variable_load(variable, Span::point(span.start));
 
         for child in call.children() {
             self.compile_expr_ast(child);

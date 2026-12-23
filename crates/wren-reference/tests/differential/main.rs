@@ -21,9 +21,8 @@ struct Outcome {
     /// Printed text, followed by the message of an uncaught runtime error.
     output: String,
     compiles: bool,
-    /// The function of each call that led to a runtime error. The lines are left
-    /// out, because our compiler chooses another one for a call with several.
-    trace: Vec<String>,
+    /// The line and function of each call that led to a runtime error.
+    trace: Vec<(u32, String)>,
 }
 
 impl Outcome {
@@ -64,10 +63,11 @@ fn upstream(source: &str) -> Option<Outcome> {
     // The error itself comes before the calls, and has no module.
     let errors = String::from_utf8_lossy(&result.stderr);
     let calls = errors.lines().filter_map(|line| {
-        let (_, function) = line.strip_prefix("[main line ")?.split_once("] ")?;
+        let (line, function) = line.strip_prefix("[main line ")?.split_once("] ")?;
         // Our compiler names all of these the same.
         let is_block = function.ends_with(" block argument");
-        Some(if is_block { "<block>" } else { function }.to_string())
+        let function = if is_block { "<block>" } else { function };
+        Some((line.parse().unwrap(), function.to_string()))
     });
     Some(Outcome {
         output,
@@ -88,7 +88,7 @@ fn wren_core(source: &str) -> Outcome {
         Err(WrenError::Runtime(error)) => {
             writeln!(output, "runtime error: {}", error.message).unwrap();
             let calls = error.trace.iter();
-            trace.extend(calls.map(|call| call.function.clone()));
+            trace.extend(calls.map(|call| (call.line, call.function.clone())));
         }
         Err(_) => return Outcome::compile_error(),
     }
@@ -132,7 +132,7 @@ fn run_wren_vm(source: &str) -> Outcome {
         Err(wren_vm::Error::Runtime(error)) => {
             writeln!(output, "runtime error: {}", error.message).unwrap();
             let calls = error.trace.iter();
-            trace.extend(calls.map(|call| call.function.clone()));
+            trace.extend(calls.map(|call| (call.line, call.function.clone())));
         }
         Err(wren_vm::Error::Compile(_)) => return Outcome::compile_error(),
     }
@@ -148,7 +148,18 @@ type Run = fn(&str) -> Outcome;
 
 /// Describes the difference between upstream and `run`, if there is one.
 fn compare(run: Run, source: &str) -> Option<String> {
-    let expected = upstream(source)?;
+    // Upstream counts a line too many after a hexadecimal number at the end of one.
+    let source = &source.replace("0x7f\n", "0x7f \n");
+    let mut expected = upstream(source)?;
+    // Upstream has no name for the method that creates an object and calls the
+    // constructor.
+    let mut constructor = String::new();
+    for (_, function) in &mut expected.trace {
+        if function.is_empty() {
+            function.clone_from(&constructor);
+        }
+        constructor = function.trim_start_matches("init ").to_string();
+    }
     let actual = run(source);
     if expected == actual {
         return None;
@@ -313,6 +324,33 @@ impl Generator {
         }
     }
 
+    /// Spreads expressions over several lines, which decides the lines of errors.
+    fn break_lines(&mut self, source: &str) -> String {
+        let mut result = String::new();
+        for word in source.split_inclusive(' ') {
+            result.push_str(word);
+            let can_break = matches!(
+                word,
+                "+ " | "- "
+                    | "* "
+                    | "/ "
+                    | "% "
+                    | "< "
+                    | "== "
+                    | "&& "
+                    | "|| "
+                    | "is "
+                    | "? "
+                    | ".. "
+            ) || word.ends_with(", ");
+            // Classes can't break after `is`.
+            if can_break && !source.contains("class") && self.below(3) == 0 {
+                result.push('\n');
+            }
+        }
+        result
+    }
+
     fn program(&mut self) -> String {
         let mut program = String::from(
             "
@@ -338,6 +376,7 @@ var c = [1, 2, 3]
         for _ in 0..40 {
             // An error only ends its own part.
             let block = self.block(2);
+            let block = self.break_lines(&block);
             writeln!(program, "System.print(Fiber.new {block}.try())").unwrap();
         }
         program
@@ -369,7 +408,9 @@ fn compare_simple_programs(run: Run, prepare: fn(String) -> String) {
         if start.elapsed() > Duration::from_secs(seconds) || differences.len() == 5 {
             break;
         }
+        let mut lines = Generator { state: seed };
         let parts = Programs::new(seed).program().into_iter();
+        let parts = parts.map(|part| lines.break_lines(&part));
         let difference = compare_parts(run, parts.map(prepare).collect());
         differences.extend(difference.map(|difference| format!("seed {seed}\n{difference}")));
         compared += 1;
@@ -395,7 +436,16 @@ fn simple_random_programs_behave_the_same_in_wren_vm() {
 
 /// Whether wren-vm has everything that a script uses.
 fn is_simple(source: &str) -> bool {
-    let missing = ["Fiber.new", "{1:", "{}[", "attributes", "import", "Map)"];
+    let missing = [
+        "Fiber.new",
+        "{1:",
+        "{\n1:",
+        "foreign",
+        "{}[",
+        "attributes",
+        "import",
+        "Map)",
+    ];
     !missing.iter().any(|feature| source.contains(feature))
 }
 
@@ -499,6 +549,44 @@ fn edge_cases_behave_the_same_in_wren_vm() {
 }
 
 const EDGE_CASES: &[&str] = &[
+        // Which line of these fails?
+        "null.foo(\n1,\n2\n)",
+        "null\n.foo",
+        "var a = null\na\n.foo\n.bar",
+        "var a = \"a\"\na\n.trim()\n.foo {|x|\nx\n}\n.bar",
+        "var a = [1]\na[\n\"b\"\n]\n.c",
+        "var a = [1]\na[\n\"b\"\n] = \n2",
+        "var a = [1]\na\n.b\n= 2",
+        "var a = 1\na.b =\n\n2",
+        "var a = 1 +\n\n2 +\nnull +\n3",
+        "-\"\"\"\na\nb\"\"\"",
+        "var a = \"\"\"\na\nb\"\"\" + 1 +\n2",
+        "System.print(\"a\nb%(\n1.foo\n)\nc\")",
+        "class A {\ntoString { 1 }\nconstruct new() {}\n}\nSystem.print(\"a\nb%(\nA.new()\n)\nc\")",
+        "for (a in\n1 +\n2) {\n1\n}",
+        "for (a in 1..\n2) {\n1\n}\nfoo.bar\nvar foo",
+        "if (1.foo ||\n2) {\n}",
+        "while (1 &&\n2.foo) {\n}",
+        "class A is Object {\nconstruct new() {\nfoo(\n1\n)\n}\n}\nA\n.new(\n)",
+        "class A is Num {\n}",
+        "var N = Num\nclass A is\nN {\n}",
+        "class A {\nfoo {\nsuper.bar(\n1,\n2\n)\n}\nconstruct new() {}\n}\nA.new().foo",
+        "class A {\nfoo {\nbar =\n1\n}\nconstruct new() {}\n}\nA.new().foo",
+        "class A {\nstatic foo {\nreturn bar {\n1\n}\n}\n}\nA.foo",
+        "class A {\nforeign foo(\na,\nb)\n}",
+        "foreign class A {\n}",
+        "import \"nope\" for\nA,\nB",
+        "import \"random\" for Random,\nNope,\nOther",
+        "import \"random\" for Random as\nA, Nope as\nB,\nOther",
+        "var a = true ?\n1.foo :\n2",
+        "var a = false ?\n1 :\n2.foo +\n1",
+        "var a = [\n1,\n2.foo,\n3]",
+        "var a = {\n1: 2,\n[\n]:\n3,\n4: 5}",
+        "var a = {1:\n2.foo\n}",
+        "Fn.new {\n1.foo\n}.call(\n)",
+        "Fn.new {|a,\nb|\na +\nb }.call(\nnull,\n1\n)",
+        "Fiber.new {\nFiber.abort(\n1\n)\n}\n.call(\n)",
+        "System.print(\"%(1 +\n2\n)\")",
         "",
         "\u{feff}System.print(1)",
         "System.print(1) // no newline",

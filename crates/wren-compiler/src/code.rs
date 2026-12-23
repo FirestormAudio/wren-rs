@@ -44,6 +44,13 @@ enum ConstantKey {
     String(u32),
 }
 
+fn last_character(span: Span) -> Span {
+    if span.is_empty() {
+        return span;
+    }
+    Span::new(span.end - 1, span.end)
+}
+
 /// Collects the instructions and constants of a function.
 ///
 /// It also tracks two things the VM needs to be right. The size of the encoded
@@ -99,7 +106,8 @@ impl Code {
     /// the locals still on the stack.
     pub(crate) fn push_untracked(&mut self, instruction: Instruction, span: Span) {
         self.instructions.push(instruction);
-        self.spans.push(span);
+        // Upstream associates code with the token that was read last.
+        self.spans.push(last_character(span));
         self.size += instruction.size();
     }
 

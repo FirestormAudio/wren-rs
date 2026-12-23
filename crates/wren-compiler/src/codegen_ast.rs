@@ -96,8 +96,8 @@ impl Compiler<'_> {
         if self.scope_depth < 0 {
             // Module-level
             if let Some(index) = self.define_module_variable(&var.name, span) {
-                self.emit_at(Instruction::StoreModuleVar(index), span);
-                self.emit_at(Instruction::Pop, span);
+                self.emit_at(Instruction::StoreModuleVar(index), var.span);
+                self.emit_at(Instruction::Pop, var.span);
             }
         } else {
             // Local
@@ -122,14 +122,14 @@ impl Compiler<'_> {
 
             let source_value = self.vm.new_string(&var.name);
             let source_const = self.make_constant(source_value);
-            self.emit_at(Instruction::ImportVariable(source_const), var_span);
+            self.emit_at(Instruction::ImportVariable(source_const), var.span);
 
             let dest_name = var.alias.as_deref().unwrap_or(&var.name);
 
             if self.scope_depth < 0 {
                 if let Some(index) = self.define_module_variable(dest_name, var_span) {
-                    self.emit_at(Instruction::StoreModuleVar(index), var_span);
-                    self.emit_at(Instruction::Pop, var_span);
+                    self.emit_at(Instruction::StoreModuleVar(index), var.span);
+                    self.emit_at(Instruction::Pop, var.span);
                 }
             } else {
                 self.add_local(dest_name.to_string());
@@ -155,6 +155,7 @@ impl Compiler<'_> {
                 self.test_exit_loop();
 
                 self.compile_stmt_ast(body);
+                self.current_span = body.span;
                 self.end_loop(body.span);
             }
             StmtKind::For {
@@ -213,6 +214,7 @@ impl Compiler<'_> {
                 for def in definitions {
                     self.compile_definition_ast(def);
                 }
+                self.current_span = span;
                 self.end_scope();
             }
             StmtKind::VarDecl(var) => {
@@ -232,10 +234,10 @@ impl Compiler<'_> {
         } = &stmt.kind
         {
             self.compile_expr_ast(condition);
-            let else_jump = self.emit_jump(Instruction::JumpIf(0), stmt.span);
+            let else_jump = self.emit_jump(Instruction::JumpIf(0), condition.span);
             self.compile_stmt_ast(then_branch);
             if else_branch.is_some() {
-                end_jumps.push(self.emit_jump(Instruction::Jump(0), stmt.span));
+                end_jumps.push(self.emit_jump(Instruction::Jump(0), then_branch.span));
             }
             self.patch_jump(else_jump, then_branch.span);
 
@@ -288,6 +290,7 @@ impl Compiler<'_> {
         // body
         self.compile_stmt_ast(body);
 
+        self.current_span = body.span;
         self.end_scope();
         self.end_loop(body.span);
         self.end_scope();
