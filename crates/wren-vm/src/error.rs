@@ -6,14 +6,36 @@ use core::fmt;
 
 use wren_compiler::CompileError;
 
-/// Why a script failed.
+/// Why a script or a call failed.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Error {
     /// The source code does not compile. Nothing was executed.
     Compile(CompileError),
     /// The script failed while running.
     Runtime(RuntimeError),
+    /// A function that Rust called suspended its fiber instead of returning.
+    Yielded,
+    /// Rust code failed, or was not used as it has to be.
+    Foreign(String),
 }
+
+/// An error with this message.
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self::Foreign(message)
+    }
+}
+
+/// An error with this message.
+impl From<&str> for Error {
+    fn from(message: &str) -> Self {
+        Self::Foreign(message.into())
+    }
+}
+
+/// `Ok`, or an [`Error`].
+pub type WrenResult<T> = Result<T, Error>;
 
 /// An error that the script did not catch.
 #[derive(Debug, Clone, Default)]
@@ -40,6 +62,8 @@ impl fmt::Display for Error {
         match self {
             Self::Compile(error) => error.fmt(f),
             Self::Runtime(error) => error.fmt(f),
+            Self::Yielded => f.write_str("The function yielded instead of returning."),
+            Self::Foreign(message) => f.write_str(message),
         }
     }
 }

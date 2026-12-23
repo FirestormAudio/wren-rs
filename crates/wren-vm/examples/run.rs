@@ -47,14 +47,14 @@ fn main() -> ExitCode {
     let mut vm = Vm::new(Config {
         // A closed pipe is not the script's problem.
         write: Box::new(move |text| drop(written.borrow_mut().write_all(text))),
-        resolve_module: Box::new(move |importer, name| {
+        resolve_module: Some(Box::new(move |importer, name| {
             Some(modules::resolve_import(&program, importer, name))
-        }),
-        load_module: Box::new(|name| {
+        })),
+        load_module: Some(Box::new(|name| {
             // Files don't replace the modules of the VM.
             let is_file = !modules::BUILT_IN.contains(&name);
             is_file.then(|| read(&modules::module_file(name)).ok())?
-        }),
+        })),
         compile_error: Box::new(|error| eprintln!("{error}")),
         clock,
         time_collections: show_stats,
@@ -79,7 +79,7 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::from(match error {
                 Error::Compile(_) => 65,
-                Error::Runtime(_) => 70,
+                _ => 70,
             })
         }
     }

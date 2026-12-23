@@ -9,6 +9,7 @@
 //! then in a place the interpreter knows. Allocating never collects.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::Cell;
@@ -16,8 +17,9 @@ use core::ffi::c_char;
 use core::marker::PhantomData;
 
 use crate::fibers::{Fiber, State, Switch};
+use crate::host::MethodFn;
 use crate::value::{Id, Kind, Value};
-use crate::vm::{ForeignMethod, FunctionId, Primitive, Stats};
+use crate::vm::{FunctionId, Primitive, Stats};
 
 /// Marker type for instances, which are stored as plain words.
 pub(crate) enum Instance {}
@@ -46,7 +48,7 @@ impl Str {
 
 /// FNV-1a like upstream, because scripts can see the order of maps, which depends
 /// on it. Upstream treats bytes as `char`, whose sign depends on the platform.
-fn hash_bytes(bytes: &[u8]) -> u32 {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2_166_136_261, |hash, &byte| {
         (hash ^ byte as c_char as u32).wrapping_mul(16_777_619)
     })
@@ -118,22 +120,18 @@ pub(crate) enum Method {
     GetField(u8),
     /// A method that only sets this field to its argument, and returns that.
     SetField(u8),
+    /// A foreign method that can't call Wren. The others are blocks.
+    Foreign(MethodFn),
 }
 
 /// An object of a foreign class.
+#[derive(Default)]
 pub(crate) struct Foreign {
-    /// Only `None` in free slots.
+    /// Only `None` in free slots, like the data.
     pub(crate) class: Option<Id<Class>>,
-    pub(crate) data: Box<dyn Any>,
-}
-
-impl Default for Foreign {
-    fn default() -> Self {
-        Self {
-            class: None,
-            data: Box::new(()),
-        }
-    }
+    /// A `RefCell` with the Rust object. Methods that use it while Wren code runs
+    /// share it.
+    pub(crate) data: Option<Rc<dyn Any>>,
 }
 
 pub(crate) struct Class {
@@ -147,8 +145,9 @@ pub(crate) struct Class {
     /// Indexed by symbol. Includes the inherited ones.
     pub(crate) methods: Vec<Method>,
     pub(crate) attributes: Value,
-    /// For a foreign class, what creates its objects.
-    pub(crate) allocate: Option<ForeignMethod>,
+    /// For a foreign class, what creates its objects, as an index in
+    /// [`Program::foreign_methods`](crate::loader::Program::foreign_methods).
+    pub(crate) allocate: Option<u32>,
 }
 
 impl Default for Class {
@@ -196,7 +195,9 @@ impl Extra for Closure {
 impl Extra for Upvalue {}
 impl Extra for Foreign {
     fn extra(&self) -> usize {
-        size_of_val(&*self.data)
+        // With the reference counts.
+        let data = self.data.as_deref();
+        data.map_or(0, |data| size_of_val(data) + 2 * size_of::<usize>())
     }
 }
 impl Extra for Class {
@@ -652,7 +653,7 @@ pub(crate) struct Heap {
 
 /// Accessors for the objects of a type.
 macro_rules! objects {
-    ($($arena:ident: $type:ident, $new:ident, $get:ident, $get_mut:ident;)*) => {
+    ($($arena:ident: $type:ident, $new:ident, $get:ident $(, $get_mut:ident)?;)*) => {
         $(
             #[inline]
             pub(crate) fn $new(&mut self, object: $type) -> Id<$type> {
@@ -665,12 +666,12 @@ macro_rules! objects {
                 self.$arena.get(id)
             }
 
-            /// Changing how much memory the object uses must be reported to
+            $(/// Changing how much memory the object uses must be reported to
             /// [`Heap::resized`].
             #[inline(always)]
             pub(crate) fn $get_mut(&mut self, id: Id<$type>) -> &mut $type {
                 self.$arena.get_mut(id)
-            }
+            })?
         )*
     };
 }
@@ -701,15 +702,15 @@ impl Heap {
     }
 
     objects! {
-        strings: Str, new_str, str, str_mut;
+        strings: Str, new_str, str;
         lists: List, new_list, list, list_mut;
         maps: Map, new_map, map, map_mut;
-        ranges: Range, new_range, range, range_mut;
+        ranges: Range, new_range, range;
         closures: Closure, new_closure, closure, closure_mut;
         upvalues: Upvalue, new_upvalue, upvalue, upvalue_mut;
         classes: Class, new_class, class, class_mut;
         fibers: Fiber, new_fiber, fiber, fiber_mut;
-        foreigns: Foreign, new_foreign, foreign, foreign_mut;
+        foreigns: Foreign, new_foreign, foreign;
     }
 
     /// A string value with these bytes, which don't have to be valid UTF-8.
@@ -913,7 +914,9 @@ impl Heap {
             let mut fiber = core::mem::take(self.fiber_mut(id));
             match fiber.state {
                 State::New(closure) => self.mark(closure.into()),
-                State::Suspended(frame) => self.mark(frame.closure.into()),
+                State::Suspended(frame) | State::Waiting(frame) => {
+                    self.mark(frame.closure.into());
+                }
                 State::Running | State::Finished => (),
             }
             for frame in &fiber.frames {
@@ -992,8 +995,6 @@ mod tests {
 
     #[test]
     fn foreign_objects_are_dropped_and_keep_their_class() {
-        use alloc::rc::Rc;
-
         let mut heap = heap();
         let size = heap.size();
         let name = heap.string(b"Foreign");
@@ -1005,7 +1006,7 @@ mod tests {
         let [kept, _] = [(); 2].map(|()| {
             heap.new_foreign(Foreign {
                 class: Some(class),
-                data: Box::new((data.clone(), [0u8; 1000])),
+                data: Some(Rc::new((data.clone(), [0u8; 1000]))),
             })
         });
         assert!(heap.size() > size + 2000);

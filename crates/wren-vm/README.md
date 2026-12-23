@@ -3,4 +3,81 @@
 A VM for Wren in Rust, without unsafe code, that also works without the standard
 library (`no_std` with `alloc`).
 
-It is an experiment. The C VM in `wren-core` is complete, faster, and the default.
+It is an experiment. The C VM in `wren-core` is faster, and the default.
+
+```rust
+use wren_vm::prelude::*;
+
+#[derive(WrenForeign)]
+struct Counter {
+    value: f64,
+}
+
+#[wren_methods]
+impl Counter {
+    #[wren(constructor)]
+    fn new(value: f64) -> Self {
+        Self { value }
+    }
+
+    #[wren(getter)]
+    fn value(&self) -> f64 {
+        self.value
+    }
+
+    #[wren]
+    fn add(&mut self, amount: f64) {
+        self.value += amount;
+    }
+
+    // With `&mut Vm`, a method can call Wren.
+    #[wren]
+    fn times(&self, vm: &mut Vm, body: Function) -> Result<(), Error> {
+        for i in 0..self.value as u32 {
+            vm.call(&body, (i,))?;
+        }
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), Error> {
+    let bindings = Bindings::new().add::<Counter>();
+    let mut vm = Vm::new(Config { bindings, ..Config::default() });
+    vm.interpret("main", &Counter::to_wren())?;
+    vm.interpret(
+        "main",
+        "var counter = Counter.new(2)
+         counter.add(1)
+         var seen = []
+         counter.times {|i| seen.add(i) }
+         var area = Fn.new {|width, height| width * height }",
+    )?;
+
+    // Rust can read variables, and call functions and methods.
+    let seen: Vec<u32> = vm.variable("main", "seen")?.to()?;
+    assert_eq!(seen, [0, 1, 2]);
+    let area: Function = vm.variable("main", "area")?.to()?;
+    assert_eq!(vm.call(&area, (3, 4.5))?.to::<f64>()?, 13.5);
+
+    // Handles keep values alive.
+    let list = vm.create(["a", "b"])?;
+    vm.list_mut(&list)?.push("c")?;
+    assert_eq!(vm.invoke(&list, "join(_)", (", ",))?.to::<&str>()?, "a, b, c");
+
+    // Errors have a message and a stack trace.
+    let error = vm.interpret("main", "counter.add(\"x\")").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Argument 1 must be a number.\n[main line 1] in (script)"
+    );
+    Ok(())
+}
+```
+
+- `Config` has callbacks for output and modules, data for foreign methods, and
+  limits for memory and the depth of calls.
+- A script can't cause a panic. After a panic in a foreign method that you catch, the
+  VM can only be dropped.
+- Bindings with these macros also work with the C VM, as long as no method has a
+  `&mut Vm` parameter: `wren = { package = "wren-vm", version = "0.5" }` picks this VM.
+- Cargo features, all on by default: `macros`, and the modules `random` and `meta`.
