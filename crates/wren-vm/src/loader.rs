@@ -538,6 +538,10 @@ impl Vm {
     /// was changed. `copy` is how much memory the source itself uses, if that is for a
     /// copy that the script asked for.
     pub(crate) fn check_source(&mut self, source: &str, copy: usize) -> Result<(), Raised> {
+        // Names are stored up to seven times while they are new, and the lexer already
+        // copies them.
+        let mut size = source.len().saturating_mul(7);
+        self.heap.check(size.saturating_add(copy))?;
         // The top-level code is a function as well.
         let (mut tokens, mut errors, mut functions) = (0_usize, 0_usize, 1);
         let mut lexer = Lexer::new(source);
@@ -554,8 +558,6 @@ impl Vm {
             functions += 2 * usize::from(token == TokenType::LeftBrace);
             last = token;
         }
-        // Names are stored up to six times while they are new.
-        let mut size = source.len().saturating_mul(6);
         if u32::try_from(source.len()).is_err() {
             size = usize::MAX;
         }
