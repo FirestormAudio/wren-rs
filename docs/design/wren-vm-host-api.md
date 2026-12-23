@@ -237,8 +237,10 @@ of the macros, the bindings in three examples and `tests/macros.rs` of `crates/w
 
 - **With both VMs:** all that worked before, and `&T`, `&str`, `Vec`, `Handle` and `Function`. The tests in `crates/wren/tests/bindings` run
   with both.
-- **Only with `wren-vm`:** `&mut Vm` in foreign methods, as the C VM can't be entered again. With C it is a compile error.
-- **Only with C:** `WrenSlotApi` and `#[wren_allocate]`, `register`, `class_name` and `constructor_signature`.
+- **Only with `wren-vm`:** `&Vm` and `&mut Vm` in foreign methods, and so `vm.state()`, as the C VM can't be entered again. With C they are
+  compile errors. Also `Value::kind` and `Error::Yielded`, which is an `Error::Foreign` with C. Modules with bindings declare themselves
+  when they are imported, while the C VM needs their source.
+- **Only with C:** `IntoWren` for `Value`, `WrenSlotApi` and `#[wren_allocate]`, `register`, `class_name` and `constructor_signature`.
 - **Different:** `wren-vm` doesn't catch panics of foreign methods. They pass through to the program, which can then only drop the VM. The C
   VM aborts the fiber. The `Display` text of `Error::Foreign` is only the message. Calls are `vm.call(&function, args)`, as the VM is borrowed.
 - **Cost:** `wren-core` gets the conversions, safe handles, and the unsafe code that the macros now generate. All bindings need tests with

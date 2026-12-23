@@ -41,7 +41,7 @@ Compiler and tools:
 - The compiler is the crate `wren-compiler`, which works without `std`. `wren_core::compiler` still refers to it. `wren_core::value` and `wren_core::pools` are gone: use `wren_core::Value` and `wren_core::StringPool`
 - `wren-core` has no `libm-arch` and `force-soft-floats` features
 - `CompilationContext` has no methods for foreign methods, and none to read the pools
-- `wren_dap::server::run` and `serve_tcp` take the VM to use, and `wren` reports options that it does not know
+- `wren_dap::server::run` and `serve_tcp` take the VM to use, and `wren` reports options that it does not know and invalid ports. `wren_cli::parse_inspect` is gone
 - `SymbolIndex` has `symbol_at`, `definitions_of` and `occurrences` instead of `find_definition`, `find_definitions` and `find_references`. `SymbolTable` is gone
 
 ### Added
@@ -54,7 +54,8 @@ Compiler and tools:
 - `Handle` and `Function` release themselves, and are errors with another VM. `Function::call`, `Handle::invoke`, `CWrenVm::variable` and `CWrenVm::create` use Wren code from safe Rust
 - Rename, references, definitions and the call hierarchy work across files in the language server, for all files in the workspace
 - Any number of foreign methods and finalizers. There was a limit of 256 and 64 per thread
-- `wren --vm rust` and `wren-dap --vm rust` run and debug scripts with the experimental VM in Rust, the crate `wren-vm`. The C VM is the default
+- `wren-vm`, an experimental VM in Rust without unsafe code. It has its own embedding API, in which foreign methods can call Wren, and shares the macros with `wren`. It can limit the memory and run time of scripts, and works without `std`. The C VM is the default
+- `wren --vm rust` and `wren-dap --vm rust` run and debug scripts with that VM
 - `wren --help`
 - The debugger shows the variables of outer functions that a closure uses, and `this` in closures
 - `wren-reference`, which runs programs with this and with upstream's compiler and compares the results
