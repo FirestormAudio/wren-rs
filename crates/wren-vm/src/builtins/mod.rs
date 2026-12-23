@@ -3,6 +3,7 @@
 pub(crate) mod fiber;
 pub(crate) mod function;
 pub(crate) mod list;
+pub(crate) mod map;
 pub(crate) mod num;
 pub(crate) mod object;
 pub(crate) mod range;
@@ -21,6 +22,7 @@ pub(crate) fn install(vm: &mut Vm) {
     fiber::install(vm);
     function::install(vm);
     list::install(vm);
+    map::install(vm);
     num::install(vm);
     range::install(vm);
     string::install(vm);

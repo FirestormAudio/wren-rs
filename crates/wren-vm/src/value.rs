@@ -3,7 +3,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::heap::{Class, Closure, Instance, List, Range, Str};
+use crate::heap::{Class, Closure, Instance, List, Map, Range, Str};
 
 /// A Wren value in 8 bytes.
 ///
@@ -174,6 +174,9 @@ impl Object for Str {
 }
 impl Object for List {
     const KIND: Kind = Kind::List;
+}
+impl Object for Map {
+    const KIND: Kind = Kind::Map;
 }
 impl Object for Range {
     const KIND: Kind = Kind::Range;

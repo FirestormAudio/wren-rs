@@ -668,3 +668,158 @@ fn garbage_is_collected() {
     vm.interpret("main", source).unwrap();
     assert_eq!(take(&output), "4\n");
 }
+
+/// Upstream prints the same.
+#[test]
+fn maps_have_the_order_of_upstream() {
+    let source = "
+        var map = {}
+        for (key in [0, -0, 1, 2.5, -1, 1e300, 1/0, 4294967296, null, true, false,
+            \"\", \"a\", \"é\", \"text\", 1..2, 1...2, 0.5..-3, Num, String, Num.type]) {
+          map[key] = map.count
+        }
+        System.print(map)
+        for (key in [0, null, \"a\", 1..2, Num]) map.remove(key)
+        for (i in 1..13) map[i] = i
+        for (i in 1..13) map.remove(i)
+        System.print(map.keys.toList)";
+    assert_eq!(
+        run(source),
+        "{infinity: 6, false: 10, é: 13, : 11, 2.5: 3, 0: 0, null: 8, true: 9, a: 12, \
+         Num metaclass: 20, 4294967296: 7, Num: 18, -0: 1, 1: 2, 1e+300: 5, 1..2: 15, \
+         1...2: 16, 0.5..-3: 17, String: 19, -1: 4, text: 14} \
+         [infinity, false, é, , text, 2.5, Num metaclass, true, 4294967296, -0, 1e+300, String, \
+         1...2, 0.5..-3, -1]"
+    );
+}
+
+/// Upstream's hash of other characters depends on whether `char` is signed.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn keys_that_are_not_ascii_have_the_order_of_upstream() {
+    let source = "
+        var map = {}
+        for (i in 1..200) map[i] = i
+        for (text in [\"é\", \"ü\", \"€\", \"日本\", \"\\xff\"]) map[text] = 0
+        var keys = map.keys.toList
+        System.print(keys.where {|key| key is String }.map {|key| key.bytes[0] }.toList)
+        System.print((1..200).where {|i| keys[i] is String }.toList)";
+    assert_eq!(
+        run(source),
+        "[226, 195, 230, 195, 255] [18, 28, 31, 80, 133]"
+    );
+}
+
+/// They are equal but have different hashes. Upstream may lose one of them when a
+/// map grows, and doesn't notice.
+#[test]
+fn ranges_from_zero_and_minus_zero_are_unreliable_keys() {
+    let source = "
+        var map = {}
+        map[0..61] = 1
+        map[-0..61] = 2
+        System.print([map.keys.count, map.count])
+        for (i in 0...20) map[i] = i
+        System.print([map.keys.count, map.count])";
+    assert_eq!(run(source), "[2, 2] [21, 22]");
+}
+
+#[test]
+fn a_map_can_change_during_iteration() {
+    let source = "
+        var map = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
+        var seen = []
+        for (entry in map) {
+          seen.add(entry.key)
+          map.remove(entry.key)
+          if (seen.count < 6) map[entry.key + 10] = 1
+        }
+        System.print(seen)
+        System.print(map)
+        for (key in map.keys) map.clear()
+        System.print(map)";
+    assert_eq!(
+        run(source),
+        "[2, 1, 3, 5, 12, 4, 15] {13: 1, 22: 1, 11: 1} {}"
+    );
+    let source = "
+        var map = {1: 1, 2: 2, 3: 3}
+        var iterator = map.iterate(null)
+        map.remove(map.keys.iteratorValue(iterator))
+        map.iteratorValue(iterator)";
+    assert_eq!(fail(source).message, "Invalid map iterator.");
+    let source = "
+        var map = {1: 1}
+        var iterator = map.iterate(null)
+        map.clear()
+        map.iteratorValue(iterator)";
+    assert_eq!(fail(source).message, "Iterator out of bounds.");
+}
+
+#[test]
+fn maps_keep_their_keys_and_values_alive() {
+    let source = "
+        var map = {}
+        for (i in 1..200) {
+          map[\"key %(i)\"] = [i]
+          map[i..i] = \"value %(i)\"
+          if (i > 20) map.remove(\"key %(i - 20)\")
+        }
+        map[\"map\"] = map
+        var sum = 0
+        for (i in 1..200) {
+          if (map.containsKey(\"key %(i)\")) sum = sum + map[\"key %(i)\"][0]
+          if (map[\"map\"][i..i] != \"value %(i)\") System.print(i)
+        }
+        System.print([map.count, sum])";
+    assert_eq!(run(source), "[221, 3810]");
+}
+
+#[test]
+fn a_map_that_does_not_fit_is_an_error() {
+    let configs = configs().map(|config| Config {
+        max_heap_size: 1 << 18,
+        ..config
+    });
+    let source = "
+        {
+          var map = {}
+          for (i in 1..100000) map[i] = i
+        }";
+    let error = fail_with(source, configs);
+    assert_eq!(error.message, "Out of memory.");
+    assert_eq!(error.trace[0].line, 4);
+}
+
+#[test]
+fn classes_have_their_runtime_attributes() {
+    let source = "
+        #!a
+        #!b = 1
+        #!c(d = \"e\", d, f = false)
+        #hidden
+        class A {
+          #!m
+          foo(x) {}
+          #!g(z = 1)
+          static bar { 1 }
+        }
+        System.print(A.attributes.type)
+        System.print(A.attributes)
+        class B {
+          #!m
+          foo {}
+        }
+        System.print(B.attributes)
+        #hidden
+        class C {}
+        System.print(C.attributes)";
+    assert_eq!(
+        run(source),
+        "ClassAttributes \
+         attributes:{c: {d: [e, null], f: [false]}, null: {b: [1], a: [null]}} \
+         methods:{foo(_): {null: {m: [null]}}, static bar: {g: {z: [1]}}} \
+         attributes:null methods:{foo: {null: {m: [null]}}} \
+         null"
+    );
+}

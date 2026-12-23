@@ -10,6 +10,8 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::ffi::c_char;
 use core::marker::PhantomData;
 
 use crate::value::{Id, Kind, Value};
@@ -21,11 +23,52 @@ pub(crate) enum Instance {}
 #[derive(Default)]
 pub(crate) struct Str {
     pub(crate) bytes: Box<[u8]>,
+    /// The hash of the bytes, or 0 if it was not needed yet.
+    hash: Cell<u32>,
+}
+
+impl Str {
+    pub(crate) fn new(bytes: Box<[u8]>) -> Self {
+        let hash = Cell::new(0);
+        Self { bytes, hash }
+    }
+
+    #[inline]
+    pub(crate) fn hash(&self) -> u32 {
+        if self.hash.get() == 0 {
+            self.hash.set(hash_bytes(&self.bytes));
+        }
+        self.hash.get()
+    }
+}
+
+/// FNV-1a like upstream, because scripts can see the order of maps, which depends
+/// on it. Upstream treats bytes as `char`, whose sign depends on the platform.
+fn hash_bytes(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(2_166_136_261, |hash, &byte| {
+        (hash ^ byte as c_char as u32).wrapping_mul(16_777_619)
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct List {
     pub(crate) items: Vec<Value>,
+}
+
+/// A hash table. See the methods of `Map` for how it is used.
+#[derive(Default)]
+pub(crate) struct Map {
+    /// Either none, or a power of two.
+    pub(crate) entries: Vec<Entry>,
+    /// How many keys there are.
+    pub(crate) count: usize,
+}
+
+/// The key is [`Value::UNDEFINED`] if there is none.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Entry {
+    pub(crate) key: Value,
+    pub(crate) value: Value,
 }
 
 #[derive(Default)]
@@ -111,6 +154,11 @@ impl Extra for Str {
 impl Extra for List {
     fn extra(&self) -> usize {
         self.items.capacity() * size_of::<Value>()
+    }
+}
+impl Extra for Map {
+    fn extra(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry>()
     }
 }
 impl Extra for Range {}
@@ -542,6 +590,7 @@ pub(crate) struct Heap {
     instances: Instances,
     strings: Arena<Str>,
     lists: Arena<List>,
+    maps: Arena<Map>,
     ranges: Arena<Range>,
     closures: Arena<Closure>,
     upvalues: Arena<Upvalue>,
@@ -593,6 +642,7 @@ impl Heap {
             instances: Instances::new(),
             strings: Arena::new(),
             lists: Arena::new(),
+            maps: Arena::new(),
             ranges: Arena::new(),
             closures: Arena::new(),
             upvalues: Arena::new(),
@@ -612,6 +662,7 @@ impl Heap {
     objects! {
         strings: Str, new_str, str, str_mut;
         lists: List, new_list, list, list_mut;
+        maps: Map, new_map, map, map_mut;
         ranges: Range, new_range, range, range_mut;
         closures: Closure, new_closure, closure, closure_mut;
         upvalues: Upvalue, new_upvalue, upvalue, upvalue_mut;
@@ -620,10 +671,7 @@ impl Heap {
 
     /// A string value with these bytes, which don't have to be valid UTF-8.
     pub(crate) fn string(&mut self, bytes: &[u8]) -> Value {
-        self.new_str(Str {
-            bytes: bytes.into(),
-        })
-        .into()
+        self.new_str(Str::new(bytes.into())).into()
     }
 
     /// The fields are `null`.
@@ -712,6 +760,7 @@ impl Heap {
         let freed = self.instances.sweep()
             + self.strings.sweep()
             + self.lists.sweep()
+            + self.maps.sweep()
             + self.ranges.sweep()
             + self.closures.sweep()
             + self.upvalues.sweep()
@@ -751,7 +800,8 @@ impl Heap {
             Kind::Class => mark!(classes),
             Kind::String => mark!(strings),
             Kind::Range => mark!(ranges),
-            Kind::Map | Kind::Fiber => false,
+            Kind::Map => mark!(maps),
+            Kind::Fiber => false,
         };
         // Strings and ranges refer to nothing.
         if new && !matches!(kind, Kind::String | Kind::Range) {
@@ -786,6 +836,13 @@ impl Heap {
                 self.mark(item);
             }
             self.list_mut(id).items = items;
+        } else if let Some(id) = value.as_object::<Map>() {
+            let entries = core::mem::take(&mut self.map_mut(id).entries);
+            for entry in &entries {
+                self.mark(entry.key);
+                self.mark(entry.value);
+            }
+            self.map_mut(id).entries = entries;
         } else if let Some(id) = value.as_object::<Closure>() {
             let upvalues = core::mem::take(&mut self.closure_mut(id).upvalues);
             for &upvalue in &upvalues {

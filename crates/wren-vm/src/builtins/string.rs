@@ -84,8 +84,7 @@ fn plus(vm: &mut Vm, this: Value, other: Value, _: Value) -> Result<Value, Raise
 }
 
 fn new_string(vm: &mut Vm, bytes: Vec<u8>) -> Value {
-    let bytes = bytes.into();
-    vm.heap.new_str(Str { bytes }).into()
+    vm.heap.new_str(Str::new(bytes.into())).into()
 }
 
 fn subscript(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Value, Raised> {
