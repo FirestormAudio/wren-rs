@@ -82,13 +82,13 @@ impl Vm {
     fn make_room_for(&mut self, source: &str) -> Result<(), Raised> {
         let running = self.running();
         let is_ready = !self.heap.should_collect() || self.collect_garbage(running, false).is_ok();
-        if is_ready && self.check_source(source).is_ok() {
+        if is_ready && self.check_source(source, 0).is_ok() {
             return Ok(());
         }
         self.error = Value::NULL;
         self.heap.take_shortage();
         self.collect_garbage(running, true)?;
-        let result = self.check_source(source);
+        let result = self.check_source(source, 0);
         if let Some(shortage) = self.heap.take_shortage() {
             self.error = self.messages.of(shortage);
         }

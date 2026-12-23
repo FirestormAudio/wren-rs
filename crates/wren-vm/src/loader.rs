@@ -198,6 +198,10 @@ impl Program {
     }
 }
 
+fn count_lines(source: &str) -> usize {
+    1 + source.bytes().filter(|&byte| byte == b'\n').count()
+}
+
 /// Indices take 32 bits.
 fn index(length: usize) -> u32 {
     u32::try_from(length).expect("too much code")
@@ -518,10 +522,11 @@ impl Vm {
     }
 
     /// Check that there is enough memory to load source code. If there is not, nothing
-    /// was changed.
-    pub(crate) fn check_source(&mut self, source: &str) -> Result<(), Raised> {
+    /// was changed. `copy` is how much memory the source itself uses, if that is for a
+    /// copy that the script asked for.
+    pub(crate) fn check_source(&mut self, source: &str, copy: usize) -> Result<(), Raised> {
         // The top-level code is a function as well.
-        let (mut tokens, mut errors, mut functions) = (0, 0, 1);
+        let (mut tokens, mut errors, mut functions) = (0_usize, 0_usize, 1);
         let mut lexer = Lexer::new(source);
         let mut last = TokenType::Line;
         loop {
@@ -536,7 +541,18 @@ impl Vm {
             functions += 2 * usize::from(token == TokenType::LeftBrace);
             last = token;
         }
-        let mut size = 4 * source.len() + tokens * TOKEN_SIZE + errors * ERROR_SIZE;
+        // Names are stored up to six times while they are new.
+        let mut size = source.len().saturating_mul(6);
+        if u32::try_from(source.len()).is_err() {
+            size = usize::MAX;
+        }
+        for (count, size_of_one) in [
+            (tokens, TOKEN_SIZE),
+            (errors, ERROR_SIZE),
+            (count_lines(source), size_of::<u32>()),
+        ] {
+            size = size.saturating_add(count.saturating_mul(size_of_one));
+        }
         self.program.free_code(&mut self.heap, &mut self.functions);
         let spare = self.functions.capacity() - self.functions.len() + self.program.num_free;
         if spare < functions {
@@ -545,8 +561,9 @@ impl Vm {
         let room = self.program.code.capacity() - self.program.code.len();
         if room < tokens && self.program.find_free(tokens).is_none() {
             let word = size_of::<Word>() + size_of::<u32>();
-            size += self.program.grown(tokens) * word;
+            size = size.saturating_add(self.program.grown(tokens).saturating_mul(word));
         }
+        self.heap.check(size.saturating_add(copy))?;
         self.heap.check_available(size)
     }
 
@@ -601,9 +618,10 @@ impl Vm {
             fields.insert(class.name, class.fields.into());
         }
 
+        let mut line_starts = Vec::with_capacity(count_lines(source));
+        line_starts.push(0);
         let newlines = source.bytes().enumerate().filter(|it| it.1 == b'\n');
-        let mut line_starts = vec![0];
-        line_starts.extend(newlines.map(|(offset, _)| offset + 1));
+        line_starts.extend(newlines.map(|(offset, _)| index(offset) + 1));
         let mut loader = Loader {
             program,
             functions,
@@ -787,7 +805,7 @@ struct Loader<'a> {
     string_values: HashMap<u32, Value>,
     pool: &'a FunctionPool,
     /// Offset of the start of each line.
-    line_starts: Vec<usize>,
+    line_starts: Vec<u32>,
     is_debugged: bool,
 }
 
@@ -827,7 +845,8 @@ impl Loader<'_> {
         if offset == usize::MAX {
             return 0;
         }
-        self.line_starts.partition_point(|&start| start <= offset) as u32
+        let is_before = |&start: &u32| start as usize <= offset;
+        self.line_starts.partition_point(is_before) as u32
     }
 }
 

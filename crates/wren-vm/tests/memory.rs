@@ -20,6 +20,8 @@ thread_local! {
     static PEAK: Cell<usize> = const { Cell::new(0) };
     /// Large allocations fail if they lead to more than this.
     static AVAILABLE: Cell<usize> = const { Cell::new(isize::MAX as usize) };
+    /// Larger allocations fail, like when memory is split into small parts.
+    static LARGEST: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// Smaller allocations always succeed.
@@ -29,7 +31,9 @@ const LARGE: usize = 2000;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let live = LIVE.get().wrapping_add(layout.size());
-        if layout.size() >= LARGE && live as isize > AVAILABLE.get() as isize {
+        let is_available =
+            live as isize <= AVAILABLE.get() as isize && layout.size() <= LARGEST.get();
+        if layout.size() >= LARGE && !is_available {
             return std::ptr::null_mut();
         }
         LIVE.set(live);
@@ -727,4 +731,91 @@ fn defining_foreign_classes_again_needs_no_memory() {
     let before = run(&mut vm, 100);
     let after = run(&mut vm, 20_000);
     assert!(after < before + 100_000, "{} more", after - before);
+}
+
+#[test]
+fn methods_are_limited_for_large_values() {
+    let setup = "
+        import \"meta\" for Meta
+        import \"random\" for Random
+        var long = Fn.new {|text, doublings|
+            for (i in 1..doublings) text = text + text
+            return text
+        }
+        var text = long.call(\"a\", 18)
+        var needle = text[0...100000]
+        var bad = long.call(\"\\xff\", 18)
+        var digits = long.call(\"1\", 18)
+        var lines = long.call(\"\n\", 17)
+        var list = List.filled(30000, 1)
+        var map = {}
+        for (i in 1..12000) map[i] = i
+    ";
+    let mut problems = Vec::new();
+    for script in [
+        "text.contains(\"b\" + needle)",
+        "text.indexOf(needle + \"b\" + needle)",
+        "text.indexOf(\"b\" + needle, 5)",
+        "text.startsWith(text)",
+        "text.replace(\"b\", text)",
+        "text.split(needle)",
+        "text.trim(\"a\")",
+        "text[-1..0]",
+        "bad[0..-1]",
+        "bad[-1..0]",
+        "(text + text) == (text + text)",
+        "map[text] = text",
+        "map.remove(text)",
+        "map.toString",
+        "Num.fromString(digits)",
+        "Num.fromString(\"0.\" + digits)",
+        "Num.fromString(\"0x\" + digits)",
+        "Num.fromString(bad)",
+        "System.write(bad)",
+        "Meta.getModuleVariables(text)",
+        "Fiber.new { Meta.getModuleVariables(bad) }.try()",
+        "Meta.eval(bad)",
+        "Meta.compile(lines)",
+        "Meta.compileExpression(lines)",
+        "Meta.compile(lines + \")\")",
+        "Meta.compile(\"/*\" + text)",
+        "Meta.compile(\"// \" + text)",
+        "Meta.compile(\"\\\"%(text)\\\"\")",
+        "Meta.compile(\"\\\"\" + text)",
+        "Meta.compile(text)",
+        "Meta.compile(digits)",
+        "Meta.compile(\"0x\" + digits)",
+        "Meta.eval(\"foo.\" + text)",
+        "Meta.eval(\"1.%(text)\")",
+        "Meta.eval(\"import \\\"%(text)\\\"\")",
+        "Meta.eval(\"class A%(text) is Num {}\")",
+        "Meta.eval(\"class B%(text) {}\")",
+        "Meta.eval(\"class C%(text) {}\nC%(text).foo\")",
+        "Fiber.new { Fiber.abort(bad) }.try()",
+        "list.join(text[0..5])",
+        "list.toString",
+        "list.sort()",
+        "list + list",
+        "list * 3",
+        "list[-1..0]",
+        "Random.new(1).sample(list, 20000)",
+        "Random.new(1).shuffle(list)",
+        "list.map {|i| i }.where {|i| true }.toList",
+        "text.bytes.toList.count",
+        "text.codePoints.toList.count",
+    ] {
+        let source = format!("{setup}\n{script}");
+        for limit in [1_100_000, 1_500_000, 2_000_000, 2_700_000, 3_600_000] {
+            let before = LIVE.get();
+            let mut vm = Vm::new(config(limit));
+            PEAK.set(before);
+            // Errors are fine.
+            let _ = vm.interpret("main", &source);
+            let peak = PEAK.get() - before;
+            if peak > limit + limit / 28 + EXCESS {
+                problems.push(format!("{script} needs {peak} with limit {limit}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

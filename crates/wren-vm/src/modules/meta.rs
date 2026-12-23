@@ -19,10 +19,7 @@ pub(super) const MODULE: BuiltIn = BuiltIn {
 /// The arguments are the source code, whether it is an expression, and whether to
 /// report errors. Returns `null` if it does not compile.
 fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
-    // The copy, and what replaces bytes that aren't valid.
-    let size = vm.bytes(args[1]).map_or(0, <[u8]>::len) * 4;
-    vm.heap.check_available(size)?;
-    let Some(source) = vm.c_string(args[1]) else {
+    let Some(source) = vm.c_string(args[1])? else {
         return vm.raise("Source code must be a string.");
     };
     // The code belongs to the module that called the method of `Meta` which
@@ -31,7 +28,7 @@ fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         return vm.raise("This has to be called from a method.");
     };
     let module = vm.module_of(caller.closure);
-    vm.check_source(&source)?;
+    vm.check_source(&source, source.capacity())?;
     // Compiling takes much longer than reading the text.
     vm.spend_work(source.len().saturating_mul(100));
     match vm.load(module, &source, args[2] == Value::TRUE) {
