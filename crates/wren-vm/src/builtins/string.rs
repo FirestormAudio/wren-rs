@@ -245,33 +245,72 @@ fn search(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// The same, but never looks at a byte of the haystack more than twice. Uses the
-/// Knuth-Morris-Pratt algorithm.
+/// The same, in time that is proportional to the length of both, and without
+/// allocating. Uses the Two-Way algorithm by Crochemore and Perrin.
 #[cold]
 fn search_repetitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    // For each part at the start of the needle, how many of its first bytes are also
-    // its last ones, except for all of them.
-    let mut borders = Vec::with_capacity(needle.len());
-    borders.push(0);
-    let mut matching = 0;
-    let extend = |borders: &[usize], mut matching: usize, byte: u8| {
-        while matching > 0 && needle[matching] != byte {
-            matching = borders[matching - 1];
-        }
-        matching + usize::from(needle[matching] == byte)
+    let (start, period) = largest_suffix(needle, |a, b| a < b);
+    let (other_start, other_period) = largest_suffix(needle, |a, b| a > b);
+    // Where the needle is split. If the part after it matches, but not the one before
+    // it, the needle can move by its period.
+    let (split, period) = if start > other_start {
+        (start, period)
+    } else {
+        (other_start, other_period)
     };
-    for &byte in &needle[1..] {
-        matching = extend(&borders, matching, byte);
-        borders.push(matching);
-    }
-    matching = 0;
-    for (index, &byte) in haystack.iter().enumerate() {
-        matching = extend(&borders, matching, byte);
-        if matching == needle.len() {
-            return Some(index + 1 - needle.len());
+    let is_periodic = needle[period..].starts_with(&needle[..split]);
+    let period = if is_periodic {
+        period
+    } else {
+        // At most the real one.
+        split.max(needle.len() - split) + 1
+    };
+    let mut start = 0;
+    // How many bytes at the start are known to match, from before the last move.
+    let mut known = 0;
+    while let Some(window) = haystack.get(start..start + needle.len()) {
+        let is_wrong = |&index: &usize| window[index] != needle[index];
+        if let Some(wrong) = (split.max(known)..needle.len()).find(is_wrong) {
+            start += wrong - split + 1;
+            known = 0;
+        } else if (known..split).any(|index| is_wrong(&index)) {
+            start += period;
+            known = if is_periodic {
+                needle.len() - period
+            } else {
+                0
+            };
+        } else {
+            return Some(start);
         }
     }
     None
+}
+
+/// Where the suffix starts that is the last one in the order of `is_less`, and its
+/// period.
+fn largest_suffix(text: &[u8], is_less: fn(u8, u8) -> bool) -> (usize, usize) {
+    let (mut start, mut other, mut same, mut period) = (0, 1, 0, 1);
+    while let Some(&byte) = text.get(other + same) {
+        let best = text[start + same];
+        if is_less(byte, best) {
+            other += same + 1;
+            same = 0;
+            period = other - start;
+        } else if byte == best {
+            same += 1;
+            if same == period {
+                other += period;
+                same = 0;
+            }
+        } else {
+            start = other;
+            other += 1;
+            same = 0;
+            period = 1;
+        }
+    }
+    (start, period)
 }
 
 fn iterate(vm: &mut Vm, this: Value, iterator: Value, _: Value) -> Result<Value, Raised> {
@@ -618,7 +657,7 @@ mod tests {
 
     #[test]
     fn search_finds_what_a_simple_search_finds() {
-        // All strings of up to 9 letters from an alphabet of 2, and needles that
+        // All strings of up to 10 letters from an alphabet of 2, and needles that
         // are longer than the largest shift.
         let strings = |max: u32| {
             (0..=max).flat_map(|len| {
@@ -631,8 +670,8 @@ mod tests {
         let simple = |haystack: &[u8], needle: &[u8]| {
             (0..=haystack.len()).find(|&start| haystack[start..].starts_with(needle))
         };
-        for haystack in strings(9) {
-            for needle in strings(4) {
+        for haystack in strings(10) {
+            for needle in strings(7) {
                 let expected = simple(&haystack, &needle);
                 assert_eq!(search(&haystack, &needle), expected);
                 if !needle.is_empty() {
