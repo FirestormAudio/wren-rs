@@ -300,13 +300,36 @@ extern "C" {
 
     pub fn shimTypedFinalizer(data: *mut c_void);
     pub fn shimSlotIsTypedClass(vm: *mut WrenVM, slot: c_int) -> bool;
-    pub fn shimSlotTypedForeign(vm: *mut WrenVM, slot: c_int) -> *mut c_void;
     pub fn shimSlotIsMapKey(vm: *mut WrenVM, slot: c_int) -> bool;
     pub fn shimCallSlots(vm: *mut WrenVM, method: *mut WrenHandle) -> c_int;
     pub fn shimHasCallingModule(vm: *mut WrenVM) -> bool;
 
+    pub fn shimSlots(vm: *mut WrenVM) -> *const u64;
+    pub fn shimSlotValue(vm: *mut WrenVM, slot: c_int) -> u64;
+    pub fn shimSetSlotValue(vm: *mut WrenVM, slot: c_int, value: u64);
+    pub fn shimValueString(value: u64, length: *mut c_int) -> *const c_char;
+    pub fn shimValueList(value: u64, elements: *mut *const u64, count: *mut c_int) -> bool;
+    pub fn shimValueMap(
+        value: u64,
+        entries: *mut *const u64,
+        capacity: *mut c_int,
+        count: *mut c_int,
+    ) -> bool;
+    pub fn shimValueIsFunction(value: u64) -> bool;
+    pub fn shimValueTypedForeign(vm: *mut WrenVM, value: u64) -> *mut c_void;
+    pub fn shimNewHandle(vm: *mut WrenVM, value: u64) -> *mut WrenHandle;
+    pub fn shimHandleValue(handle: *mut WrenHandle) -> u64;
+    pub fn shimModuleVariable(module: *mut ObjModule, index: c_int) -> u64;
+
     pub fn shimSetCallForeignFn(
-        func: Option<unsafe extern "C" fn(vm: *mut WrenVM, method: *const c_void)>,
+        func: Option<
+            unsafe extern "C" fn(
+                vm: *mut WrenVM,
+                method: *const c_void,
+                slots: *const u64,
+                count: c_int,
+            ),
+        >,
     );
 
     pub fn shimSetCompileFn(

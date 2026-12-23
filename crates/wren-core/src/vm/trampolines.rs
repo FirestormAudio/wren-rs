@@ -7,10 +7,12 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::os::raw::c_int;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::error::{WrenError, WrenResult};
-use crate::foreign::{RawVm, WrenSlotApi, WrenType};
+use crate::foreign::binding::Call;
+use crate::foreign::{Lent, RawVm, WrenSlotApi, WrenType};
 use crate::objects::ForeignMethodFn;
 
 use super::ffi;
@@ -98,29 +100,46 @@ impl BoundMethods {
 ///
 /// # Safety
 /// `method` must come from the [`BoundMethods`] of `vm`, which must be in a
-/// foreign method call.
-pub(super) unsafe extern "C" fn call_foreign(vm: *mut ffi::WrenVM, method: *const c_void) {
+/// foreign method call with the `count` slots at `slots`.
+pub(super) unsafe extern "C" fn call_foreign(
+    vm: *mut ffi::WrenVM,
+    method: *const c_void,
+    slots: *const u64,
+    count: c_int,
+) {
     let method = unsafe { &*method.cast::<BoundMethod>() };
     let slot_api = CSlotApi { vm };
     // A panic must not unwind into C, so it aborts the fiber like an error does.
     let result = catch_unwind(AssertUnwindSafe(|| match method {
+        BoundMethod::Rust(ForeignMethodFn::Typed(method)) => {
+            // SAFETY: the VM waits for this call, and there always is a receiver.
+            method.run(unsafe { Call::new(vm, slots, count as usize) })
+        }
         BoundMethod::Rust(method) => method.call(&slot_api),
         BoundMethod::BuiltIn(method) => method.call(&slot_api),
     }))
     .unwrap_or_else(|_| Err(WrenError::Foreign("foreign method panicked".to_string())));
-    if let Err(e) = result {
-        slot_api.set_slot_string(0, &e.to_string());
+    if let Err(error) = result {
+        let message = match error {
+            WrenError::Foreign(message) => message,
+            error => error.to_string(),
+        };
+        slot_api.set_slot_string(0, &message);
         slot_api.abort_fiber(0);
     }
 }
 /// The slot API handed to a foreign method for the duration of one call.
-struct CSlotApi {
-    vm: *mut ffi::WrenVM,
+pub(crate) struct CSlotApi {
+    pub(crate) vm: *mut ffi::WrenVM,
 }
 
 impl RawVm for CSlotApi {
     fn raw_vm(&self) -> *mut ffi::WrenVM {
         self.vm
+    }
+
+    fn lend(&self) -> Lent<'_> {
+        Lent::new(None)
     }
 }
 

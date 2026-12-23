@@ -4,6 +4,7 @@
 //! Use these instead of the low-level slot API for type-safe, idiomatic Rust code.
 
 use std::any::TypeId;
+use std::cell::RefCell;
 use std::ffi::{c_void, CString};
 use std::os::raw::c_int;
 
@@ -11,6 +12,16 @@ use crate::error::{WrenError, WrenResult};
 use crate::objects::{FinalizerFn, ForeignMethodFn};
 use crate::vm::ffi;
 use hashbrown::HashMap;
+
+pub(crate) mod binding;
+mod handle;
+mod output;
+mod value;
+
+pub(crate) use handle::HandleTable;
+pub use handle::{Function, Handle};
+pub use output::{Args, IntoWren, Out};
+pub use value::{FromWren, List, Map, Mismatch, Value};
 
 // ── Shared types ────────────────────────────
 
@@ -84,14 +95,42 @@ impl WrenType {
 /// This is public only so that it can be a supertrait. It is not exported,
 /// which keeps `WrenSlotApi` from being implemented outside this crate.
 pub(crate) mod sealed {
+    use std::cell::Cell;
+
     use crate::vm::ffi;
 
     pub trait RawVm {
         /// The live C VM. It is valid for as long as `self` is borrowed.
         fn raw_vm(&self) -> *mut ffi::WrenVM;
+
+        /// Keep other references to the VM from using it, because something
+        /// borrows from its slots and objects.
+        fn lend(&self) -> Lent<'_>;
+    }
+
+    /// Marks a VM as lent out until this is dropped.
+    pub struct Lent<'a> {
+        /// `None` in a foreign method, where the VM can't be reached otherwise.
+        flag: Option<&'a Cell<bool>>,
+        before: bool,
+    }
+
+    impl<'a> Lent<'a> {
+        pub fn new(flag: Option<&'a Cell<bool>>) -> Self {
+            let before = flag.is_some_and(|flag| flag.replace(true));
+            Self { flag, before }
+        }
+    }
+
+    impl Drop for Lent<'_> {
+        fn drop(&mut self) {
+            if let Some(flag) = self.flag {
+                flag.set(self.before);
+            }
+        }
     }
 }
-pub(crate) use sealed::RawVm;
+pub(crate) use sealed::{Lent, RawVm};
 
 fn foreign_error<T>(message: String) -> WrenResult<T> {
     Err(WrenError::Foreign(message))
@@ -392,6 +431,8 @@ pub trait WrenSlotApi: RawVm {
     /// Store a number (f64) in `slot`.
     fn set_slot_double(&self, slot: usize, value: f64) {
         self.ensure_slots(slot + 1);
+        // The C VM represents other values by NaNs with other bits.
+        let value = if value.is_nan() { f64::NAN } else { value };
         unsafe { ffi::wrenSetSlotDouble(self.raw_vm(), c_slot(slot), value) };
     }
 
@@ -519,7 +560,8 @@ pub trait WrenSlotApi: RawVm {
     /// first. On success the return value is left in slot 0.
     ///
     /// This only works from the host. Calling it inside a foreign method is an
-    /// error, because the interpreter is already running.
+    /// error, because the interpreter is already running. Until it returns, all
+    /// methods of other references to this VM panic.
     ///
     /// # Safety
     /// `method` must be null or a handle from this VM that has not been released.
@@ -547,6 +589,7 @@ pub trait WrenSlotApi: RawVm {
             ));
         }
         unsafe {
+            let _lent = self.lend();
             let result = ffi::wrenCall(vm, method);
             crate::vm::finish_run(vm, result)
         }
@@ -581,26 +624,10 @@ pub trait WrenSlotApi: RawVm {
     }
 }
 
-/// How `#[derive(WrenForeign)]` creates objects of a type that has no method
-/// marked `#[wren(constructor)]`.
-///
-/// `#[wren_methods]` defines inherent items with the same names for a
-/// constructor, and Rust prefers those over the ones from a trait.
-#[doc(hidden)]
-pub trait DefaultConstructor: Default {
-    const __WREN_CONSTRUCTOR: &'static str = "new()";
-
-    fn __wren_construct(_vm: &dyn WrenSlotApi) -> WrenResult<Self> {
-        Ok(Self::default())
-    }
-}
-
-impl<T: Default> DefaultConstructor for T {}
-
 // ── Typed foreign objects ──────────────────────────────────────────────
 
-/// Start of the data of every object made by [`new_foreign`]. The value follows
-/// it, at the next address that suits its alignment.
+/// Start of the data of every object made by [`new_foreign`]. A `RefCell` with
+/// the value follows it, at the next address that suits its alignment.
 #[repr(C)]
 struct ForeignHeader {
     /// Must come first: this is the C side's `ShimForeignHeader`.
@@ -618,7 +645,7 @@ fn value_ptr<T>(data: *mut u8) -> *mut T {
 
 /// Finalizer for an object holding a `T`.
 unsafe extern "C" fn drop_value<T>(data: *mut c_void) {
-    let value = value_ptr::<T>(data.cast());
+    let value = value_ptr::<RefCell<T>>(data.cast());
     // A destructor must not unwind into the C garbage collector.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         std::ptr::drop_in_place(value);
@@ -646,7 +673,7 @@ pub fn new_foreign<T: WrenForeign>(
             T::class_name()
         ));
     }
-    let size = size_of::<ForeignHeader>() + align_of::<T>() + size_of::<T>();
+    let size = size_of::<ForeignHeader>() + align_of::<RefCell<T>>() + size_of::<RefCell<T>>();
     let header = ForeignHeader {
         drop: drop_value::<T>,
         type_id: TypeId::of::<T>(),
@@ -657,7 +684,7 @@ pub fn new_foreign<T: WrenForeign>(
     unsafe {
         let data = vm.set_slot_new_foreign(slot, class_slot, size);
         data.cast::<ForeignHeader>().write_unaligned(header);
-        value_ptr::<T>(data).write(value);
+        value_ptr::<RefCell<T>>(data).write(RefCell::new(value));
     }
     Ok(())
 }
@@ -668,18 +695,20 @@ pub fn new_foreign<T: WrenForeign>(
 /// type. The pointer is valid for as long as that object is reachable, which
 /// for the receiver and arguments of a foreign method is the whole call.
 pub fn foreign_ptr<T: WrenForeign>(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<*mut T> {
-    if slot < vm.get_slot_count() {
-        // SAFETY: a non-null result points at a header written by `new_foreign`.
-        unsafe {
-            let data: *mut u8 = ffi::shimSlotTypedForeign(vm.raw_vm(), c_slot(slot)).cast();
-            if !data.is_null()
-                && data.cast::<ForeignHeader>().read_unaligned().type_id == TypeId::of::<T>()
-            {
-                return Ok(value_ptr(data));
-            }
-        }
+    if slot >= vm.get_slot_count() {
+        return foreign_error(format!("expected a {} in slot {slot}", T::class_name()));
     }
-    foreign_error(format!("expected a {} in slot {slot}", T::class_name()))
+    // SAFETY: the slot exists. The value is only used to get the pointer.
+    let cell = unsafe { slot_value(vm, slot) }.cell::<T>();
+    cell.map(RefCell::as_ptr).map_err(|reason| {
+        reason.error::<std::cell::Ref<'_, T>>(&format!("The value in slot {slot}"))
+    })
+}
+
+/// # Safety
+/// The slot must exist. See [`Value::new`] for how the value may be used.
+unsafe fn slot_value(vm: &dyn WrenSlotApi, slot: usize) -> Value<'_> {
+    unsafe { Value::new(vm.raw_vm(), ffi::shimSlotValue(vm.raw_vm(), c_slot(slot))) }
 }
 
 /// Trait for types that can be used as foreign classes in Wren
@@ -695,8 +724,7 @@ pub trait WrenForeign: Sized + 'static {
 
     /// The Wren class name for this type.
     ///
-    /// Used by the blanket `ToSlot`/`FromSlot` implementations to load the
-    /// class into a scratch slot before calling `set_slot_new_foreign`.
+    /// Converting a value to an object looks the class up by this name.
     /// `#[derive(WrenForeign)]` generates this automatically from the struct name.
     fn class_name() -> &'static str;
 
@@ -711,126 +739,47 @@ pub trait WrenForeign: Sized + 'static {
     ///
     /// Defaults to `"new()"`. Override when your allocator reads arguments
     /// from slots 1+, e.g. return `"new(x, y)"` for a two-argument constructor.
+    /// If it is empty, scripts can't create objects.
     fn constructor_signature() -> &'static str {
         "new()"
     }
 }
 
-/// Trait for converting Rust values to Wren slot values
+/// Store a value in a slot. All cloneable [`IntoWren`] types can do this.
 pub trait ToSlot {
     /// Write this value to a slot
     fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()>;
 }
 
-/// Trait for converting Wren slot values to Rust types
+impl<T: IntoWren + Clone> ToSlot for T {
+    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
+        vm.ensure_slots(slot + 1);
+        let (raw, free) = (vm.raw_vm(), vm.get_slot_count());
+        let _lent = vm.lend();
+        // SAFETY: the slot exists, and nothing uses those after the last one.
+        self.clone().into_wren(unsafe { Out::new(raw, slot, free) })
+    }
+}
+
+/// Read the value in a slot. All [`FromWren`] types that borrow nothing from the
+/// VM can do this.
 pub trait FromSlot: Sized {
     /// Read a value from a slot
     fn from_slot(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<Self>;
 }
 
-// Implement ToSlot/FromSlot for primitive types
-
-impl ToSlot for f64 {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        vm.set_slot_double(slot, *self);
-        Ok(())
-    }
-}
-
-impl FromSlot for f64 {
+impl<T: for<'a> FromWren<'a>> FromSlot for T {
     fn from_slot(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<Self> {
-        vm.get_slot_double(slot)
-    }
-}
-
-impl ToSlot for bool {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        vm.set_slot_bool(slot, *self);
-        Ok(())
-    }
-}
-
-impl FromSlot for bool {
-    fn from_slot(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<Self> {
-        vm.get_slot_bool(slot)
-    }
-}
-
-impl ToSlot for String {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        vm.set_slot_string(slot, self);
-        Ok(())
-    }
-}
-
-impl FromSlot for String {
-    fn from_slot(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<Self> {
-        vm.get_slot_string(slot)
-    }
-}
-
-impl ToSlot for &str {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        vm.set_slot_string(slot, self);
-        Ok(())
-    }
-}
-
-impl ToSlot for () {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        vm.set_slot_null(slot);
-        Ok(())
-    }
-}
-
-impl<T: ToSlot> ToSlot for Option<T> {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        match self {
-            Some(val) => val.to_slot(vm, slot),
-            None => {
-                vm.set_slot_null(slot);
-                Ok(())
-            }
+        let count = vm.get_slot_count();
+        if slot >= count {
+            return foreign_error(format!("slot {slot} is out of range ({count} slots)"));
         }
-    }
-}
-
-impl<T: FromSlot> FromSlot for Option<T> {
-    fn from_slot(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<Self> {
-        if vm.is_slot_null(slot) {
-            Ok(None)
-        } else {
-            Ok(Some(T::from_slot(vm, slot)?))
-        }
-    }
-}
-
-// ── Blanket ToSlot / FromSlot for WrenForeign types ───────────────────
-//
-// Any `T: WrenForeign + Clone` automatically gains `ToSlot` and `FromSlot`.
-//
-// Writing:  loads the class by name into a scratch slot (slot+1) and creates an
-//           object holding a clone of the value.
-//
-// Reading:  checks the type of the object and clones the value out.
-//
-// These impls are coherent because primitive types (`f64`, `bool`,
-// `String`, ...) cannot implement `WrenForeign` from outside `wren-core`
-// (orphan rule), so there is no overlap with the hand-written impls above.
-
-impl<T: WrenForeign + Clone> ToSlot for T {
-    fn to_slot(&self, vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<()> {
-        let class_slot = slot + 1;
-        vm.get_variable(T::module_name(), T::class_name(), class_slot)?;
-        new_foreign(vm, slot, class_slot, self.clone())
-    }
-}
-
-impl<T: WrenForeign + Clone> FromSlot for T {
-    fn from_slot(vm: &dyn WrenSlotApi, slot: usize) -> WrenResult<Self> {
-        let value = foreign_ptr::<T>(vm, slot)?;
-        // SAFETY: `foreign_ptr` checked the type, and the object is in a slot.
-        Ok(unsafe { (*value).clone() })
+        // SAFETY: the slot exists. The result borrows nothing, and until then
+        // nothing else can use the VM.
+        let value = unsafe { slot_value(vm, slot) };
+        let _lent = vm.lend();
+        T::from_wren(value)
+            .map_err(|reason| reason.error::<T>(&format!("The value in slot {slot}")))
     }
 }
 

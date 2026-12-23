@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `A` has a constructor, but is `no_constructor`
+ --> tests/fail/no_constructor_with_constructor.rs:4:10
+  |
+4 | #[derive(WrenForeign)]
+  |          ^^^^^^^^^^^ evaluation of `_` failed here

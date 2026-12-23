@@ -1,0 +1,13 @@
+error: foreign methods can't use the C VM; a `Vm` parameter needs the crate `wren-vm`
+  --> tests/fail/calls_wren.rs:10:25
+   |
+10 |     fn a(&mut self, vm: &mut Vm, x: f64) {}
+   |                         ^
+   |
+   = note: this error originates in the macro `::wren_core::__private::vm_method` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0425]: cannot find type `Vm` in this scope
+  --> tests/fail/calls_wren.rs:10:30
+   |
+10 |     fn a(&mut self, vm: &mut Vm, x: f64) {}
+   |                              ^^ not found in this scope

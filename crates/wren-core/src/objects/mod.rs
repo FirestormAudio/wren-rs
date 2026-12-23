@@ -4,6 +4,8 @@ pub use wren_compiler::{ObjFunction, UpvalueCapture};
 
 use core::fmt;
 
+use crate::foreign::binding::TypedMethod;
+
 /// Type alias for a boxed foreign method closure.
 pub type ForeignMethodClosure =
     std::rc::Rc<dyn Fn(&dyn crate::foreign::WrenSlotApi) -> crate::error::WrenResult<()>>;
@@ -24,6 +26,8 @@ pub enum ForeignMethodFn {
     /// Capturing closure — `Rc::clone` on copy, used for C-API bridging or
     /// other cases where the method captures external state.
     Closure(ForeignMethodClosure),
+    /// A method from the macros in `wren-macros`.
+    Typed(TypedMethod),
 }
 
 impl ForeignMethodFn {
@@ -33,6 +37,7 @@ impl ForeignMethodFn {
         match self {
             ForeignMethodFn::Plain(f) => f(vm),
             ForeignMethodFn::Closure(f) => f(vm),
+            ForeignMethodFn::Typed(method) => method.call(vm),
         }
     }
 }
@@ -43,6 +48,7 @@ impl Clone for ForeignMethodFn {
         match self {
             ForeignMethodFn::Plain(f) => ForeignMethodFn::Plain(*f),
             ForeignMethodFn::Closure(f) => ForeignMethodFn::Closure(f.clone()),
+            ForeignMethodFn::Typed(method) => ForeignMethodFn::Typed(*method),
         }
     }
 }
@@ -62,6 +68,9 @@ impl fmt::Debug for ForeignMethodFn {
                 write!(f, "ForeignMethodFn::Plain({:p})", *ptr as *const ())
             }
             ForeignMethodFn::Closure(_) => write!(f, "ForeignMethodFn::Closure(...)"),
+            ForeignMethodFn::Typed(method) => {
+                write!(f, "ForeignMethodFn::Typed({:p})", method.address())
+            }
         }
     }
 }
