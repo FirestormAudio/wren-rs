@@ -90,12 +90,15 @@ impl Vm {
         self.error = self.heap.string(&message);
     }
 
-    /// `==` for values whose class can't define it differently, unless both are
-    /// numbers.
+    /// `==`, or the opposite of `!=`, which `symbol` is. Except if both are numbers,
+    /// or the class of `a` has its own method.
     #[inline(always)]
-    fn equal(&self, a: Value, b: Value) -> Option<bool> {
+    fn equal(&self, symbol: u16, a: Value, b: Value) -> Option<bool> {
         if matches!(a.kind(), Some(Kind::Instance | Kind::Class)) {
-            return None;
+            // The only primitive that these can have is that of `Object`.
+            let Method::Primitive(_) = self.method(self.class_of(a), symbol) else {
+                return None;
+            };
         }
         Some(self.same(a, b))
     }
@@ -319,7 +322,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                 if let (Some(left), Some(right)) = (left.as_number(), right.number()) {
                     $then!((left == right) == $expected);
                 }
-                if let Some(equal) = vm.equal(left, right.value()) {
+                if let Some(equal) = vm.equal(const { operator($name) }, left, right.value()) {
                     $then!(equal == $expected);
                 }
                 operator!($name, left, right.value())
@@ -346,7 +349,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
 
         // The closure to call, where its code starts, and the slot of its receiver.
         let (callee, start, callee_base) = 'enter: {
-            let (at, args, method) = 'method: {
+            let (at, args, symbol, method) = 'method: {
                 let (at, args, symbol) = match word.op() {
                     op::MOVE => {
                         frame[a] = frame[b];
@@ -567,7 +570,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                             vm.method_not_found(superclass, symbol);
                             fail!();
                         }
-                        break 'method (word.a(), word.b(), method);
+                        break 'method (word.a(), word.b(), symbol, method);
                     }
                     op::CALL_FAR => {
                         let next = code[ip];
@@ -685,12 +688,7 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                 };
 
                 let class = vm.class_of(frame[usize::from(at)]);
-                let method = vm.method(class, symbol);
-                if let Method::None = method {
-                    vm.method_not_found(class, symbol);
-                    fail!();
-                }
-                (at, args, method)
+                (at, args, symbol, vm.method(class, symbol))
             };
 
             let receiver = frame[usize::from(at)];
@@ -731,7 +729,11 @@ fn run(vm: &mut Vm, closure: Id<Closure>) -> Result<Value, Raised> {
                     frame[usize::from(at)] = value;
                     continue 'run;
                 }
-                Method::None => unreachable!("already checked"),
+                Method::None => {
+                    // Calls to `super` already failed.
+                    vm.method_not_found(vm.class_of(receiver), symbol);
+                    fail!();
+                }
             }
         };
 
