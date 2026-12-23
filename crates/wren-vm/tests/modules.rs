@@ -333,12 +333,14 @@ fn without_a_loader_there_are_only_built_in_modules() {
 
 // ── Foreign classes and methods ────────────────────────────────────────
 
+#[cfg(feature = "random")]
 const RANDOM: &str = "foreign class Random {
     construct new() {}
     foreign float()
 }";
 
 #[test]
+#[cfg(feature = "random")]
 fn foreign_methods_of_built_in_modules_are_not_for_others() {
     let error = "Could not find foreign method 'float()' for class Random in module";
     let import = "import \"a\" for Random";
