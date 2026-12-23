@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use wren_core::foreign::{
-    ForeignClassRegistry, ForeignMethodRegistry, FromSlot, WrenForeign, WrenSlotApi,
+    ForeignClassRegistry, ForeignMethodRegistry, FromSlot, Handle, WrenForeign, WrenSlotApi,
 };
 use wren_core::vm::CWrenVm;
 use wren_core::ForeignMethodFn;
@@ -513,4 +513,85 @@ fn files_do_not_replace_built_in_modules() {
     std::env::set_current_dir(previous).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     result.unwrap();
+}
+
+fn variable(vm: &mut CWrenVm, name: &str) -> Handle {
+    vm.variable("main", name).unwrap().to().unwrap()
+}
+
+/// The VM keeps the functions that create and clean up foreign objects among the
+/// methods, under names that a script can't use.
+#[test]
+fn internal_methods_can_not_be_called() {
+    let mut classes = ForeignClassRegistry::new();
+    let mut methods = ForeignMethodRegistry::new();
+    Greeter::register(&mut classes, &mut methods);
+    let mut vm = CWrenVm::with_foreign(|_| {}, None, None, methods, classes);
+    vm.interpret("main", &Greeter::to_wren()).unwrap();
+    let script = "import \"random\" for Random
+var greeter = Greeter.new()
+var random = Random.new(1)";
+    vm.interpret("main", script).unwrap();
+    for name in ["greeter", "random"] {
+        let object = variable(&mut vm, name);
+        for signature in ["<finalize>", "<allocate>", "init new()"] {
+            let error = object.invoke(&mut vm, signature, ()).unwrap_err();
+            let expected = format!("{signature:?} is not the signature of a method");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
+    vm.interpret("main", "System.gc()\nrandom.float()").unwrap();
+}
+
+#[test]
+fn call_handles_need_the_signature_of_a_method() {
+    let vm = CWrenVm::new(|_| {});
+    for signature in [
+        "",
+        "a b",
+        " a",
+        "a_)",
+        "a(_",
+        "a(",
+        "a(_)b",
+        "a(_,)",
+        "a(x)",
+        "(_)",
+        "[]",
+        "[_",
+        "[_](_)",
+        "[_]=",
+        "a=",
+        "=(_)",
+        "1a",
+        "a.b",
+        "a\0",
+        "<allocate>(_)",
+        "é",
+    ] {
+        assert!(vm.make_call_handle(signature).is_null(), "{signature:?}");
+    }
+    for signature in [
+        "a",
+        "_a1(_)",
+        "a()",
+        "a_b(_,_)",
+        "a=(_)",
+        "[_]",
+        "[_,_]=(_)",
+        "-",
+        "!",
+        "~",
+        "+(_)",
+        "==(_)",
+        "<=(_)",
+        "<(_)",
+        "...(_)",
+        "is(_)",
+    ] {
+        let handle = vm.make_call_handle(signature);
+        assert!(!handle.is_null(), "{signature:?}");
+        // SAFETY: the handle was just created.
+        unsafe { vm.release_handle(handle) };
+    }
 }

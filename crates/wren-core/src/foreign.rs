@@ -149,6 +149,40 @@ fn c_slot(slot: usize) -> c_int {
     slot as c_int
 }
 
+const OPERATORS: [&str; 21] = [
+    "+", "-", "*", "/", "%", "..", "...", "<<", ">>", "&", "|", "^", "<", "<=", ">", ">=", "==",
+    "!=", "!", "~", "is",
+];
+
+/// Whether a script can call a method with this signature. The VM has others for
+/// its own use, such as `<allocate>`.
+fn is_signature(signature: &str) -> bool {
+    let is_name = |text: &str| {
+        !text.starts_with(|first: char| first.is_ascii_digit())
+            && !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+    };
+    let is_list = |text: &str| text.split(',').all(|parameter| parameter == "_");
+
+    let without_setter = signature.strip_suffix("=(_)").unwrap_or(signature);
+    if let Some(list) = without_setter.strip_prefix('[') {
+        return list.strip_suffix(']').is_some_and(is_list);
+    }
+    let (name, list) = signature.split_at(signature.find('(').unwrap_or(signature.len()));
+    let has_valid_list = match list {
+        "" | "()" => true,
+        _ => {
+            let list = list
+                .strip_prefix('(')
+                .and_then(|list| list.strip_suffix(')'));
+            list.is_some_and(is_list)
+        }
+    };
+    is_name(without_setter) || has_valid_list && (is_name(name) || OPERATORS.contains(&name))
+}
+
 /// The number of parameters in the signature of a method.
 fn parameter_count(signature: &str) -> usize {
     let list = if signature.starts_with('[') {
@@ -543,11 +577,11 @@ pub trait WrenSlotApi: RawVm {
     /// (e.g. `"call()"`, `"call(_)"`, `"someMethod(_,_)"`).
     ///
     /// Release it with [`release_handle`](WrenSlotApi::release_handle). Returns
-    /// null if `signature` is empty, contains a NUL byte or has more than 16
+    /// null if `signature` is not one that a method can have, or has more than 16
     /// parameters.
     fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
         match CString::new(signature) {
-            Ok(text) if !signature.is_empty() && parameter_count(signature) <= 16 => unsafe {
+            Ok(text) if is_signature(signature) && parameter_count(signature) <= 16 => unsafe {
                 ffi::wrenMakeCallHandle(self.raw_vm(), text.as_ptr())
             },
             _ => std::ptr::null_mut(),

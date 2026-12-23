@@ -128,9 +128,9 @@ var two = Fn.new {|x, y| x }",
 
     let list = vm.create(Vec::<f64>::new()).unwrap();
     for (signature, expected) in [
-        ("add(_,_)", "add(_,_) has 2 parameters, not 1"),
+        ("add(_,_)", "add(_,_) has 2 parameters, not 1."),
         ("foo(_)", "List does not implement 'foo(_)'."),
-        ("a\0(_)", "\"a\\0(_)\" is not the signature of a method"),
+        ("a\0(_)", "\"a\\0(_)\" is not the signature of a method."),
     ] {
         let error = list.invoke(vm, signature, (1,)).unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");

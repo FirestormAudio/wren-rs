@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::error::WrenResult;
 use crate::vm::{ffi, handle_table, CWrenVm};
 
-use super::{parameter_count, Args, Value, WrenSlotApi};
+use super::{is_signature, parameter_count, Args, Value, WrenSlotApi};
 
 /// The handles of a VM that release themselves. It can outlive the VM.
 pub(crate) struct HandleTable {
@@ -119,15 +119,15 @@ impl Handle {
         signature: &str,
         args: A,
     ) -> WrenResult<Value<'a>> {
+        if !is_signature(signature) {
+            return Err(format!("{signature:?} is not the signature of a method.").into());
+        }
         let expected = parameter_count(signature);
         if expected != A::COUNT {
-            let message = format!("{signature} has {expected} parameters, not {}", A::COUNT);
+            let message = format!("{signature} has {expected} parameters, not {}.", A::COUNT);
             return Err(message.into());
         }
         let method = vm.make_call_handle(signature);
-        if method.is_null() {
-            return Err(format!("{signature:?} is not the signature of a method").into());
-        }
         // SAFETY: the handle was just created, and is not used again.
         unsafe {
             let result = self.call_method(vm, method, args);
