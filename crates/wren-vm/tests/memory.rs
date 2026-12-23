@@ -117,7 +117,9 @@ fn fails(limit: usize, script: &str, errors: &[&str]) -> usize {
     let [error, afterwards] = outcomes;
     assert!(errors.contains(&&*error), "{error} with limit {limit}");
     assert_eq!(afterwards, "1000", "limit {limit}");
-    assert!(peak <= limit + EXCESS, "{peak} bytes with limit {limit}");
+    // Collecting garbage needs up to 1/32 and 1/256 of the memory.
+    let allowed = limit + limit / 32 + limit / 256 + EXCESS;
+    assert!(peak <= allowed, "{peak} bytes with limit {limit}");
     peak
 }
 
