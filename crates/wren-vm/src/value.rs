@@ -43,7 +43,7 @@ impl Value {
     pub(crate) const NULL: Self = Self(QUIET_NAN | 1);
     pub(crate) const FALSE: Self = Self(QUIET_NAN | 2);
     pub(crate) const TRUE: Self = Self(QUIET_NAN | 3);
-    /// A variable that is declared, but not defined yet. Scripts never see it.
+    /// What an unused entry of a map has as its key. Scripts never see it.
     pub(crate) const UNDEFINED: Self = Self(QUIET_NAN | 4);
 
     /// A NaN must come from arithmetic, not from outside of the VM.
