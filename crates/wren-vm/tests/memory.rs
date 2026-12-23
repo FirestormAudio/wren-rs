@@ -373,6 +373,21 @@ fn a_failing_allocator_is_an_error() {
 }
 
 #[test]
+fn any_allocation_can_fail() {
+    let script = "{
+  var l = []
+  while (true) l.add([1..2, {}, Fn.new { l }, Fiber.new {}, \"%(l.count)\"])
+}";
+    // Each amount ends at another allocation.
+    for available in (1_000_000..1_100_000).step_by(9_999) {
+        AVAILABLE.set(LIVE.get().wrapping_add(available));
+        let (outcomes, _) = run(Config::default(), [script, STILL_WORKS]);
+        AVAILABLE.set(isize::MAX as usize);
+        assert_eq!(outcomes, ["!Out of memory.", "1000"], "{available}");
+    }
+}
+
+#[test]
 fn deep_recursion_works() {
     let (outcomes, _) = run(
         Config::default(),

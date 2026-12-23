@@ -358,8 +358,10 @@ impl<T: Default + Extra> Arena<T> {
             return false;
         }
         #[cfg(debug_assertions)]
-        if self.generations.len() == self.chunks.len() {
-            append(&mut self.generations, [0; CHUNK]);
+        if self.generations.len() == self.chunks.len()
+            && !append(&mut self.generations, [0; CHUNK])
+        {
+            return false;
         }
         let Some(chunk) = boxed_array(T::default) else {
             return false;
