@@ -81,7 +81,6 @@ impl BreakpointSpec {
     }
 
     /// A conditional breakpoint: parse `expr` and store the result.
-    /// Used by tests and the DAP layer (Task 6).
     pub fn with_condition(expr: &str) -> Self {
         BreakpointSpec {
             condition: Some(parse_expression(expr)),

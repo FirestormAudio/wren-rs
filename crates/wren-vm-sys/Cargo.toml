@@ -1,0 +1,33 @@
+[package]
+name = "wren-vm-sys"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The C VM of the Wren programming language, extended to run bytecode from another compiler"
+readme = "README.md"
+links = "wren"
+# `wren` is a link to the sources in the submodule. Of these, only what is
+# compiled is part of the package.
+include = [
+    "/build.rs",
+    "/src",
+    "/csrc",
+    "/wren/include",
+    "/wren/optional",
+    "/wren/vm",
+    "/README.md",
+    "/LICENSE",
+    "/LICENSE-WREN",
+]
+
+[build-dependencies]
+cc = { workspace = true }
+
+[features]
+debug = [] # Calls a hook before each instruction, and functions to inspect the VM
+
+[lints]
+workspace = true

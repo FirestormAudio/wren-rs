@@ -25,11 +25,12 @@
 //! assert!(result.is_ok());
 //! ```
 
+/// The C VM. Its handles are part of the slot API.
+pub use wren_vm_sys as ffi;
+
 mod context;
 #[cfg(feature = "debug")]
 pub mod debug;
-#[allow(missing_docs, non_camel_case_types)]
-pub mod ffi;
 #[allow(missing_docs)]
 pub mod opcodes;
 pub mod serialize;

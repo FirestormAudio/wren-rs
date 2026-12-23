@@ -1,7 +1,7 @@
-//! Raw FFI bindings to the C Wren VM and the bytecode shim layer.
+//! Raw bindings to the C VM of Wren, and to the shim that builds functions out of
+//! bytecode for it.
 //!
-//! These are intentionally low-level — all the safety wrapping happens in
-//! the higher-level modules of this crate.
+//! All safety wrapping happens in `wren-core`.
 
 use std::os::raw::{c_char, c_double, c_int, c_uchar, c_void};
 

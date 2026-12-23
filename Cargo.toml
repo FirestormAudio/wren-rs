@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/wren-vm-sys",
     "crates/wren-core",
     "crates/wren-cli",
     "crates/wren-macros",
@@ -45,6 +46,7 @@ inherits = "release"
 [workspace.dependencies]
 cc = "1"
 wren-syntax  = { path = "crates/wren-syntax",  version = "0.4.0" }
+wren-vm-sys  = { path = "crates/wren-vm-sys",  version = "0.4.0" }
 wren-core    = { path = "crates/wren-core",    version = "0.4.0" }
 wren-macros  = { path = "crates/wren-macros",  version = "0.4.0" }
 wren-analyzer = { path = "crates/wren-analyzer", version = "0.4.0" }
