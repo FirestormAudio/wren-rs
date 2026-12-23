@@ -11,10 +11,16 @@ pub fn micros() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+/// Do all measurements, or only those with one of the arguments in their names.
 pub fn run() {
     micros();
+    let names: Vec<String> = std::env::args().skip(1).collect();
     let mut results = Results::new();
     for step in steps() {
+        let text = step.to_string();
+        if !names.is_empty() && !names.iter().any(|name| text.contains(name)) {
+            continue;
+        }
         eprintln!("{step}");
         results.measure(step);
     }

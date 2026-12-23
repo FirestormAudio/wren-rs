@@ -87,6 +87,8 @@ about the Deluge.
 cargo run --release --target armv7-unknown-linux-gnueabihf
 ```
 
+Arguments choose the measurements, such as `-- yield` or `-- "yield 1/5 Rust"`.
+
 ## Results
 
 On a Deluge on 23 December 2026, at 390 MHz (measured), with all caches on:
