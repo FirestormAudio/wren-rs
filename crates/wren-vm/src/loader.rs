@@ -34,7 +34,7 @@ pub(crate) const WINDOW: usize = 256;
 const SCRATCH: usize = WINDOW - 4;
 
 /// The most slots that a call needs, including the receiver.
-pub(crate) const MAX_CALL_SLOTS: usize = 17;
+const MAX_CALL_SLOTS: usize = 17;
 
 /// The code of all functions, and what it refers to. None of it is ever freed.
 #[derive(Default)]

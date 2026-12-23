@@ -3,11 +3,12 @@
 
 use alloc::format;
 use alloc::vec::Vec;
+use core::mem::take;
 
 use crate::bytecode::{op, Word};
 use crate::error::StackFrame;
 use crate::heap::{Class, Closure, Method, Upvalue};
-use crate::loader::{Capture, MAX_CALL_SLOTS, WINDOW};
+use crate::loader::{Capture, WINDOW};
 use crate::modules::ALLOCATE;
 use crate::value::{Id, Value};
 use crate::vm::{ForeignMethod, FunctionId, Raised, Vm};
@@ -180,10 +181,11 @@ impl Vm {
         first: usize,
         args: u8,
     ) -> Result<Value, Raised> {
-        let count = usize::from(args) + 1;
-        let mut values = [Value::NULL; MAX_CALL_SLOTS];
-        values[..count].copy_from_slice(&self.stack[first..first + count]);
-        method(self, &values[..count])
+        // It can use the rest of the VM.
+        let stack = take(&mut self.stack);
+        let result = method(self, &stack[first..=first + usize::from(args)]);
+        self.stack = stack;
+        result
     }
 
     fn check_superclass(
