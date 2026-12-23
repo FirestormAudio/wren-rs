@@ -4,7 +4,8 @@
 mod modules;
 mod programs;
 
-use std::cell::RefCell;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -16,6 +17,34 @@ use programs::Programs;
 
 use wren_core::vm::CWrenVm;
 use wren_core::WrenError;
+
+/// Counts the memory of each thread.
+struct Counting;
+
+thread_local! {
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: `System` does the work.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.get().wrapping_add(layout.size());
+        LIVE.set(live);
+        PEAK.set(PEAK.get().max(live));
+        // SAFETY: the caller's promise.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+        LIVE.set(LIVE.get().saturating_sub(layout.size()));
+        // SAFETY: the caller's promise.
+        unsafe { System.dealloc(memory, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Outcome {
@@ -185,6 +214,7 @@ fn run_wren_vm(
         .filter_map(|part| part.split_once('\n'))
         .map(|(name, source)| (name.to_string(), source.to_string()))
         .collect();
+    let before = LIVE.get();
     let mut vm = wren_vm::Vm::new(wren_vm::Config {
         write: Box::new(move |text| out.borrow_mut().extend_from_slice(text)),
         load_module: Some(Box::new(move |name| {
@@ -203,11 +233,19 @@ fn run_wren_vm(
         ..wren_vm::Config::default()
     });
     prepare(&mut vm);
+    // The limit doesn't count for a new VM, and may be less than it needs.
+    let limit = max_heap_size.max(LIVE.get() - before);
+    PEAK.set(LIVE.get());
     let result = vm.interpret("main", source);
+    let written = output.clone();
     let mut output = output.borrow().clone();
     for number in 0..repeat {
         drop(vm.interpret(&format!("again {number}"), source));
     }
+    let used = PEAK.get() - before;
+    // What the documentation of the limit allows, and the output while it grows.
+    let allowed = limit + limit / 28 + 120_000 + 3 * written.borrow().capacity();
+    assert!(used <= allowed, "{used} bytes with limit {limit}");
     let mut trace = Vec::new();
     match result {
         Ok(()) => (),
