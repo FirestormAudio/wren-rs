@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::error::WrenResult;
 use crate::vm::{ffi, handle_table, CWrenVm};
 
-use super::{is_signature, parameter_count, Args, Value, WrenSlotApi};
+use super::{is_signature, new_call_handle, parameter_count, Args, Value, WrenSlotApi};
 
 /// The handles of a VM that release themselves. It can outlive the VM.
 pub(crate) struct HandleTable {
@@ -127,7 +127,9 @@ impl Handle {
             let message = format!("{signature} has {expected} parameters, not {}.", A::COUNT);
             return Err(message.into());
         }
-        let method = vm.make_call_handle(signature);
+        // SAFETY: the VM is live, and the signature is valid. There are fewer
+        // arguments than there can be parameters.
+        let method = unsafe { new_call_handle(vm.raw(), signature) };
         if method.is_null() {
             return Err("There are too many different methods.".into());
         }

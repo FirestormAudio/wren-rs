@@ -193,6 +193,22 @@ fn parameter_count(signature: &str) -> usize {
     list.matches('_').count()
 }
 
+/// A call handle, or null if there are too many methods.
+///
+/// # Safety
+/// `vm` must be live. A script must be able to call a method with this signature,
+/// which has at most 16 parameters.
+unsafe fn new_call_handle(vm: *mut ffi::WrenVM, signature: &str) -> *mut ffi::WrenHandle {
+    let text = CString::new(signature).unwrap_or_default();
+    unsafe {
+        if ffi::shimHasMethodSymbol(vm, text.as_ptr(), signature.len()) {
+            ffi::wrenMakeCallHandle(vm, text.as_ptr())
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Fail unless `slot` exists and holds something that can be a key in a map.
 fn expect_map_key<V: WrenSlotApi + ?Sized>(vm: &V, slot: usize) -> WrenResult<()> {
     let count = vm.get_slot_count();
@@ -584,17 +600,11 @@ pub trait WrenSlotApi: RawVm {
     /// null if `signature` is not one that a method can have, or has more than 16
     /// parameters, or if there are already 65536 methods with other signatures.
     fn make_call_handle(&self, signature: &str) -> *mut ffi::WrenHandle {
-        if !is_signature(signature) || parameter_count(signature) > 16 {
-            return std::ptr::null_mut();
-        }
-        let (vm, text) = (self.raw_vm(), format!("{signature}\0"));
-        // SAFETY: the text is NUL-terminated.
-        unsafe {
-            if ffi::shimHasMethodSymbol(vm, text.as_ptr().cast(), signature.len()) {
-                ffi::wrenMakeCallHandle(vm, text.as_ptr().cast())
-            } else {
-                std::ptr::null_mut()
-            }
+        if is_signature(signature) && parameter_count(signature) <= 16 {
+            // SAFETY: the VM is live, and can represent a call of the method.
+            unsafe { new_call_handle(self.raw_vm(), signature) }
+        } else {
+            std::ptr::null_mut()
         }
     }
 
