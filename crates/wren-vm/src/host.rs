@@ -64,6 +64,8 @@ pub(crate) struct Host {
     /// If the error is from a call that a foreign method made, the functions that
     /// led to it there.
     pub(crate) trace: Vec<StackFrame>,
+    #[cfg(any(feature = "budget", feature = "debugger"))]
+    pub(crate) watch: crate::watch::Watch,
 }
 
 impl Host {
@@ -76,6 +78,8 @@ impl Host {
             stub,
             result: Raw::NULL,
             trace: Vec::new(),
+            #[cfg(any(feature = "budget", feature = "debugger"))]
+            watch: crate::watch::Watch::default(),
         }
     }
 

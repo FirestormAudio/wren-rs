@@ -26,6 +26,7 @@ fn gc(vm: &mut Vm, _: Value, _: Value, _: Value) -> Result<Value, Raised> {
 fn write_string(vm: &mut Vm, _: Value, text: Value, _: Value) -> Result<Value, Raised> {
     let string = expect_string(vm, text, "Argument")?;
     let bytes = &vm.heap.str(string).bytes;
+    vm.spend_work(bytes.len());
     let end = bytes.iter().position(|&byte| byte == 0);
     (vm.config.write)(&bytes[..end.unwrap_or(bytes.len())]);
     Ok(text)

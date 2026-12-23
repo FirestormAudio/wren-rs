@@ -1,0 +1,165 @@
+//! What the second instance of the interpreter loop does: it counts for the budget,
+//! and tells the debugger about lines. It only runs while there is one of these.
+//!
+//! Without the features for them, the functions here do nothing.
+
+#[cfg(feature = "budget")]
+use core::cell::Cell;
+
+use crate::interpreter::{execute as execute_loop, Frame};
+use crate::vm::{Raised, Vm};
+
+/// Whether there is a second instance.
+pub(crate) const IS_POSSIBLE: bool = cfg!(any(feature = "budget", feature = "debugger"));
+
+/// Stands for the line before the first one of a function. No source code has that
+/// many lines, and 0 stands for code that is not from the source.
+pub(crate) const NO_LINE_YET: u32 = u32::MAX;
+
+#[cfg(any(feature = "budget", feature = "debugger"))]
+#[derive(Default)]
+pub(crate) struct Watch {
+    /// How many calls and iterations are left.
+    #[cfg(feature = "budget")]
+    budget: Cell<Option<u64>>,
+    #[cfg(feature = "debugger")]
+    pub(crate) debugging: crate::debugger::Debugging,
+    /// Where the other instance of the loop has to continue.
+    continue_at: Option<Frame>,
+}
+
+/// Run the code from `next` on, until a fiber fails or none is left to run.
+#[cfg(any(feature = "budget", feature = "debugger"))]
+pub(crate) fn execute(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
+    loop {
+        let result = if vm.is_watched() {
+            execute_loop::<true>(vm, next)
+        } else {
+            execute_loop::<false>(vm, next)
+        };
+        match vm.host.watch.continue_at.take() {
+            Some(frame) => next = frame,
+            None => return result,
+        }
+    }
+}
+
+#[cfg(not(any(feature = "budget", feature = "debugger")))]
+pub(crate) fn execute(vm: &mut Vm, next: Frame) -> Result<(), Raised> {
+    execute_loop::<false>(vm, next)
+}
+
+impl Vm {
+    /// Whether the second instance of the loop has to run.
+    #[inline(always)]
+    pub(crate) fn is_watched(&self) -> bool {
+        #[cfg(feature = "budget")]
+        if self.host.watch.budget.get().is_some() {
+            return true;
+        }
+        self.is_debugged()
+    }
+
+    /// Let the other instance of the loop continue here, after the current one ends.
+    #[cold]
+    pub(crate) fn continue_at(&mut self, _here: Frame) {
+        #[cfg(any(feature = "budget", feature = "debugger"))]
+        {
+            self.host.watch.continue_at = Some(_here);
+        }
+    }
+
+    /// Count a call or an iteration of a loop. An error if there is no budget left.
+    #[inline(always)]
+    pub(crate) fn spend_call(&mut self) -> Result<(), Raised> {
+        #[cfg(feature = "budget")]
+        if let Some(left) = self.host.watch.budget.get() {
+            let Some(left) = left.checked_sub(1) else {
+                return self.raise("Out of budget.");
+            };
+            self.host.watch.budget.set(Some(left));
+        }
+        Ok(())
+    }
+
+    /// Count the work of a built-in method that goes through this many bytes, list
+    /// elements or map entries. Takes about as long as so many calls.
+    #[inline(always)]
+    pub(crate) fn spend_work(&self, _amount: usize) {
+        #[cfg(feature = "budget")]
+        if _amount >= WORK_PER_CALL {
+            let budget = &self.host.watch.budget;
+            let calls = (_amount / WORK_PER_CALL) as u64;
+            budget.set(budget.get().map(|left| left.saturating_sub(calls)));
+        }
+    }
+
+    /// Whether a debugger is attached.
+    #[inline(always)]
+    pub(crate) fn is_debugged(&self) -> bool {
+        #[cfg(feature = "debugger")]
+        return self.host.watch.debugging.is_attached();
+        #[cfg(not(feature = "debugger"))]
+        false
+    }
+}
+
+#[cfg(feature = "budget")]
+const WORK_PER_CALL: usize = 1000;
+
+#[cfg(feature = "budget")]
+impl Vm {
+    /// Limit how long scripts can run from now on: to this many iterations of loops
+    /// and calls. After that, each of them raises the error `Out of budget.` A script
+    /// that catches it fails again, until there is a new budget. `None` is no limit.
+    ///
+    /// Calls are those of functions, of methods that are not built in or that switch
+    /// to another fiber, and those from Rust, such as [`Vm::interpret`]. A built-in
+    /// method counts as well if it goes through much data: as one call for each 1000
+    /// bytes of a string, elements of a list, or entries of a map.
+    ///
+    /// ```
+    /// use wren_vm::{Config, Vm};
+    ///
+    /// let mut vm = Vm::new(Config::default());
+    /// vm.set_budget(Some(1000));
+    /// let error = vm.interpret("main", "while (true) {}").unwrap_err();
+    /// assert_eq!(error.to_string(), "Out of budget.\n[main line 1] in (script)");
+    /// ```
+    pub fn set_budget(&mut self, calls: Option<u64>) {
+        self.host.watch.budget.set(calls);
+    }
+
+    /// What is left of the budget. `None` if there is no limit.
+    pub fn budget(&self) -> Option<u64> {
+        self.host.watch.budget.get()
+    }
+}
+
+/// Stands in for the functions in [`crate::debugger`].
+#[cfg(not(feature = "debugger"))]
+mod no_debugger {
+    use super::{Frame, Raised, Vm};
+    use crate::bytecode::Word;
+    use crate::heap::Closure;
+    use crate::value::Id;
+
+    impl Vm {
+        #[inline(always)]
+        pub(crate) fn line_before(&self, _: Id<Closure>, _: usize) -> u32 {
+            0
+        }
+
+        #[inline(always)]
+        pub(crate) fn is_new_line(&self, _: Word, _: usize) -> bool {
+            false
+        }
+
+        pub(crate) fn debug_line(&mut self, _: Frame, _: u32) -> Result<(), Raised> {
+            Ok(())
+        }
+
+        #[inline(always)]
+        pub(crate) fn debug_error(&mut self) {}
+    }
+}

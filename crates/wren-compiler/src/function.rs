@@ -42,6 +42,9 @@ pub struct ObjFunction {
     /// Per-local debug info (empty unless compiled under an attached debugger).
     pub debug_locals: Vec<crate::types::DebugLocal>,
 
+    /// The names of the variables in `upvalue_captures` (also only then).
+    pub debug_upvalues: Vec<String>,
+
     /// The most stack slots in use at any time, including the receiver.
     pub max_slots: i32,
 

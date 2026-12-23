@@ -461,6 +461,9 @@ impl Vm {
 
     fn same_content(&self, a: Value, b: Value) -> bool {
         if let (Some(a), Some(b)) = (self.bytes(a), self.bytes(b)) {
+            if a.len() == b.len() {
+                self.spend_work(a.len());
+            }
             return a == b;
         }
         if let (Some(a), Some(b)) = (a.as_object(), b.as_object()) {

@@ -9,6 +9,8 @@
 //! - `// expect handled runtime error: <message>`: the same, but the script goes on
 //! - `// skip: <reason>`: the test is ignored
 //! - `// nontest`: the file is only used by others
+//!
+//! With the features `budget` and `debugger`, each test also runs with these.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -54,7 +56,18 @@ fn main() -> ExitCode {
         .filter_map(|(name, path)| Test::new(name, &path))
         .collect();
 
-    let trials = tests.into_iter().map(Test::into_trial).collect();
+    let modes = [
+        Mode::Normal,
+        #[cfg(feature = "budget")]
+        Mode::Budget,
+        #[cfg(feature = "debugger")]
+        Mode::Debugger,
+    ];
+    let trials = modes.iter().flat_map(|&mode| {
+        let tests = tests.iter();
+        tests.map(move |test| test.clone().into_trial(mode))
+    });
+    let trials = trials.collect();
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 
@@ -74,6 +87,86 @@ fn find_files(root: &Path, directory: &str, files: &mut BTreeMap<String, PathBuf
     }
 }
 
+/// What a test runs with.
+#[derive(Clone, Copy)]
+enum Mode {
+    Normal,
+    /// One that is large enough.
+    #[cfg(feature = "budget")]
+    Budget,
+    /// One that looks at everything in each line.
+    #[cfg(feature = "debugger")]
+    Debugger,
+}
+
+impl Mode {
+    fn prepare(self, _vm: &mut Vm) {
+        match self {
+            Self::Normal => {}
+            #[cfg(feature = "budget")]
+            Self::Budget => _vm.set_budget(Some(u64::MAX)),
+            #[cfg(feature = "debugger")]
+            Self::Debugger => _vm.attach_debugger(Box::new(Looker::default())),
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            #[cfg(feature = "budget")]
+            Self::Budget => " with a budget",
+            #[cfg(feature = "debugger")]
+            Self::Debugger => " with a debugger",
+        }
+    }
+}
+
+#[cfg(feature = "debugger")]
+#[derive(Default)]
+struct Looker {
+    events: usize,
+}
+
+#[cfg(feature = "debugger")]
+impl wren_vm::debugger::Debugger for Looker {
+    fn event(
+        &mut self,
+        event: wren_vm::debugger::Event,
+        paused: &wren_vm::debugger::Paused<'_>,
+    ) -> wren_vm::debugger::Flow {
+        use wren_vm::debugger::{Event, Flow};
+
+        assert_eq!(
+            paused.error().is_some(),
+            matches!(event, Event::Error { .. })
+        );
+        self.events += 1;
+        // Long loops would take too long otherwise.
+        if self.events < 1000 || self.events % 1000 == 0 {
+            for frame in paused.fibers().take(5).flat_map(|it| it.frames().take(5)) {
+                assert!(!frame.module().is_empty() && !frame.function().is_empty());
+                let variables = frame.locals().chain(frame.upvalues());
+                for (name, value) in variables.chain([("this", frame.receiver())]) {
+                    assert!(!name.is_empty() && !paused.class_name(value).is_empty());
+                    for (_, value) in paused.fields(value) {
+                        assert!(!format!("{value:?}").is_empty());
+                    }
+                }
+                assert!(frame.module_variables().count() > 10);
+            }
+        }
+        let flows = [
+            Flow::Pass,
+            Flow::Continue,
+            Flow::StepIn,
+            Flow::StepOver,
+            Flow::StepOut,
+        ];
+        flows[self.events % flows.len()]
+    }
+}
+
+#[derive(Clone)]
 struct Test {
     name: String,
     source: Arc<str>,
@@ -83,7 +176,7 @@ struct Test {
     expected: Expected,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Expected {
     output: Vec<String>,
     /// The lines with compile errors, in order.
@@ -185,18 +278,18 @@ impl Test {
         })
     }
 
-    fn into_trial(self) -> Trial {
-        let (name, is_skipped) = (self.name.clone(), self.is_skipped);
-        Trial::test(name, move || Ok(self.run()?)).with_ignored_flag(is_skipped)
+    fn into_trial(self, mode: Mode) -> Trial {
+        let (name, is_skipped) = (self.name.clone() + mode.suffix(), self.is_skipped);
+        Trial::test(name, move || Ok(self.run(mode)?)).with_ignored_flag(is_skipped)
     }
 
     /// Run the test in a thread, which is left behind if it takes too long.
-    fn run(&self) -> Result<(), String> {
+    fn run(&self, mode: Mode) -> Result<(), String> {
         let (sender, receiver) = mpsc::channel();
         let (source, root) = (self.source.clone(), self.root.clone());
         let module = format!("./{}", self.name.trim_end_matches(".wren"));
         std::thread::spawn(move || {
-            let outcome = std::panic::catch_unwind(|| interpret(&module, &source, root));
+            let outcome = std::panic::catch_unwind(|| interpret(&module, &source, root, mode));
             let outcome = outcome.map_err(|_| PANIC.take());
             // Nobody listens after the timeout.
             drop(sender.send(outcome));
@@ -210,7 +303,7 @@ impl Test {
 }
 
 /// What a script prints, and how it ends.
-fn interpret(module: &str, source: &str, root: PathBuf) -> (String, Result<(), Error>) {
+fn interpret(module: &str, source: &str, root: PathBuf, mode: Mode) -> (String, Result<(), Error>) {
     let output = Rc::new(RefCell::new(Vec::new()));
     let written = output.clone();
     let mut vm = Vm::new(Config {
@@ -230,6 +323,7 @@ fn interpret(module: &str, source: &str, root: PathBuf) -> (String, Result<(), E
         max_heap_size: 1 << 30,
         ..Config::default()
     });
+    mode.prepare(&mut vm);
     let result = vm.interpret(module, source);
     let output = String::from_utf8_lossy(&output.borrow()).into_owned();
     (output, result)

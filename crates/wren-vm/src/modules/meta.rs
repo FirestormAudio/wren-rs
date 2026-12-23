@@ -27,6 +27,8 @@ fn compile(vm: &mut Vm, args: &[Value]) -> Result<Value, Raised> {
         return vm.raise("This has to be called from a method.");
     };
     let module = vm.module_of(caller.closure);
+    // Compiling takes much longer than reading the text.
+    vm.spend_work(source.len().saturating_mul(100));
     match vm.load(module, &source, args[2] == Value::TRUE) {
         Ok(function) => {
             let closure = Closure {

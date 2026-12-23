@@ -15,6 +15,8 @@ extern crate std;
 mod builtins;
 mod bytecode;
 mod classes;
+#[cfg(feature = "debugger")]
+pub mod debugger;
 mod error;
 mod fibers;
 mod heap;
@@ -26,6 +28,7 @@ mod number_format;
 mod symbols;
 mod value;
 mod vm;
+mod watch;
 
 pub use core::cell::{Ref, RefMut};
 pub use error::{Error, RuntimeError, StackFrame, WrenResult};

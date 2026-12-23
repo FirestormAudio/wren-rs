@@ -77,6 +77,7 @@ fn from_byte(vm: &mut Vm, _: Value, byte: Value, _: Value) -> Result<Value, Rais
 fn plus(vm: &mut Vm, this: Value, other: Value, _: Value) -> Result<Value, Raised> {
     let (left, right) = (receiver(this), expect_string(vm, other, "Right operand")?);
     let len = bytes(vm, left).len() + bytes(vm, right).len();
+    vm.spend_work(len);
     let mut sum = with_capacity(vm, len)?;
     sum.extend_from_slice(bytes(vm, left));
     sum.extend_from_slice(bytes(vm, right));
@@ -104,6 +105,7 @@ fn subscript(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Value, 
 /// Upstream makes room for bytes that aren't valid, but doesn't set them. Here
 /// they become NULs at the end.
 fn substring(vm: &mut Vm, string: Id<Str>, slice: Slice) -> Result<Value, Raised> {
+    vm.spend_work(slice.count);
     if !slice.backwards {
         let mut copy = with_capacity(vm, slice.count)?;
         let source = &bytes(vm, string)[slice.start..][..slice.count];
@@ -170,25 +172,27 @@ fn code_point_at(vm: &mut Vm, this: Value, index: Value, _: Value) -> Result<Val
 
 fn contains(vm: &mut Vm, this: Value, needle: Value, _: Value) -> Result<Value, Raised> {
     let needle = expect_string(vm, needle, "Argument")?;
-    let found = find(bytes(vm, receiver(this)), bytes(vm, needle));
+    let found = find(vm, bytes(vm, receiver(this)), bytes(vm, needle));
     Ok(Value::bool(found.is_some()))
 }
 
 fn starts_with(vm: &mut Vm, this: Value, prefix: Value, _: Value) -> Result<Value, Raised> {
     let prefix = expect_string(vm, prefix, "Argument")?;
+    vm.spend_work(bytes(vm, prefix).len());
     let string = bytes(vm, receiver(this));
     Ok(Value::bool(string.starts_with(bytes(vm, prefix))))
 }
 
 fn ends_with(vm: &mut Vm, this: Value, suffix: Value, _: Value) -> Result<Value, Raised> {
     let suffix = expect_string(vm, suffix, "Argument")?;
+    vm.spend_work(bytes(vm, suffix).len());
     let string = bytes(vm, receiver(this));
     Ok(Value::bool(string.ends_with(bytes(vm, suffix))))
 }
 
 fn index_of(vm: &mut Vm, this: Value, needle: Value, _: Value) -> Result<Value, Raised> {
     let needle = expect_string(vm, needle, "Argument")?;
-    let found = find(bytes(vm, receiver(this)), bytes(vm, needle));
+    let found = find(vm, bytes(vm, receiver(this)), bytes(vm, needle));
     Ok(found.map_or(Value::number(-1.0), number))
 }
 
@@ -196,12 +200,19 @@ fn index_of_from(vm: &mut Vm, this: Value, needle: Value, start: Value) -> Resul
     let string = receiver(this);
     let needle = expect_string(vm, needle, "Argument")?;
     let start = vm.expect_index(start, bytes(vm, string).len(), "Start")?;
-    let found = find(&bytes(vm, string)[start..], bytes(vm, needle));
+    let found = find(vm, &bytes(vm, string)[start..], bytes(vm, needle));
     Ok(found.map_or(Value::number(-1.0), |index| number(start + index)))
 }
 
-/// Where `needle` first occurs. Uses the Boyer-Moore-Horspool algorithm.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// Where `needle` first occurs.
+fn find(vm: &Vm, haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let found = search(haystack, needle);
+    vm.spend_work(found.unwrap_or(haystack.len()) + needle.len());
+    found
+}
+
+/// Uses the Boyer-Moore-Horspool algorithm.
+fn search(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let Some((&last, rest)) = needle.split_last() else {
         return Some(0);
     };
@@ -216,12 +227,49 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         shifts[usize::from(byte)] = (rest.len() - index).min(255) as u8;
     }
     let mut start = 0;
+    let mut compared = 0;
     while let Some(window) = haystack.get(start..start + needle.len()) {
         let end = window[rest.len()];
-        if end == last && window[..rest.len()] == *rest {
-            return Some(start);
+        if end == last {
+            if window[..rest.len()] == *rest {
+                return Some(start);
+            }
+            compared += needle.len();
+            if compared > 8 * haystack.len() {
+                // This is as good as endless if both strings are long and repetitive.
+                return Some(start + search_repetitive(&haystack[start..], needle)?);
+            }
         }
         start += usize::from(shifts[usize::from(end)]);
+    }
+    None
+}
+
+/// The same, but never looks at a byte of the haystack more than twice. Uses the
+/// Knuth-Morris-Pratt algorithm.
+#[cold]
+fn search_repetitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    // For each part at the start of the needle, how many of its first bytes are also
+    // its last ones, except for all of them.
+    let mut borders = Vec::with_capacity(needle.len());
+    borders.push(0);
+    let mut matching = 0;
+    let extend = |borders: &[usize], mut matching: usize, byte: u8| {
+        while matching > 0 && needle[matching] != byte {
+            matching = borders[matching - 1];
+        }
+        matching + usize::from(needle[matching] == byte)
+    };
+    for &byte in &needle[1..] {
+        matching = extend(&borders, matching, byte);
+        borders.push(matching);
+    }
+    matching = 0;
+    for (index, &byte) in haystack.iter().enumerate() {
+        matching = extend(&borders, matching, byte);
+        if matching == needle.len() {
+            return Some(index + 1 - needle.len());
+        }
     }
     None
 }
@@ -232,8 +280,11 @@ fn iterate(vm: &mut Vm, this: Value, iterator: Value, _: Value) -> Result<Value,
     if iterator != Value::NULL {
         // Skip the rest of the character.
         let bytes = bytes(vm, string);
-        next =
-            next.and_then(|next| (next..bytes.len()).find(|&index| !is_continuation(bytes[index])));
+        next = next.and_then(|next| {
+            let found = (next..bytes.len()).find(|&index| !is_continuation(bytes[index]));
+            vm.spend_work(found.unwrap_or(bytes.len()) - next);
+            found
+        });
     }
     Ok(next.map_or(Value::FALSE, number))
 }
@@ -582,16 +633,32 @@ mod tests {
         };
         for haystack in strings(9) {
             for needle in strings(4) {
-                assert_eq!(find(&haystack, &needle), simple(&haystack, &needle));
+                let expected = simple(&haystack, &needle);
+                assert_eq!(search(&haystack, &needle), expected);
+                if !needle.is_empty() {
+                    assert_eq!(search_repetitive(&haystack, &needle), expected);
+                }
             }
         }
         let haystack: Vec<_> = (0..2000u32).map(|i| (i * i / 7) as u8).collect();
         for len in [254, 255, 256, 257, 600] {
             for start in [0, 1, 300, 2000 - len] {
                 let needle = &haystack[start..start + len];
-                assert_eq!(find(&haystack, needle), simple(&haystack, needle));
+                assert_eq!(search(&haystack, needle), simple(&haystack, needle));
             }
         }
+    }
+
+    #[test]
+    fn searching_long_repetitive_strings_takes_no_time() {
+        let mut haystack = std::vec![b'a'; 4_000_000];
+        let mut needle = std::vec![b'a'; 1_000_000];
+        let end = needle.len() - 2;
+        needle[end] = b'b';
+        assert_eq!(search(&haystack, &needle), None);
+        let end = haystack.len() - 2;
+        haystack[end] = b'b';
+        assert_eq!(search(&haystack, &needle), Some(3_000_000));
     }
 
     #[test]

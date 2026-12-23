@@ -156,6 +156,11 @@ impl Vm {
     ) -> Result<Id<Class>, Raised> {
         let superclass = self.check_superclass(name, superclass, num_fields, is_foreign)?;
         let class = self.new_class(name, superclass, num_fields);
+        #[cfg(feature = "debugger")]
+        {
+            let module = &self.program.modules[self.module_of(outer)];
+            self.heap.class_mut(class).fields = module.fields.get(&self.text(name)).cloned();
+        }
         if is_foreign {
             let allocate = match self.find_foreign(outer, name, true, ALLOCATE) {
                 Some(allocate) => ForeignBody::BuiltIn(allocate),
@@ -286,6 +291,8 @@ impl Vm {
         let function = &self.functions[function.0 as usize];
         let code = &self.program.code[function.start as usize..];
         let method = match code[0].op() {
+            // The debugger can stop in it.
+            _ if function.is_debugged() => Method::Block(closure, function.start),
             op::FIELD if code[0].b() == 0 && code[1] == return_slot(code[0].a()) => {
                 Method::GetField(code[0].c())
             }

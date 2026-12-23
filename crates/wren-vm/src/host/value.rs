@@ -20,7 +20,7 @@ use crate::vm::Vm;
 /// that.
 #[derive(Clone, Copy)]
 pub struct Value<'a> {
-    raw: Raw,
+    pub(crate) raw: Raw,
     vm: &'a Vm,
 }
 
@@ -51,7 +51,7 @@ pub enum Kind {
 
 impl<'a> Value<'a> {
     #[inline(always)]
-    pub(super) fn new(vm: &'a Vm, raw: Raw) -> Self {
+    pub(crate) fn new(vm: &'a Vm, raw: Raw) -> Self {
         Self { raw, vm }
     }
 

@@ -13,6 +13,7 @@ use crate::loader::WINDOW;
 use crate::symbols::operator;
 use crate::value::{Id, Kind, Value};
 use crate::vm::{Config, FunctionId, Raised, Vm};
+use crate::watch;
 
 /// A function that is waiting for the one it called.
 #[derive(Clone, Copy)]
@@ -264,18 +265,31 @@ fn remainder(a: Value, b: Value) -> Option<Value> {
 /// Run the code from `next` on, until no fiber is left to run. If there is an error
 /// that no fiber catches, [`Vm::frames`] are left as they were at that time.
 pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
-    while let Err(Raised) = execute(vm, next) {
-        let mut stack = take(&mut vm.stack);
-        let caller = vm.unwind(&mut stack);
-        vm.stack = stack;
-        next = caller.ok_or(Raised)?;
+    if let Err(Raised) = vm.spend_call() {
+        vm.frames.push(next);
+        next = catch(vm)?;
+    }
+    while let Err(Raised) = watch::execute(vm, next) {
+        next = catch(vm)?;
     }
     Ok(())
 }
 
+/// Handle an error. Returns where the fiber that catches it continues.
+fn catch(vm: &mut Vm) -> Result<Frame, Raised> {
+    vm.debug_error();
+    let mut stack = take(&mut vm.stack);
+    let caller = vm.unwind(&mut stack);
+    vm.stack = stack;
+    caller.ok_or(Raised)
+}
+
 /// Run the code from `start` on, until a fiber fails or none is left to run.
+///
+/// There is a second instance of this for the budget and the debugger, which is
+/// slower. It is the one that is `WATCHED`. See [`watch`].
 #[inline(never)]
-fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
+pub(crate) fn execute<const WATCHED: bool>(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
     // Being local variables lets the compiler keep them in registers.
     let mut code = take(&mut vm.program.code);
     let mut stack = take(&mut vm.stack);
@@ -283,6 +297,11 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
     let mut ip = start.ip as usize;
     let mut base = start.base;
     let mut frame = window(&mut stack, base);
+    // The line that the debugger knows about.
+    let mut line = 0;
+    if WATCHED {
+        line = vm.line_before(closure, ip);
+    }
 
     let result = 'run: loop {
         /// Stop because of the error in `vm.error`.
@@ -300,6 +319,9 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 closure = next.closure;
                 ip = next.ip as usize;
                 base = next.base;
+                if WATCHED {
+                    line = vm.line_before(closure, ip);
+                }
                 if vm.error != Value::NULL {
                     fail!();
                 }
@@ -340,8 +362,22 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 outside!(vm.collect_garbage(closure, base))
             };
         }
+        /// Count a call or a loop iteration.
+        macro_rules! count {
+            () => {
+                if WATCHED && vm.spend_call().is_err() {
+                    fail!();
+                }
+            };
+        }
 
         let word: Word = code[ip];
+        if WATCHED && vm.is_new_line(word, ip) && vm.program.lines[ip] != line {
+            let before = line;
+            line = vm.program.lines[ip];
+            outside!(vm.debug_line(here!(), before));
+            frame = window(&mut stack, base);
+        }
         ip += 1;
         let (a, b, c) = (
             usize::from(word.a()),
@@ -508,6 +544,11 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         continue 'run;
                     }
                     op::LOOP => {
+                        count!();
+                        if WATCHED {
+                            // The next iteration is news, even if it is in the same line.
+                            line = 0;
+                        }
                         if vm.heap.should_collect() {
                             collect!();
                             frame = window(&mut stack, base);
@@ -695,6 +736,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                                 break 'enter (closure, start, position);
                             }
                             Method::Switch(action) => {
+                                count!();
                                 if vm.heap.should_collect() {
                                     collect!();
                                 }
@@ -724,6 +766,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                                 continue 'run;
                             }
                             Method::Foreign(_) => {
+                                count!();
                                 let next = vm.call_foreign(
                                     &mut stack,
                                     here!(),
@@ -753,6 +796,9 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         closure = caller.closure;
                         ip = caller.ip as usize;
                         base = caller.base;
+                        if WATCHED {
+                            line = vm.line_before(closure, ip);
+                        }
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
@@ -808,6 +854,11 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                         if let Some(callee) = outside!(vm.run_outside(word, closure, base)) {
                             break 'enter callee;
                         }
+                        // A foreign method can set a budget, or attach a debugger.
+                        if watch::IS_POSSIBLE && vm.is_watched() != WATCHED {
+                            vm.continue_at(here!());
+                            break 'run Ok(());
+                        }
                         frame = window(&mut stack, base);
                         continue 'run;
                     }
@@ -842,6 +893,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                     (closure, start, base + u32::from(at))
                 }
                 Method::Switch(action) => {
+                    count!();
                     let argument = if args == 0 {
                         Value::NULL
                     } else {
@@ -870,6 +922,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
                 }
                 // Calls to `super` already failed if there is no method.
                 Method::Foreign(_) | Method::None => {
+                    count!();
                     let first = base + u32::from(at);
                     switch!(Some(vm.call_foreign(
                         &mut stack,
@@ -883,6 +936,7 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
             }
         };
 
+        count!();
         if vm.heap.should_collect() {
             collect!();
         }
@@ -893,6 +947,9 @@ fn execute(vm: &mut Vm, start: Frame) -> Result<(), Raised> {
         closure = callee;
         ip = start as usize;
         base = callee_base;
+        if WATCHED {
+            line = watch::NO_LINE_YET;
+        }
         if stack.len() < base as usize + WINDOW {
             grow(&mut stack, base as usize + WINDOW);
         }
