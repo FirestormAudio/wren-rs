@@ -7,7 +7,6 @@
 //! - `LoadLocal(0..8)` specialization
 //! - Jump offset recalculation (instruction index → byte offset)
 //! - `Closure` upvalue inlining
-//! - `maxSlots` calculation
 
 use crate::compiler::Instruction;
 use crate::objects::{ObjFunction, UpvalueCapture};
@@ -98,8 +97,6 @@ pub fn serialize(
     let mut offset_map: Vec<usize> = Vec::with_capacity(instructions.len() + 1);
     // Pending jump patches: (byte offset of the 2-byte operand, rust instruction target index, is_backward).
     let mut jump_patches: Vec<(usize, usize, bool)> = Vec::new();
-    let mut stack_depth: i32 = 0;
-    let mut max_slots: i32 = 0;
     // Nested functions to serialize recursively.
     let mut nested_functions: Vec<(u16, SerializedFunction, ObjFunction)> = Vec::new();
 
@@ -110,94 +107,73 @@ pub fn serialize(
             // ── Loads ───────────────────────────────────────────────
             Instruction::LoadLocal(slot) => {
                 emit_load_local(&mut code, slot);
-                stack_depth += 1;
             }
             Instruction::LoadUpvalue(idx) => {
                 code.push(CODE_LOAD_UPVALUE);
                 code.push(idx);
-                stack_depth += 1;
             }
             Instruction::LoadModuleVar(idx) => {
                 code.push(CODE_LOAD_MODULE_VAR);
                 emit_u16(&mut code, idx);
-                stack_depth += 1;
             }
             Instruction::LoadFieldThis(field) => {
                 code.push(CODE_LOAD_FIELD_THIS);
                 code.push(field);
-                stack_depth += 1;
             }
             Instruction::LoadField(field) => {
                 code.push(CODE_LOAD_FIELD);
                 code.push(field);
-                // pops instance, pushes value → net 0
             }
 
             // ── Stores ──────────────────────────────────────────────
-            // Note: The C VM's STORE_LOCAL/UPVALUE/MODULE_VAR all peek
-            // (stack effect 0) — they write TOS to the target slot but
-            // do NOT pop the value.  The value remains on the stack.
             Instruction::StoreLocal(slot) => {
                 code.push(CODE_STORE_LOCAL);
                 code.push(slot);
-                // stack effect 0: value stays on stack
             }
             Instruction::StoreUpvalue(idx) => {
                 code.push(CODE_STORE_UPVALUE);
                 code.push(idx);
-                // stack effect 0
             }
             Instruction::StoreModuleVar(idx) => {
                 code.push(CODE_STORE_MODULE_VAR);
                 emit_u16(&mut code, idx);
-                // stack effect 0
             }
             Instruction::StoreFieldThis(field) => {
                 code.push(CODE_STORE_FIELD_THIS);
                 code.push(field);
-                // pops value, pushes value → net 0 (C semantics)
             }
             Instruction::StoreField(field) => {
                 code.push(CODE_STORE_FIELD);
                 code.push(field);
-                // pops instance+value, pushes value → net -1
-                stack_depth -= 1;
             }
 
             // ── Constants & stack ops ───────────────────────────────
             Instruction::Constant(idx) => {
                 code.push(CODE_CONSTANT);
                 emit_u16(&mut code, idx);
-                stack_depth += 1;
             }
             Instruction::Null => {
                 code.push(CODE_NULL);
-                stack_depth += 1;
             }
             Instruction::False => {
                 code.push(CODE_FALSE);
-                stack_depth += 1;
             }
             Instruction::True => {
                 code.push(CODE_TRUE);
-                stack_depth += 1;
             }
             Instruction::Pop => {
                 code.push(CODE_POP);
-                stack_depth -= 1;
             }
 
             // ── Calls ───────────────────────────────────────────────
             Instruction::Call(args, symbol) => {
                 code.push(CODE_CALL_0 + args);
                 emit_u16(&mut code, symbol);
-                stack_depth -= i32::from(args); // pops receiver + args, pushes result
             }
             Instruction::Super(args, symbol, superclass) => {
                 code.push(CODE_SUPER_0 + args);
                 emit_u16(&mut code, symbol);
                 emit_u16(&mut code, superclass);
-                stack_depth -= i32::from(args);
             }
 
             // ── Jumps ───────────────────────────────────────────────
@@ -223,7 +199,6 @@ pub fn serialize(
                 emit_u16(&mut code, 0); // placeholder
                 let target = i + 1 + offset as usize;
                 jump_patches.push((patch_pos, target, false));
-                stack_depth -= 1;
             }
             Instruction::And(offset) => {
                 code.push(CODE_AND);
@@ -231,7 +206,6 @@ pub fn serialize(
                 emit_u16(&mut code, 0); // placeholder
                 let target = i + 1 + offset as usize;
                 jump_patches.push((patch_pos, target, false));
-                // stack depth unchanged (short-circuit keeps the value)
             }
             Instruction::Or(offset) => {
                 code.push(CODE_OR);
@@ -254,7 +228,6 @@ pub fn serialize(
             Instruction::Closure(idx) => {
                 code.push(CODE_CLOSURE);
                 emit_u16(&mut code, idx);
-                stack_depth += 1;
 
                 // Inline upvalue capture bytes after the closure opcode.
                 // Look up the function in the constant pool.
@@ -287,50 +260,42 @@ pub fn serialize(
             Instruction::Class(num_fields) => {
                 code.push(CODE_CLASS);
                 code.push(num_fields);
-                // pops name + superclass, pushes class → net -1
-                stack_depth -= 1;
             }
             Instruction::ForeignClass => {
                 code.push(CODE_FOREIGN_CLASS);
-                stack_depth -= 1;
             }
             Instruction::MethodInstance(sym) => {
                 code.push(CODE_METHOD_INSTANCE);
                 emit_u16(&mut code, sym);
-                stack_depth -= 1; // pops closure, class stays
             }
             Instruction::MethodStatic(sym) => {
                 code.push(CODE_METHOD_STATIC);
                 emit_u16(&mut code, sym);
-                stack_depth -= 1;
             }
 
             // ── Modules ─────────────────────────────────────────────
             Instruction::ImportModule(idx) => {
                 code.push(CODE_IMPORT_MODULE);
                 emit_u16(&mut code, idx);
-                stack_depth += 1;
             }
             Instruction::ImportVariable(idx) => {
                 code.push(CODE_IMPORT_VARIABLE);
                 emit_u16(&mut code, idx);
-                // pops module name, pushes variable → net 0
             }
             Instruction::EndModule => {
                 code.push(CODE_END_MODULE);
             }
             Instruction::SetClassAttributes => {
                 code.push(CODE_END_CLASS);
-                stack_depth -= 2; // pops class + attributes
             }
         }
-
-        // Track max stack depth.
-        max_slots = max_slots.max(stack_depth);
     }
 
     // Record the end offset for the last instruction's target calculation.
     offset_map.push(code.len());
+
+    // The compiler rejects jumps that are too long based on this size.
+    debug_assert_eq!(code.len(), function.code_size, "wrong instruction size");
 
     // Second pass: patch jump offsets.
     for (patch_pos, target_instr, is_backward) in &jump_patches {
@@ -344,12 +309,14 @@ pub fn serialize(
         let offset = if *is_backward {
             // Loop: offset = (byte position after the jump instruction) - target_byte
             let after_jump = patch_pos + 2;
-            (after_jump - target_byte) as u16
+            u16::try_from(after_jump - target_byte)
         } else {
             // Forward jump: offset = target_byte - (byte position after the jump instruction)
             let after_jump = patch_pos + 2;
-            (target_byte - after_jump) as u16
+            u16::try_from(target_byte - after_jump)
         };
+
+        let offset = offset.expect("the compiler checks how far jumps go");
 
         code[*patch_pos] = (offset >> 8) as u8;
         code[*patch_pos + 1] = (offset & 0xFF) as u8;
@@ -406,9 +373,7 @@ pub fn serialize(
 
     SerializedFunction {
         code,
-        // +1 because the C VM's maxSlots includes slot 0 (receiver),
-        // which stack_depth doesn't count.
-        max_slots: (max_slots + 1).max(1),
+        max_slots: function.max_slots,
         nested_functions,
         source_lines,
         debug_locals,
@@ -473,13 +438,14 @@ mod tests {
         let function_pool = FunctionPool::new();
         let function = ObjFunction {
             arity: 0,
-            upvalue_count: 0,
             upvalue_captures: vec![],
             instructions: vec![Instruction::Null, Instruction::Return],
             constants: vec![],
-            name: None,
+            name: String::new(),
             source_spans: vec![Span::point(0), Span::point(2)],
             debug_locals: vec![],
+            max_slots: 2,
+            code_size: 2,
         };
         // "a\nb\nc": line starts at offsets 0, 2, 4.
         let table = LineTable::new("a\nb\nc");
@@ -520,18 +486,19 @@ mod tests {
         let function_pool = FunctionPool::new();
         let function = ObjFunction {
             arity: 0,
-            upvalue_count: 0,
             upvalue_captures: vec![],
             instructions: vec![Instruction::Null, Instruction::Return],
             constants: vec![],
-            name: None,
+            name: String::new(),
             source_spans: vec![],
             debug_locals: vec![],
+            max_slots: 2,
+            code_size: 2,
         };
 
         let result = serialize(&function, &function_pool, &LineTable::empty());
         assert_eq!(result.code, vec![CODE_NULL, CODE_RETURN, CODE_END]);
-        assert_eq!(result.max_slots, 2); // 1 (peak stack_depth) + 1 (receiver slot 0)
+        assert_eq!(result.max_slots, 2);
     }
 
     #[test]
@@ -540,11 +507,10 @@ mod tests {
         let function_pool = FunctionPool::new();
         let function = ObjFunction {
             arity: 0,
-            upvalue_count: 0,
             upvalue_captures: vec![],
             instructions: vec![Instruction::Null, Instruction::Null, Instruction::Return],
             constants: vec![],
-            name: None,
+            name: String::new(),
             source_spans: vec![],
             // Local lives across instructions 1..=2 (instruction-index space).
             debug_locals: vec![DebugLocal {
@@ -553,6 +519,8 @@ mod tests {
                 start: 1,
                 end: 3,
             }],
+            max_slots: 3,
+            code_size: 3,
         };
         let table = LineTable::empty();
         let result = serialize(&function, &function_pool, &table);

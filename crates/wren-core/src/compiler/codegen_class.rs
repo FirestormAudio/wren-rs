@@ -11,6 +11,7 @@ use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
 use crate::compiler::Instruction;
+use crate::objects::UpvalueCapture;
 use crate::value::Value;
 
 use super::types::MethodSignature;
@@ -44,8 +45,12 @@ impl Compiler<'_> {
         }
 
         // Placeholder Class instruction (field count patched later)
-        let class_instruction_index = self.bytecode.len();
-        self.emit_at(Instruction::Class(0), span);
+        let class_instruction_index = self.code.len();
+        if class.is_foreign {
+            self.emit_at(Instruction::ForeignClass, span);
+        } else {
+            self.emit_at(Instruction::Class(0), span);
+        }
 
         // Define class variable
         let class_variable = if self.scope_depth >= 0 {
@@ -92,18 +97,15 @@ impl Compiler<'_> {
             self.compile_method_ast(method);
         }
 
-        // Update Class instruction with actual field count, or replace
-        // with ForeignClass for foreign classes.
-        if class_instruction_index < self.bytecode.len() {
-            if class.is_foreign {
-                self.bytecode[class_instruction_index] = Instruction::ForeignClass;
-            } else {
-                let field_count = self
-                    .enclosing_class
-                    .as_ref()
-                    .map_or(0, |c| c.borrow().fields.len());
-                self.bytecode[class_instruction_index] = Instruction::Class(field_count as u8);
-            }
+        // Now that the methods are compiled, the number of fields is known.
+        if let Instruction::Class(field_count) =
+            &mut self.code.instructions[class_instruction_index]
+        {
+            let fields = self
+                .enclosing_class
+                .as_ref()
+                .map_or(0, |c| c.borrow().fields.len());
+            *field_count = fields as u8;
         }
 
         #[cfg(feature = "debug")]
@@ -255,10 +257,6 @@ impl Compiler<'_> {
         }
 
         // Compile method body
-        let mut function = crate::objects::ObjFunction::new();
-        function.arity = arity;
-        function.name = Some(signature_string.clone());
-
         let parent_in_function = self.in_function;
         self.push_scope();
 
@@ -308,13 +306,7 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        function.instructions = child_state.bytecode;
-        function.constants = child_state.constants;
-        function.source_spans = child_state.source_spans;
-        function.debug_locals = child_state.debug_locals;
-        function.upvalue_count = child_state.num_upvalues;
-
-        function.upvalue_captures = (0..child_state.num_upvalues)
+        let captures: Vec<_> = (0..child_state.num_upvalues)
             .map(|i| {
                 let is_local = child_state.upvalues[i].is_local;
                 let index = child_state.upvalues[i].index;
@@ -324,9 +316,9 @@ impl Compiler<'_> {
                     index
                 };
                 if is_local {
-                    crate::objects::UpvalueCapture::Local(stack_index as u8)
+                    UpvalueCapture::Local(stack_index as u8)
                 } else {
-                    crate::objects::UpvalueCapture::Upvalue(stack_index as u8)
+                    UpvalueCapture::Upvalue(stack_index as u8)
                 }
             })
             .collect();
@@ -341,9 +333,7 @@ impl Compiler<'_> {
             }
         }
 
-        let function_value = self.vm.store_function(function);
-        let constant_index = self.make_constant(function_value);
-        self.emit_at(Instruction::Closure(constant_index), span);
+        self.emit_closure(child_state.code, signature_string, arity, captures, span);
 
         // Load class and emit MethodInstance/MethodStatic
         if symbol <= 0xffff {
@@ -456,16 +446,8 @@ impl Compiler<'_> {
         let constructor_sig_string = constructor_signature.to_signature_string();
         let constructor_symbol = self.vm.intern_method(&constructor_sig_string);
 
-        let mut constructor_fn = crate::objects::ObjFunction::new();
-        constructor_fn.arity = arity;
-        constructor_fn.name = Some(constructor_sig_string.clone());
-
-        // Save and swap bytecode
-        let saved_bytecode = core::mem::take(&mut self.bytecode);
-        let saved_constants = core::mem::take(&mut self.constants);
-        let saved_source_spans = core::mem::take(&mut self.source_spans);
-        let saved_debug_locals = core::mem::take(&mut self.debug_locals);
-        let saved_open_locals = core::mem::take(&mut self.open_locals);
+        // The wrapper is compiled in the scope of the class, but has its own code.
+        let class_code = core::mem::take(&mut self.code);
 
         let is_foreign_class = self
             .enclosing_class
@@ -484,30 +466,14 @@ impl Compiler<'_> {
         self.emit_at(Instruction::Call(arity as u8, init_symbol as u16), span);
         self.emit_at(Instruction::Return, span);
 
-        let ctor_bytecode = core::mem::take(&mut self.bytecode);
-        let ctor_constants = core::mem::take(&mut self.constants);
-        let ctor_spans = core::mem::take(&mut self.source_spans);
-        // The synthetic constructor wrapper declares no locals, so there should
-        // be nothing still open when we take its debug info.
-        debug_assert!(self.open_locals.is_empty());
-        let ctor_debug_locals = core::mem::take(&mut self.debug_locals);
-
-        constructor_fn.instructions = ctor_bytecode;
-        constructor_fn.constants = ctor_constants;
-        constructor_fn.source_spans = ctor_spans;
-        constructor_fn.debug_locals = ctor_debug_locals;
-        constructor_fn.upvalue_count = 0;
-
-        // Restore
-        self.bytecode = saved_bytecode;
-        self.constants = saved_constants;
-        self.source_spans = saved_source_spans;
-        self.debug_locals = saved_debug_locals;
-        self.open_locals = saved_open_locals;
-
-        let constructor_value = self.vm.store_function(constructor_fn);
-        let constructor_constant = self.make_constant(constructor_value);
-        self.emit_at(Instruction::Closure(constructor_constant), span);
+        let constructor_code = core::mem::replace(&mut self.code, class_code);
+        self.emit_closure(
+            constructor_code,
+            constructor_sig_string,
+            arity,
+            Vec::new(),
+            span,
+        );
 
         if constructor_symbol <= 0xffff {
             self.load_class_for_method(span);

@@ -189,3 +189,87 @@ pub enum Instruction {
     /// Stack: `[class, attributes] -> []`
     SetClassAttributes,
 }
+
+impl Instruction {
+    /// Size of the encoded instruction in bytes. For `Closure`, this excludes
+    /// the captures that follow it.
+    pub(crate) fn size(self) -> usize {
+        match self {
+            Self::LoadLocal(slot) if slot <= 8 => 1,
+            Self::Null
+            | Self::False
+            | Self::True
+            | Self::Pop
+            | Self::CloseUpvalue
+            | Self::Return
+            | Self::Construct
+            | Self::ForeignConstruct
+            | Self::ForeignClass
+            | Self::EndModule
+            | Self::SetClassAttributes => 1,
+            Self::LoadLocal(_)
+            | Self::LoadUpvalue(_)
+            | Self::LoadFieldThis(_)
+            | Self::LoadField(_)
+            | Self::StoreLocal(_)
+            | Self::StoreUpvalue(_)
+            | Self::StoreFieldThis(_)
+            | Self::StoreField(_)
+            | Self::Class(_) => 2,
+            Self::LoadModuleVar(_)
+            | Self::StoreModuleVar(_)
+            | Self::Constant(_)
+            | Self::Call(..)
+            | Self::Jump(_)
+            | Self::Loop(_)
+            | Self::JumpIf(_)
+            | Self::And(_)
+            | Self::Or(_)
+            | Self::Closure(_)
+            | Self::MethodInstance(_)
+            | Self::MethodStatic(_)
+            | Self::ImportModule(_)
+            | Self::ImportVariable(_) => 3,
+            Self::Super(..) => 5,
+        }
+    }
+
+    /// How many slots the instruction adds to the stack, as listed in the C
+    /// VM's `wren_opcodes.h`. For `And` and `Or`, this is when they don't jump.
+    pub(crate) fn stack_effect(self) -> i32 {
+        match self {
+            Self::LoadLocal(_)
+            | Self::LoadUpvalue(_)
+            | Self::LoadModuleVar(_)
+            | Self::LoadFieldThis(_)
+            | Self::Constant(_)
+            | Self::Null
+            | Self::False
+            | Self::True
+            | Self::Closure(_)
+            | Self::EndModule
+            | Self::ImportModule(_)
+            | Self::ImportVariable(_) => 1,
+            Self::LoadField(_)
+            | Self::StoreLocal(_)
+            | Self::StoreUpvalue(_)
+            | Self::StoreModuleVar(_)
+            | Self::StoreFieldThis(_)
+            | Self::Jump(_)
+            | Self::Loop(_)
+            | Self::Return
+            | Self::Construct
+            | Self::ForeignConstruct => 0,
+            Self::StoreField(_)
+            | Self::Pop
+            | Self::JumpIf(_)
+            | Self::And(_)
+            | Self::Or(_)
+            | Self::CloseUpvalue
+            | Self::Class(_)
+            | Self::ForeignClass => -1,
+            Self::MethodInstance(_) | Self::MethodStatic(_) | Self::SetClassAttributes => -2,
+            Self::Call(args, _) | Self::Super(args, ..) => -i32::from(args),
+        }
+    }
+}

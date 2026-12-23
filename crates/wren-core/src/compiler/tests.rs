@@ -49,7 +49,7 @@ impl CompilationContext for TestContext {
         unsafe { &*std::ptr::addr_of!(*self.functions.borrow()) }
     }
 
-    fn store_function(&self, function: crate::objects::ObjFunction) -> Value {
+    fn store_function(&self, function: ObjFunction) -> Value {
         let id = self.functions.borrow_mut().store(function);
         Value::Function(id)
     }
@@ -114,11 +114,15 @@ impl CompilationContext for TestContext {
     }
 }
 
+fn compile(ctx: &TestContext, source: &str) -> (Vec<Instruction>, Vec<Value>) {
+    let function = Compiler::compile(ctx, source).unwrap().function;
+    (function.instructions, function.constants)
+}
+
 #[test]
 fn test_compiler_number_literal() {
     let ctx = TestContext::new();
-    let result = Compiler::compile(&ctx, "42\n").unwrap();
-    let (bytecode, constants, _source_spans, _, _) = result;
+    let (bytecode, constants) = compile(&ctx, "42\n");
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -128,15 +132,15 @@ fn test_compiler_number_literal() {
 #[test]
 fn test_compiler_boolean_literals() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "true\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "true\n");
     assert_eq!(constants.len(), 0);
     assert!(!bytecode.is_empty());
 
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "false\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "false\n");
     assert_eq!(constants.len(), 0);
     assert!(!bytecode.is_empty());
 
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "null\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "null\n");
     assert_eq!(constants.len(), 0);
     assert!(!bytecode.is_empty());
 }
@@ -144,7 +148,7 @@ fn test_compiler_boolean_literals() {
 #[test]
 fn test_compiler_grouping() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "(42)\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "(42)\n");
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -154,7 +158,7 @@ fn test_compiler_grouping() {
 #[test]
 fn test_compiler_var_declaration() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "var x = 42\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "var x = 42\n");
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -164,7 +168,7 @@ fn test_compiler_var_declaration() {
 #[test]
 fn test_compiler_var_reference() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "var x = 10\nx\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "var x = 10\nx\n");
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(10.0));
@@ -174,7 +178,7 @@ fn test_compiler_var_reference() {
 #[test]
 fn test_compiler_return_statement() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "return 42\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "return 42\n");
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(42.0));
@@ -184,7 +188,7 @@ fn test_compiler_return_statement() {
 #[test]
 fn test_compiler_expression_statement() {
     let ctx = TestContext::new();
-    let (bytecode, _, _, _, _) = Compiler::compile(&ctx, "42\n").unwrap();
+    let (bytecode, _) = compile(&ctx, "42\n");
 
     assert!(!bytecode.is_empty());
 }
@@ -192,7 +196,7 @@ fn test_compiler_expression_statement() {
 #[test]
 fn test_compiler_block() {
     let ctx = TestContext::new();
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, "{\nvar x = 5\n}\n").unwrap();
+    let (bytecode, constants) = compile(&ctx, "{\nvar x = 5\n}\n");
 
     assert_eq!(constants.len(), 1);
     assert_eq!(constants[0], Value::number(5.0));
@@ -203,7 +207,7 @@ fn test_compiler_block() {
 fn test_compiler_scope() {
     let ctx = TestContext::new();
     let code = "{\nvar x = 1\n{\nvar y = 2\n}\n}\n";
-    let (bytecode, constants, _, _, _) = Compiler::compile(&ctx, code).unwrap();
+    let (bytecode, constants) = compile(&ctx, code);
 
     assert_eq!(constants.len(), 2);
     assert!(!bytecode.is_empty());
@@ -222,7 +226,7 @@ fn emits_class_field_names_when_attached() {
     // Pre-register "Object" as a core variable so the class superclass lookup succeeds.
     ctx.define_module_variable("Object");
     let src = "class Point {\n  construct new(x, y) {\n    _x = x\n    _y = y\n  }\n}\n";
-    let (_i, _c, _s, _locals, classes) = Compiler::compile(&ctx, src).unwrap();
+    let classes = Compiler::compile(&ctx, src).unwrap().debug_classes;
 
     uninstall();
 
@@ -253,7 +257,7 @@ fn emits_debug_locals_for_block_locals_when_attached() {
 
     let ctx = TestContext::new();
     let src = "{\n  var a = 1\n  var b = 2\n}\n";
-    let (_instrs, _consts, _spans, debug_locals, _) = Compiler::compile(&ctx, src).unwrap();
+    let debug_locals = Compiler::compile(&ctx, src).unwrap().function.debug_locals;
 
     uninstall();
 
@@ -263,4 +267,52 @@ fn emits_debug_locals_for_block_locals_when_attached() {
     for d in &debug_locals {
         assert!(d.start <= d.end, "range inverted for {}", d.name);
     }
+}
+
+fn max_slots(source: &str) -> i32 {
+    let ctx = TestContext::new();
+    Compiler::compile(&ctx, source).unwrap().function.max_slots
+}
+
+#[test]
+fn max_slots_covers_the_deepest_point() {
+    // The receiver, and the values the module ends with.
+    assert_eq!(max_slots(""), 3);
+    assert_eq!(max_slots("1 + (2 + (3 + 4))"), 5);
+    // Nothing is left on the stack by any of these.
+    assert_eq!(
+        max_slots("import \"m\" for A, B, C, D\n1 + (2 + (3 + 4))"),
+        5
+    );
+    // The locals are still there after the `break`.
+    assert_eq!(
+        max_slots("while (true) {\nvar a = 1\nvar b = 2\nif (a) break\n1 + (2 + 3)\n}"),
+        6
+    );
+}
+
+#[test]
+fn jumps_are_limited_by_encoded_size() {
+    let errors = |source: &str| -> Vec<(usize, String)> {
+        match Compiler::compile(&TestContext::new(), source) {
+            Ok(_) => Vec::new(),
+            Err(WrenError::Compile { diagnostics, .. }) => diagnostics
+                .into_iter()
+                .map(|d| (d.span.start_line_col(source).0, d.message))
+                .collect(),
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let too_far = |line| vec![(line, "Too much code to jump over.".to_string())];
+
+    // `null` as a statement takes two bytes, and the jump over `else` three.
+    let body = |n: usize| "null\n".repeat(n);
+    let if_else = |n| format!("if (true) {{\n{}}} else {{\n1\n}}", body(n));
+    assert_eq!(errors(&if_else(32_766)), vec![]);
+    assert_eq!(errors(&if_else(32_767)), too_far(32_769));
+
+    // The jump back also covers `true` and the jump out of the loop.
+    let with_break = |n| format!("while (true) {{\nbreak\n{}}}", body(n));
+    assert_eq!(errors(&with_break(32_762)), vec![]);
+    assert_eq!(errors(&with_break(32_763)), too_far(32_766));
 }

@@ -8,6 +8,7 @@ use wren_syntax::ast::*;
 use wren_syntax::span::Span;
 
 use crate::compiler::Instruction;
+use crate::objects::UpvalueCapture;
 use crate::value::Value;
 
 use super::types::MethodSignature;
@@ -89,15 +90,15 @@ impl Compiler<'_> {
             }
             ExprKind::LogicalAnd { left, right } => {
                 self.compile_expr_ast(left);
-                let jump = self.emit_jump_at(Instruction::And(0xFFFF), span);
+                let jump = self.emit_jump(Instruction::And(0), span);
                 self.compile_expr_ast(right);
-                self.patch_jump(jump);
+                self.patch_jump(jump, right.span);
             }
             ExprKind::LogicalOr { left, right } => {
                 self.compile_expr_ast(left);
-                let jump = self.emit_jump_at(Instruction::Or(0xFFFF), span);
+                let jump = self.emit_jump(Instruction::Or(0), span);
                 self.compile_expr_ast(right);
-                self.patch_jump(jump);
+                self.patch_jump(jump, right.span);
             }
             ExprKind::Is { value, type_expr } => {
                 self.compile_expr_ast(value);
@@ -110,12 +111,12 @@ impl Compiler<'_> {
                 else_expr,
             } => {
                 self.compile_expr_ast(condition);
-                let if_jump = self.emit_jump_at(Instruction::JumpIf(0xFFFF), span);
+                let if_jump = self.emit_jump(Instruction::JumpIf(0), span);
                 self.compile_expr_ast(then_expr);
-                let else_jump = self.emit_jump_at(Instruction::Jump(0xFFFF), span);
-                self.patch_jump(if_jump);
+                let else_jump = self.emit_jump(Instruction::Jump(0), span);
+                self.patch_jump(if_jump, then_expr.span);
                 self.compile_expr_ast(else_expr);
-                self.patch_jump(else_jump);
+                self.patch_jump(else_jump, else_expr.span);
             }
             ExprKind::DotCall {
                 receiver,
@@ -472,9 +473,8 @@ impl Compiler<'_> {
                     is_upvalue: false,
                 });
                 self.ancestors[ancestor_idx]
-                    .bytecode
-                    .push(Instruction::Null);
-                self.ancestors[ancestor_idx].source_spans.push(span);
+                    .code
+                    .push(Instruction::Null, span);
             }
         }
     }
@@ -552,13 +552,13 @@ impl Compiler<'_> {
         let signature =
             MethodSignature::new(String::from(method_name), sig_type, arg_count as usize);
         let signature_string = signature.to_signature_string();
-        let method_symbol = self.vm.intern_method(&signature_string);
+        let method_symbol = self.method_symbol(&signature_string);
 
         if arg_count > MAX_ARGUMENTS {
             self.error_at_span(span, "Too many arguments");
             return;
         }
-        let instruction = Instruction::Call(arg_count, method_symbol as u16);
+        let instruction = Instruction::Call(arg_count, method_symbol);
         self.emit_at(instruction, span);
     }
 
@@ -702,7 +702,7 @@ impl Compiler<'_> {
     ) {
         // Use the enclosing method's signature type for the super call
         let signature_string = enclosing_sig.to_signature_string();
-        let method_symbol = self.vm.intern_method(&signature_string);
+        let method_symbol = self.method_symbol(&signature_string);
 
         if arg_count > MAX_ARGUMENTS {
             self.error_at_span(span, "Too many arguments");
@@ -711,7 +711,7 @@ impl Compiler<'_> {
         // The superclass is filled in when the method is bound. Every super call
         // in a function has the same one, so they can share a constant.
         let superclass = self.make_constant(Value::Null);
-        let instruction = Instruction::Super(arg_count, method_symbol as u16, superclass);
+        let instruction = Instruction::Super(arg_count, method_symbol, superclass);
         self.emit_at(instruction, span);
     }
 
@@ -733,7 +733,7 @@ impl Compiler<'_> {
         let signature =
             MethodSignature::new(String::from(method_name), sig_type, arg_count as usize);
         let signature_string = signature.to_signature_string();
-        let method_symbol = self.vm.intern_method(&signature_string);
+        let method_symbol = self.method_symbol(&signature_string);
 
         if arg_count > MAX_ARGUMENTS {
             self.error_at_span(span, "Too many arguments");
@@ -742,17 +742,13 @@ impl Compiler<'_> {
         // The superclass is filled in when the method is bound. Every super call
         // in a function has the same one, so they can share a constant.
         let superclass = self.make_constant(Value::Null);
-        let instruction = Instruction::Super(arg_count, method_symbol as u16, superclass);
+        let instruction = Instruction::Super(arg_count, method_symbol, superclass);
         self.emit_at(instruction, span);
     }
 
     // ─── Block / Closure ──────────────────────────────────────────────
 
     fn compile_block_ast(&mut self, block: &BlockExpr, span: Span) {
-        let mut function = crate::objects::ObjFunction::new();
-        function.arity = block.params.len();
-        function.name = Some(String::from("<block>"));
-
         let parent_in_function = self.in_function;
         self.push_scope();
         self.begin_scope();
@@ -784,13 +780,7 @@ impl Compiler<'_> {
 
         let child_state = self.pop_scope();
 
-        function.instructions = child_state.bytecode;
-        function.constants = child_state.constants;
-        function.source_spans = child_state.source_spans;
-        function.debug_locals = child_state.debug_locals;
-        function.upvalue_count = child_state.num_upvalues;
-
-        function.upvalue_captures = (0..child_state.num_upvalues)
+        let captures: Vec<_> = (0..child_state.num_upvalues)
             .map(|i| {
                 let is_local = child_state.upvalues[i].is_local;
                 let index = child_state.upvalues[i].index;
@@ -800,9 +790,9 @@ impl Compiler<'_> {
                     index
                 };
                 if is_local {
-                    crate::objects::UpvalueCapture::Local(stack_index as u8)
+                    UpvalueCapture::Local(stack_index as u8)
                 } else {
-                    crate::objects::UpvalueCapture::Upvalue(stack_index as u8)
+                    UpvalueCapture::Upvalue(stack_index as u8)
                 }
             })
             .collect();
@@ -817,9 +807,13 @@ impl Compiler<'_> {
             }
         }
 
-        let function_value = self.vm.store_function(function);
-        let constant_index = self.make_constant(function_value);
-        self.emit_at(Instruction::Closure(constant_index), span);
+        self.emit_closure(
+            child_state.code,
+            String::from("<block>"),
+            block.params.len(),
+            captures,
+            span,
+        );
     }
 }
 

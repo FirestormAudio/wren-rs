@@ -5,7 +5,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use crate::compiler::Instruction;
+use super::code::{Code, Jump, Label};
 use crate::value::Value;
 use wren_syntax::ast::Diagnostic;
 
@@ -324,9 +324,10 @@ impl ClassInfo {
 
 /// Loop tracking information for break/continue statements
 pub(crate) struct Loop {
-    pub(crate) start: usize,
-    pub(crate) exit_jump: usize,
-    pub(crate) body: usize,
+    pub(crate) start: Label,
+    /// The jump out of the loop when its condition is false.
+    pub(crate) exit_jump: Option<Jump>,
+    pub(crate) breaks: Vec<Jump>,
     pub(crate) scope_depth: i32,
     pub(crate) enclosing: Option<Box<Loop>>,
 }
@@ -349,12 +350,7 @@ pub(crate) struct ModuleVariable {
 /// restored. This replaces the old `parent: *mut Compiler` raw pointer chain
 /// with a fully safe, index-based approach.
 pub(crate) struct CompilerState<'src> {
-    pub(crate) bytecode: Vec<Instruction>,
-    pub(crate) constants: Vec<Value>,
-    pub(crate) source_spans: Vec<wren_syntax::span::Span>,
-    pub(crate) debug_locals: Vec<DebugLocal>,
-    /// Currently-open locals: (name, slot, start_ip) awaiting a scope close.
-    pub(crate) open_locals: Vec<(String, u8, u32)>,
+    pub(crate) code: Code,
     pub(crate) locals: Vec<Local>,
     pub(crate) scope_depth: i32,
     pub(crate) upvalues: [CompilerUpvalue; MAX_UPVALUES],

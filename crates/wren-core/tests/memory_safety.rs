@@ -213,3 +213,34 @@ fn deeply_nested_source_is_a_compile_error_rather_than_a_crash() {
         assert!(accepted > 100, "only {accepted} levels: {}", shape(3));
     }
 }
+
+/// The VM reserves stack for a call based on what the compiler says it needs.
+#[test]
+fn imports_and_breaks_do_not_shrink_the_stack() {
+    const N: usize = 200;
+    let deep_list = format!("{}0{}", "[1, ".repeat(150), "]".repeat(150));
+
+    let module: String = (0..N).map(|i| format!("var V{i} = {i}\n")).collect();
+    let imports: String = (0..N).map(|i| format!("import \"m\" for V{i}\n")).collect();
+    let mut vm = CWrenVm::with_modules(
+        |_| {},
+        |_, name| Some(name.to_string()),
+        move |_| Some(module.clone()),
+    );
+    vm.interpret("main", &format!("{imports}var list = {deep_list}"))
+        .unwrap();
+
+    let locals: String = (0..N).map(|i| format!("var v{i} = {i}\n")).collect();
+    let (result, output) = run(&format!(
+        "Fn.new {{
+while (true) {{
+{locals}if (v1 == 2) break
+if (v1 == 3) break
+var list = {deep_list}
+System.print(list.count)
+break
+}}
+}}.call()"
+    ));
+    assert_eq!((result, output.as_str()), (Ok(()), "2\n"));
+}

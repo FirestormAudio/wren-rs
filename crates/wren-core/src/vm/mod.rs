@@ -46,12 +46,11 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::sync::{Arc, Mutex};
 
-use crate::compiler::{Compiler, Instruction};
+use crate::compiler::Compiler;
 use crate::foreign::{Finalizer, ForeignClassRegistry, ForeignMethodRegistry, RawVm, WrenSlotApi};
 use crate::objects::ObjFunction;
 use crate::value::Value;
 use wren_syntax::ast::Diagnostic;
-use wren_syntax::Span;
 
 use self::context::CBackendContext;
 use self::ffi::WrenInterpretResult;
@@ -79,23 +78,10 @@ pub enum CBackendError {
     InvalidModuleName(String),
 }
 
-impl std::fmt::Display for CBackendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CompileError { message, .. } => write!(f, "compile error: {message}"),
-            Self::RuntimeError(msg) => write!(f, "runtime error: {msg}"),
-            Self::NullPointer(ctx) => write!(f, "null pointer: {ctx}"),
-            Self::InvalidModuleName(name) => write!(f, "invalid module name: {name:?}"),
-        }
-    }
-}
-
-impl std::error::Error for CBackendError {}
-
-impl From<crate::error::WrenError> for CBackendError {
-    fn from(e: crate::error::WrenError) -> Self {
+impl From<crate::WrenError> for CBackendError {
+    fn from(e: crate::WrenError) -> Self {
         match e {
-            crate::error::WrenError::Compile {
+            crate::WrenError::Compile {
                 diagnostics,
                 source,
                 ..
@@ -108,11 +94,24 @@ impl From<crate::error::WrenError> for CBackendError {
                 diagnostics,
                 source,
             },
-            crate::error::WrenError::Runtime { message } => Self::RuntimeError(message),
-            crate::error::WrenError::Foreign(msg) => Self::RuntimeError(msg),
+            crate::WrenError::Runtime { message } => Self::RuntimeError(message),
+            crate::WrenError::Foreign(msg) => Self::RuntimeError(msg),
         }
     }
 }
+
+impl std::fmt::Display for CBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CompileError { message, .. } => write!(f, "compile error: {message}"),
+            Self::RuntimeError(msg) => write!(f, "runtime error: {msg}"),
+            Self::NullPointer(ctx) => write!(f, "null pointer: {ctx}"),
+            Self::InvalidModuleName(name) => write!(f, "invalid module name: {name:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CBackendError {}
 
 /// Result type for C backend operations.
 pub type Result<T> = std::result::Result<T, CBackendError>;
@@ -321,61 +320,35 @@ unsafe extern "C" fn compile_module_trampoline(
         }
     };
 
-    log::debug!(
-        "compile_module_trampoline: source_len={} bytes",
-        source_str.len()
-    );
-
-    // Create a compilation context targeting this C module.
-    let ctx = unsafe { CBackendContext::new(vm, c_module) };
-
-    // Compile with the Rust compiler.
-    let (instructions, constants, spans, debug_locals, _debug_classes) =
-        match Compiler::compile(&ctx, source_str) {
-            Ok(result) => result,
-            Err(e) => {
-                log::error!("Rust compile error in imported module: {e}");
-                return std::ptr::null_mut();
-            }
-        };
-
-    log::debug!(
-        "compile_module_trampoline: compile ok, {} instructions, {} constants",
-        instructions.len(),
-        constants.len()
-    );
-
-    // Build the ObjFunction IR.
-    let function = ObjFunction {
-        arity: 0,
-        upvalue_count: 0,
-        upvalue_captures: vec![],
-        instructions,
-        constants,
-        name: None,
-        source_spans: spans,
-        debug_locals,
-    };
-
-    // Serialize to C bytecode with correct source line numbers.
-    // Using LineTable::new(source_str) ensures shimDebugCurrentLine returns
-    // meaningful line numbers for imported modules, enabling breakpoints there.
-    let function_pool = ctx.function_pool_inner();
-    let serialized = serialize::serialize(
-        &function,
-        &function_pool,
-        &serialize::LineTable::new(source_str),
-    );
-
-    // Build the C ObjFn tree.
-    let string_pool = ctx.string_pool_inner();
-    match unsafe { build_c_function_static(vm, c_module, &function, &serialized, &string_pool) } {
+    match unsafe { compile_source(vm, c_module, source_str) } {
         Ok(c_fn) => c_fn,
         Err(e) => {
-            log::error!("Failed to build C function for imported module: {e}");
+            log::error!("Could not compile imported module: {e}");
             std::ptr::null_mut()
         }
     }
+}
+
+/// Compile `source` as the top-level code of `c_module`. The result is not
+/// rooted.
+unsafe fn compile_source(
+    vm: *mut ffi::WrenVM,
+    c_module: *mut ffi::ObjModule,
+    source: &str,
+) -> Result<*mut ffi::ObjFn> {
+    let ctx = unsafe { CBackendContext::new(vm, c_module) };
+    let unit = Compiler::compile(&ctx, source)?;
+
+    #[cfg(feature = "debug")]
+    debug::register_class_fields(unit.debug_classes);
+
+    let serialized = serialize::serialize(
+        &unit.function,
+        &ctx.function_pool_inner(),
+        &serialize::LineTable::new(source),
+    );
+    let string_pool = ctx.string_pool_inner();
+    unsafe { build_c_function_static(vm, c_module, &unit.function, &serialized, &string_pool) }
 }
 
 /// Build a C `ObjFn` tree from serialized bytecode (free function version).
@@ -414,7 +387,7 @@ unsafe fn new_c_function(
             c_module,
             serialized.max_slots,
             function.arity as c_int,
-            function.upvalue_count as c_int,
+            function.upvalue_captures.len() as c_int,
         )
     };
     if c_fn.is_null() {
@@ -433,10 +406,9 @@ unsafe fn fill_c_function(
     string_pool: &crate::pools::StringPool,
 ) -> Result<()> {
     // Set debug name.
-    if let Some(ref name) = function.name {
-        unsafe {
-            ffi::shimSetFunctionName(vm, c_fn, name.as_ptr().cast(), name.len() as c_int);
-        }
+    let name = &function.name;
+    unsafe {
+        ffi::shimSetFunctionName(vm, c_fn, name.as_ptr().cast(), name.len() as c_int);
     }
 
     // Add constants.
@@ -806,127 +778,26 @@ impl CWrenVm {
             return Err(CBackendError::NullPointer("shimGetOrCreateModule"));
         }
 
-        // 2. Create a compilation context targeting the C VM.
-        let ctx = unsafe { CBackendContext::new(self.vm, c_module) };
+        // 2. Compile with the Rust frontend.
+        let c_fn = unsafe { compile_source(self.vm, c_module, source)? };
 
-        // 3. Compile with the Rust frontend.
-        #[allow(unused_variables)]
-        let (instructions, constants, spans, debug_locals, debug_classes) =
-            Compiler::compile(&ctx, source).map_err(|e| {
-                // Preserve structured diagnostics when available.
-                if let crate::WrenError::Compile {
-                    diagnostics,
-                    source: src,
-                    ..
-                } = e
-                {
-                    CBackendError::CompileError {
-                        message: diagnostics
-                            .iter()
-                            .map(|d| d.message.clone())
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                        diagnostics,
-                        source: src,
-                    }
-                } else {
-                    CBackendError::CompileError {
-                        message: format!("{e}"),
-                        diagnostics: Vec::new(),
-                        source: source.to_string(),
-                    }
-                }
-            })?;
-
-        // 4. Build a temporary ObjFunction for serialization.
-        #[cfg(feature = "debug")]
-        debug::register_class_fields(debug_classes);
-
-        let function = ObjFunction {
-            arity: 0,
-            upvalue_count: 0,
-            upvalue_captures: vec![],
-            instructions,
-            constants,
-            name: Some(module_name.to_string()),
-            source_spans: spans,
-            debug_locals,
-        };
-
-        // 5. Serialize to C bytecode with real source line numbers.
-        let function_pool = ctx.function_pool_inner();
-        let line_table = serialize::LineTable::new(source);
-        let serialized = serialize::serialize(&function, &function_pool, &line_table);
-
-        // 6. Load into the C VM and execute.
-        let string_pool = ctx.string_pool_inner();
-        self.load_and_execute(c_module, &function, &serialized, &string_pool)
-    }
-
-    /// Execute pre-compiled Rust IR on the C VM.
-    pub fn interpret_bytecode(
-        &mut self,
-        module_name: &str,
-        instructions: Vec<Instruction>,
-        constants: Vec<Value>,
-        spans: Vec<Span>,
-        string_pool: &crate::pools::StringPool,
-        function_pool: &crate::pools::FunctionPool,
-    ) -> Result<()> {
-        let c_module_name = CString::new(module_name)
-            .map_err(|_| CBackendError::InvalidModuleName(module_name.to_string()))?;
-        let c_module = unsafe { ffi::shimGetOrCreateModule(self.vm, c_module_name.as_ptr()) };
-        if c_module.is_null() {
-            return Err(CBackendError::NullPointer("shimGetOrCreateModule"));
-        }
-
-        let function = ObjFunction {
-            arity: 0,
-            upvalue_count: 0,
-            upvalue_captures: vec![],
-            instructions,
-            constants,
-            name: Some(module_name.to_string()),
-            source_spans: spans,
-            debug_locals: Vec::new(),
-        };
-
-        let serialized =
-            serialize::serialize(&function, function_pool, &serialize::LineTable::empty());
-        self.load_and_execute(c_module, &function, &serialized, string_pool)
-    }
-
-    /// Load serialized bytecode into the C VM and execute it.
-    fn load_and_execute(
-        &mut self,
-        c_module: *mut ffi::ObjModule,
-        function: &ObjFunction,
-        serialized: &SerializedFunction,
-        string_pool: &crate::pools::StringPool,
-    ) -> Result<()> {
-        unsafe {
-            let c_fn =
-                build_c_function_static(self.vm, c_module, function, serialized, string_pool)?;
-
-            let result = ffi::shimRunClosure(self.vm, c_fn);
-
-            match result {
-                WrenInterpretResult::Success => Ok(()),
-                WrenInterpretResult::CompileError => Err(CBackendError::CompileError {
-                    message: "C VM compile error".into(),
-                    diagnostics: Vec::new(),
-                    source: String::new(),
-                }),
-                WrenInterpretResult::RuntimeError => {
-                    let msg = self
-                        .runtime_errors
-                        .lock()
-                        .unwrap()
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| "unknown runtime error".to_string());
-                    Err(CBackendError::RuntimeError(msg))
-                }
+        // 3. Execute on the C VM.
+        match unsafe { ffi::shimRunClosure(self.vm, c_fn) } {
+            WrenInterpretResult::Success => Ok(()),
+            WrenInterpretResult::CompileError => Err(CBackendError::CompileError {
+                message: "C VM compile error".into(),
+                diagnostics: Vec::new(),
+                source: String::new(),
+            }),
+            WrenInterpretResult::RuntimeError => {
+                let msg = self
+                    .runtime_errors
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "unknown runtime error".to_string());
+                Err(CBackendError::RuntimeError(msg))
             }
         }
     }
