@@ -985,7 +985,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             let mut count = 1;
             if reachable {
                 self.line = self.loader.line(function.source_spans[at].start);
-                self.count_long_code();
+                self.count_long_code(instructions[at]);
                 count = self.instruction(at);
                 if self.loader.is_debugged {
                     // The debugger finds each variable in its own slot, without tables
@@ -1036,9 +1036,11 @@ impl<'a, 'b> Translator<'a, 'b> {
 
     /// Code without loops and calls is not free either if there is much of it. So this
     /// adds a loop with nothing in it now and then. Debuggers would stop at those.
-    fn count_long_code(&mut self) {
+    fn count_long_code(&mut self, next: Instruction) {
         let is_long = self.code.len() - self.counted >= MAX_UNCOUNTED;
-        if cfg!(feature = "budget") && is_long && !self.loader.is_debugged {
+        // Nothing may come between a comparison and the jump that uses it.
+        let is_possible = !self.loader.is_debugged && !matches!(next, Instruction::JumpIf(_));
+        if cfg!(feature = "budget") && is_long && is_possible {
             self.emit(op::LOOP, 0, 0, 0, 0);
             self.counted = self.code.len();
         }

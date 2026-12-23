@@ -413,6 +413,33 @@ fn long_code_counts_each_time_it_runs() {
     assert!((1000..10_000).contains(&cost(5000)), "{}", cost(5000));
 }
 
+/// The instructions that count for the budget are added between those of the code.
+#[test]
+fn long_code_does_the_same_as_short_code() {
+    for before in 0..=100 {
+        let mut vm = vm();
+        let before = "x = 1\n".repeat(before);
+        let source = format!(
+            "var x
+            var f = Fn.new {{|n|
+                var log = []
+                {before}
+                if (n > 1) log.add(n)
+                if (n == x) log.add(1) else log.add(2)
+                for (i in 1..3) log.add(i * n)
+                while (n < 5) n = n + 1
+                log.add(n > 4 && n != 6 || x)
+                log.add(n >= 6 ? \"%(n) a\" : !log.isEmpty)
+                return log.toString
+            }}
+            var result = f.call(2)"
+        );
+        vm.interpret("main", &source).unwrap();
+        let result: String = vm.variable("main", "result").unwrap().to().unwrap();
+        assert_eq!(result, "[2, 2, 2, 4, 6, true, true]");
+    }
+}
+
 #[test]
 fn all_work_of_many_small_steps_counts() {
     let mut vm = vm();
