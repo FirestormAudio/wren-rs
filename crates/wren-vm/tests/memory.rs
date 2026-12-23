@@ -204,6 +204,19 @@ fn code_without_calls_and_loops_is_limited() {
 }
 
 #[test]
+fn recursion_is_limited() {
+    exhaust("class A {\n static f() { f() }\n}\nA.f()", &[TOO_DEEP]);
+    exhaust(
+        "class A {\n static f(x) { [x, f([x])] }\n}\nA.f(1)",
+        &[TOO_DEEP],
+    );
+    exhaust(
+        "var f\nf = Fn.new {|a, b, c| 1 + f.call(1, 2, 3) }\nf.call(1, 2, 3)",
+        &[TOO_DEEP],
+    );
+}
+
+#[test]
 fn fibers_are_limited() {
     runs_out("{\n var l = []\n while (true) l.add(Fiber.new { 1 })\n}");
     runs_out("{\n var l = []\n while (true) {\n  var f = Fiber.new { Fiber.yield(1) }\n  f.call()\n  l.add(f)\n }\n}");
@@ -348,12 +361,79 @@ fn a_failing_allocator_is_an_error() {
     }
 }
 
+#[test]
+fn deep_recursion_works() {
+    let (outcomes, _) = run(
+        Config::default(),
+        [
+            "System.print((1..11000).toList.sort().count)"
+                .replace(
+                    "11000",
+                    if cfg!(debug_assertions) {
+                        "3000"
+                    } else {
+                        "11000"
+                    },
+                )
+                .as_str(),
+            "class A {\n static f(n) { n == 0 ? 0 : 1 + f(n - 1) }\n}\nSystem.print(A.f(200000))",
+        ],
+    );
+    assert_eq!(
+        outcomes,
+        [
+            if cfg!(debug_assertions) {
+                "3000"
+            } else {
+                "11000"
+            },
+            "200000"
+        ]
+    );
+}
+
+#[test]
+fn endless_recursion_ends_soon() {
+    for script in [
+        "class A {\n static f() { f() }\n}\nA.f()",
+        "var f\nf = Fn.new {|a, b, c| 1 + f.call(1, 2, 3) }\nf.call(1, 2, 3)",
+        "class A {\n toString { \"%(this)\" }\n construct new() {}\n}\nA.new().toString",
+    ] {
+        let (outcomes, peak) = run(Config::default(), [script, STILL_WORKS]);
+        assert_eq!(outcomes, ["!Stack overflow.", "1000"]);
+        println!("peak {peak}");
+        assert!(peak < 200 << 20, "{peak}");
+    }
+}
+
 /// The memory in use after running a script, and a collection.
 fn used_after(vm: &mut Vm, script: &str) -> usize {
     vm.interpret("main", script).unwrap();
     vm.interpret("main", "System.gc()\nfor (i in 1..2) i")
         .unwrap();
     LIVE.get()
+}
+
+#[test]
+fn a_large_stack_is_freed() {
+    let class = "class A {\n static f(n) { n == 0 ? 0 : 1 + f(n - 1) }\n}\n";
+    let mut vm = Vm::new(Config::default());
+    let before = used_after(&mut vm, class);
+    for script in [
+        "A.f(100000)",
+        "Fiber.new { A.f(100000) }.call()",
+        "Fiber.new {\n A.f(100000)\n null.foo\n}.try()",
+        "Fiber.new { A.f(1e9) }.try()",
+        "var f = Fiber.new {\n A.f(100000)\n Fiber.yield()\n}\nf.call()",
+    ] {
+        let after = used_after(&mut vm, script);
+        assert!(
+            after < before + 50_000,
+            "{} more after {script}",
+            after - before
+        );
+    }
+    drop(vm);
 }
 
 #[test]

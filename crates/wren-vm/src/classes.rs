@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::mem::take;
 
 use crate::bytecode::{op, Word};
-use crate::error::StackFrame;
+use crate::error::{StackFrame, TRACE_END};
 use crate::fibers::size_after_shrinking;
 use crate::heap::{Class, Closure, Method, Upvalue};
 use crate::interpreter::Frame;
@@ -418,22 +418,36 @@ impl Vm {
     }
 
     /// The calls that led to an error, innermost first. As in upstream, methods of
-    /// built-in classes are left out.
-    pub(crate) fn stack_trace(&self) -> Vec<StackFrame> {
+    /// built-in classes are left out. Also returns how many others are left out in the
+    /// middle, because there are too many.
+    pub(crate) fn stack_trace(&self) -> (Vec<StackFrame>, usize) {
+        let module = |frame: &Frame| {
+            let function = self.heap.closure(frame.closure).function;
+            let module = self.functions[function.0 as usize].module;
+            self.program.modules[module].name.as_ref()
+        };
         let frames = self.failed.iter().chain(self.frames.iter().rev());
-        frames
+        let frames = frames.filter(|frame| module(frame).is_some());
+        let count = frames.clone().count();
+        let omitted = count.saturating_sub(2 * TRACE_END);
+        let first = if omitted > 0 { TRACE_END } else { count };
+        let trace = frames
+            .clone()
+            .take(first)
+            .chain(frames.skip(first + omitted))
             .filter_map(|frame| {
                 let function = self.heap.closure(frame.closure).function;
                 let function = &self.functions[function.0 as usize];
                 Some(StackFrame {
-                    module: self.program.modules[function.module].name.clone()?,
+                    module: module(frame)?.clone(),
                     // `ip` is after the instruction that failed, except if
                     // `Fiber.transferError` aborted a fiber before it started.
                     line: self.program.lines[(frame.ip - 1).max(function.start) as usize],
                     function: function.name.clone(),
                 })
             })
-            .collect()
+            .collect();
+        (trace, omitted)
     }
 }
 

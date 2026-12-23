@@ -90,9 +90,11 @@ impl Vm {
 
     /// The error that stopped the interpreter. Leaves the VM ready to run again.
     fn take_error(&mut self) -> RuntimeError {
+        let (trace, omitted) = self.stack_trace();
         let error = RuntimeError {
             message: self.error_text(),
-            trace: self.stack_trace(),
+            trace,
+            omitted,
         };
         let mut stack = take(&mut self.stack);
         self.leave(&mut stack);

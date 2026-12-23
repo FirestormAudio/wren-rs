@@ -74,7 +74,9 @@ pub struct Config {
     ///
     /// If the allocator has no memory for something large, that is the same error.
     pub max_heap_size: usize,
-    /// The deepest that calls can be nested.
+    /// The deepest that calls can be nested in one fiber. By default, that is a
+    /// million, so that usually the memory is the limit. Every call needs 12 bytes,
+    /// and 8 for each variable and temporary value.
     pub max_call_depth: usize,
     /// Measure with `clock` how long garbage collection takes, for
     /// [`Vm::stats`].
@@ -93,7 +95,7 @@ impl Default for Config {
             min_heap_size: 1 << 20,
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
-            max_call_depth: 10_000,
+            max_call_depth: 1_000_000,
             time_collections: false,
         }
     }
