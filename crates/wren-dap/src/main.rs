@@ -1,4 +1,4 @@
-use std::io::{stdin, stdout, BufReader};
+use std::io::{stdin, stdout};
 use std::process::ExitCode;
 
 use wren_dap::server::{run, ServerMode};
@@ -29,8 +29,7 @@ fn main() -> ExitCode {
             return ExitCode::from(64);
         }
     };
-    let reader = BufReader::new(stdin().lock());
-    run(reader, stdout(), ServerMode::Launch, vm);
+    run(stdin().lock(), stdout(), ServerMode::Launch, vm);
     ExitCode::SUCCESS
 }
 
