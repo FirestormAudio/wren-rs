@@ -99,7 +99,7 @@ fn run<const N: usize>(config: Config, scripts: [&str; N]) -> ([String; N], usiz
         }
         text
     });
-    (outcomes, PEAK.get() - before)
+    (outcomes, PEAK.get().wrapping_sub(before))
 }
 
 const STILL_WORKS: &str = "
@@ -496,7 +496,7 @@ fn code_is_freed() {
     assert!(
         PEAK.get() < before + 2_500_000,
         "peak {} more",
-        PEAK.get() - before
+        PEAK.get().wrapping_sub(before)
     );
     let after = used_after(&mut vm, "");
     assert!(after < before + 100_000, "{} more", after - before);
@@ -641,7 +641,7 @@ fn values_from_rust_are_limited() {
     PEAK.set(before);
     let mut vm = Vm::new(host_config(limit));
     let check_peak = || {
-        let peak = PEAK.get() - before;
+        let peak = PEAK.get().wrapping_sub(before);
         assert!(peak <= limit + limit / 8 + EXCESS, "{peak}");
     };
     let is_out_of_memory = |error: Error| error.to_string() == "Out of memory.";
@@ -832,7 +832,7 @@ fn methods_are_limited_for_large_values() {
             PEAK.set(before);
             // Errors are fine.
             let _ = vm.interpret("main", &source);
-            let peak = PEAK.get() - before;
+            let peak = PEAK.get().wrapping_sub(before);
             if peak > limit + limit / 28 + EXCESS {
                 problems.push(format!("{script} needs {peak} with limit {limit}"));
             }
@@ -958,7 +958,7 @@ fn scripts_of_the_test_suite_are_limited() {
                 PEAK.set(LIVE.get());
                 // Errors are fine.
                 let _ = vm.interpret("main", &source);
-                let peak = PEAK.get() - before;
+                let peak = PEAK.get().wrapping_sub(before);
                 if peak > limit + limit / 28 + EXCESS {
                     problems.push(format!("{} with {limit}: {peak}", path.display()));
                 }
@@ -1126,6 +1126,51 @@ fn imports_can_use_memory_between_objects() {
     };
     let (import, interpret) = (least(true), least(false));
     assert!(import <= interpret + 100_000, "{import}, {interpret}");
+}
+
+/// The names in calls from Rust count as well, so that freeing them does not make
+/// the VM believe that it uses less than it does.
+#[test]
+fn names_in_calls_from_rust_are_counted() {
+    let limit = 3_000_000;
+    let before = LIVE.get();
+    let mut vm = Vm::new(config(limit));
+    vm.interpret(
+        "main",
+        "class A {}\nvar kept = []\nfor (i in 1..20000) kept.add([])",
+    )
+    .unwrap();
+    let class: Handle = vm.variable("main", "A").unwrap().to().unwrap();
+    for i in 0..20_000 {
+        let name = format!("some_rather_long_name_of_a_method_number_{i}(_)");
+        assert!(vm.invoke(&class, &*name, (1.0,)).is_err());
+    }
+    PEAK.set(LIVE.get());
+    let result = vm.interpret("main", "while (true) kept.add([])");
+    assert!(result.is_err());
+    let peak = PEAK.get().wrapping_sub(before);
+    let allowed = limit + limit / 28 + EXCESS;
+    // Debug builds remember all places that ever had an object.
+    if !cfg!(debug_assertions) {
+        assert!(peak <= allowed, "{peak} bytes");
+    }
+}
+
+/// There can be any number of names, one after the other.
+#[test]
+fn names_in_calls_from_rust_are_freed() {
+    // Garbage alone is no reason to collect.
+    let mut vm = Vm::new(Config {
+        initial_heap_size: usize::MAX,
+        min_heap_size: usize::MAX,
+        ..Config::default()
+    });
+    vm.interpret("main", "class A {}").unwrap();
+    let class: Handle = vm.variable("main", "A").unwrap().to().unwrap();
+    for i in 0..100_000 {
+        let error = vm.invoke(&class, &*format!("m{i}()"), ()).unwrap_err();
+        assert!(error.to_string().contains("does not implement"), "{error}");
+    }
 }
 
 /// A script that compiles code with ever new names of methods does not use them up.

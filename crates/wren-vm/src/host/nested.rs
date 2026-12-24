@@ -124,7 +124,13 @@ impl Signature for &str {}
 #[expect(private_interfaces, reason = "only this crate can call it")]
 impl signature::Resolve for &str {
     fn resolve(self, vm: &mut Vm) -> Result<Call, Error> {
-        match vm.symbols.try_intern(self) {
+        let before = vm.symbols.size();
+        let symbol = vm.symbols.try_intern(self);
+        vm.heap.resized(before, vm.symbols.size());
+        if vm.symbols.should_sweep() {
+            vm.heap.collect_soon();
+        }
+        match symbol {
             Some(symbol) => Ok(Call {
                 symbol,
                 arity: arity(self),
@@ -211,7 +217,9 @@ impl Vm {
     /// have to exist yet. The VM never forgets the signature.
     pub fn method(&mut self, signature: &str) -> Result<Method, Error> {
         let call = signature::Resolve::resolve(signature, self)?;
+        let before = self.symbols.size();
         self.symbols.keep(call.symbol);
+        self.heap.resized(before, self.symbols.size());
         Ok(Method {
             table: self.host.handles.clone(),
             call,
