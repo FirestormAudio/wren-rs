@@ -560,7 +560,11 @@ impl Vm {
         is_expression: bool,
     ) -> Result<FunctionId, LoadError> {
         let before = self.program.variables_size(module) + self.symbols.size();
+        #[cfg(test)]
+        let is_active = self.heap.stress.stop();
         let result = self.compile(module, source, is_expression);
+        #[cfg(test)]
+        self.heap.stress.restore(is_active);
         let after = self.program.variables_size(module) + self.symbols.size();
         self.heap.resized(before, after);
         if self.symbols.should_sweep() {

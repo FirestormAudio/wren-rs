@@ -895,6 +895,8 @@ pub(crate) struct Heap {
     clock: Option<fn() -> f64>,
     total_pause: f64,
     longest_pause: f64,
+    #[cfg(test)]
+    pub(crate) stress: stress::Stress,
 }
 
 /// Accessors for the objects of a type.
@@ -988,6 +990,8 @@ impl Heap {
             clock: None,
             total_pause: 0.0,
             longest_pause: 0.0,
+            #[cfg(test)]
+            stress: stress::Stress::default(),
         }
     }
 
@@ -1090,6 +1094,10 @@ impl Heap {
 
     #[inline(always)]
     fn has_room(&self, bytes: usize) -> bool {
+        #[cfg(test)]
+        if self.stress.is_failure(bytes) {
+            return false;
+        }
         bytes <= self.limits.max.saturating_sub(self.memory)
     }
 
@@ -1179,6 +1187,8 @@ impl Heap {
     /// Let `limits.max` be larger for what Rust code creates. Unlike a script, it can't
     /// be repeated after a collection.
     pub(crate) fn extend_max(&mut self) -> usize {
+        #[cfg(test)]
+        self.stress.pause(true);
         let max = self.limits.max;
         self.limits.max = max.saturating_add(max / HOST_FRACTION);
         max
@@ -1196,6 +1206,8 @@ impl Heap {
 
     /// Change the limit.
     pub(crate) fn set_max(&mut self, max: usize) {
+        #[cfg(test)]
+        self.stress.pause(false);
         self.limits.max = max;
         self.threshold = self.threshold.min(self.halfway_to_max());
         self.count(0);
@@ -1762,6 +1774,8 @@ pub(crate) use compact::Moves;
 mod measure;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+pub(crate) mod stress;
 #[cfg(test)]
 mod tests {
     use super::*;

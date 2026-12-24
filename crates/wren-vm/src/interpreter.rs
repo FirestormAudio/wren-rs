@@ -328,7 +328,12 @@ pub(crate) fn run(vm: &mut Vm, mut next: Frame) -> Result<(), Raised> {
     loop {
         // There already is an error if there was no memory for the stack.
         if vm.error == Value::NULL {
-            let Err(failed) = watch::execute(vm, next) else {
+            #[cfg(test)]
+            vm.heap.stress.start();
+            let ended = watch::execute(vm, next);
+            #[cfg(test)]
+            vm.heap.stress.stop();
+            let Err(failed) = ended else {
                 return Ok(());
             };
             match vm.make_room(failed) {

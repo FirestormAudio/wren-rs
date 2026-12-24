@@ -303,7 +303,11 @@ impl Vm {
             slots.copy_from_slice(values);
         }
 
+        #[cfg(test)]
+        let is_active = self.heap.stress.stop();
         let ended = run(self, start);
+        #[cfg(test)]
+        self.heap.stress.restore(is_active);
         // It can have another place now.
         let fiber = self.host.nested.last().map_or(fiber, |call| call.fiber);
         let result = replace(&mut self.host.result, Raw::NULL);

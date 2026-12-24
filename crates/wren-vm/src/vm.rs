@@ -308,6 +308,8 @@ impl Vm {
             // The limit is for scripts.
             max: usize::MAX,
         });
+        #[cfg(test)]
+        heap.start_stress();
         if config.time_collections {
             heap.time_collections(config.clock);
         }

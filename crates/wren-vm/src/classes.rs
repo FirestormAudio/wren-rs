@@ -346,6 +346,8 @@ impl Vm {
         let Frame { closure, ip, base } = failed;
         // The error is set again if there still is one.
         let _ = self.collect_garbage(Some((closure, base)), true);
+        #[cfg(test)]
+        self.stress(&mut failed.closure);
         let mut is_over = !self.heap.is_too_large() && self.heap.is_over(shortage);
         while !is_over && self.compact(Some(&mut failed.closure)) {
             is_over = !self.heap.is_too_large() && self.heap.is_over(shortage);
