@@ -1106,10 +1106,13 @@ impl Heap {
         Err(Raised)
     }
 
-    /// Make an instruction fail that has to run again after a collection.
+    /// Make an instruction fail that has to run again after a collection. If there
+    /// already is a shortage, that has to be over then.
     pub(crate) fn fail_until_collected(&mut self) -> Raised {
-        let result: Result<(), Raised> = self.short_of(0);
-        result.expect_err("it always fails")
+        if self.shortage.is_none() {
+            let _: Result<(), Raised> = self.short_of(0);
+        }
+        Raised
     }
 
     /// Say that the last shortage was for the stack.

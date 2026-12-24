@@ -68,13 +68,14 @@ impl Vm {
             let _ = self.collect_garbage(Some((importer, base)), false);
             self.error = Value::NULL;
         }
-        if self.heap.is_too_large() || self.check_source(&loaded.source, 0).is_err() {
+        if self.check_source(&loaded.source, 0).is_err() || self.heap.is_too_large() {
             if is_repeated {
                 self.heap.take_shortage();
                 self.error = self.messages.out_of_memory;
                 return Err(Raised);
             }
             self.host.loaded = Some(loaded);
+            // What the check lacked decides how much has to be free.
             return Err(self.heap.fail_until_collected());
         }
         let Loaded {

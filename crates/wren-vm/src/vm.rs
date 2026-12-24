@@ -74,7 +74,7 @@ pub struct Config {
     /// - some small objects, such as error messages, and what is allocated once per
     ///   fiber or chunk of objects: up to about 40 KB,
     /// - what garbage collection needs: up to 4 KB or 1/32 of the memory in use,
-    ///   whichever is more, and another 1/256,
+    ///   whichever is more, and another 1/256. Moving objects needs up to 8 KB more,
     /// - compiling code with errors in most lines: up to half of what compiling it
     ///   needs, which is about 360 bytes for each token,
     /// - values that Rust code creates, also in foreign methods: up to 1/8 of the

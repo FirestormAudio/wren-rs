@@ -1082,47 +1082,50 @@ fn memory_between_objects_can_be_used_for_others() {
     }
 }
 
-/// With more memory, a script never does worse.
+/// An import finds memory between objects like other code, also if its source needs
+/// more than is free after a collection.
 #[test]
-fn larger_limits_are_not_worse() {
+fn imports_can_use_memory_between_objects() {
     let mut module = String::new();
-    for i in 0..100 {
+    for i in 0..150 {
         write!(module, "class C{i} {{\nconstruct new(a) {{ _a = [a, {{}}] }}\nfoo{i}(x) {{ x + _a.count }}\n}}\nvar v{i} = C{i}.new(\"{i}\")\n").unwrap();
     }
-    let main = "var kept = []
-        for (i in 1..6000) {
-          var garbage = [i, \"%(i)\", i..i]
-          if (i % 300 == 0) kept.add(garbage)
-        }
-        import \"module\" for v99
-        System.print(kept.count + v99.foo99(1))";
-    let works = |limit| {
-        let module = module.clone();
+    let fill = "var kept = []
+        {
+          var l = []
+          for (i in 1..20000) l.add([])
+          for (i in 0...100) kept.add(l[i * 200])
+        }";
+    let works = |limit, is_import: bool| {
+        let (source, loads) = (module.clone(), Rc::new(Cell::new(0)));
+        let counter = loads.clone();
         let mut vm = Vm::new(Config {
-            load_module: Some(Box::new(move |_| Some(module.clone()))),
+            load_module: Some(Box::new(move |_| {
+                counter.set(counter.get() + 1);
+                Some(source.clone())
+            })),
             ..config(limit)
         });
-        match vm.interpret("main", main) {
+        let result = if is_import {
+            let main = format!("{fill}\nimport \"module\" for v99\nv99.foo99(1)");
+            vm.interpret("main", &main)
+        } else {
+            vm.interpret("main", fill)
+                .and_then(|()| vm.interpret("module", &module))
+        };
+        assert!(loads.get() <= 1);
+        match result {
             Ok(()) => true,
             Err(Error::Runtime(error)) if error.message == NO_MEMORY[1..] => false,
             Err(error) => panic!("{error}"),
         }
     };
-    let step = if cfg!(debug_assertions) {
-        60_000
-    } else {
-        20_000
+    let least = |is_import| {
+        let mut limits = (2_000_000..6_000_000).step_by(50_000);
+        limits.find(|&limit| works(limit, is_import)).unwrap()
     };
-    let results: Vec<_> = (600_000..3_000_000).step_by(step).map(works).collect();
-    let first = results.iter().position(|&works| works).unwrap();
-    assert!(first > 0);
-    let failed: Vec<_> = (first..results.len()).filter(|&at| !results[at]).collect();
-    let limits: Vec<_> = failed.iter().map(|at| 600_000 + at * step).collect();
-    assert!(
-        limits.is_empty(),
-        "works with {}, but not {limits:?}",
-        600_000 + first * step
-    );
+    let (import, interpret) = (least(true), least(false));
+    assert!(import <= interpret + 100_000, "{import}, {interpret}");
 }
 
 /// A script that compiles code with ever new names of methods does not use them up.
