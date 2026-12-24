@@ -1179,6 +1179,7 @@ impl Heap {
     }
 
     /// The most memory that slots for so many strings and a list can need.
+    #[cfg(feature = "meta")]
     pub(crate) fn chunks_for_strings(count: usize) -> usize {
         let chunks = count.div_ceil(CHUNK);
         chunks * Arena::<Str>::CHUNK_SIZE + Arena::<List>::CHUNK_SIZE

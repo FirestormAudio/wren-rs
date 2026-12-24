@@ -8,7 +8,7 @@ struct A;
 impl A {
     #[wren]
     fn a(&self, name: &str) {
-        std::thread::spawn(move || println!("{name}"));
+        let _kept: &'static str = name;
     }
 }
 
