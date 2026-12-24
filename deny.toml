@@ -34,6 +34,9 @@ yanked = "deny"
 multiple-versions = "warn"
 # Deny wildcard dependencies
 wildcards = "deny"
+# Development dependencies inside the workspace have no version, so that the crates
+# can be published one after another.
+allow-wildcard-paths = true
 
 [sources]
 # Only allow crates from crates.io and our own workspace paths

@@ -152,6 +152,8 @@ jobs:
     env:
       CFLAGS: -fsanitize=address -fno-omit-frame-pointer
       RUSTFLAGS: -Zsanitizer=address
+      # Otherwise rust-toolchain.toml selects stable.
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
         with:
@@ -187,6 +189,9 @@ jobs:
   msrv:
     name: MSRV (Rust 1.88)
     runs-on: ubuntu-latest
+    env:
+      # Otherwise rust-toolchain.toml selects stable.
+      RUSTUP_TOOLCHAIN: "1.88"
     steps:
       - uses: actions/checkout@v4
         with:
