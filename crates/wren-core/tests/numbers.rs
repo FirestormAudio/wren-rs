@@ -18,11 +18,6 @@ fn eval(expression: &str) -> String {
 #[test]
 fn literals_behave_like_variables() {
     let expected = [
-        ("-1 & 255", "255"),
-        ("~(-1)", "0"),
-        ("-1 | 0", "4294967295"),
-        ("-1 ^ 1", "4294967294"),
-        ("-8 >> 1", "2147483644"),
         ("1 << 31", "2147483648"),
         ("1 << 4", "16"),
         ("~0", "4294967295"),
@@ -33,6 +28,30 @@ fn literals_behave_like_variables() {
     ];
     for (expression, value) in expected {
         assert_eq!(eval(expression), value, "{expression}");
+    }
+}
+
+/// C doesn't define what the bits of a negative number are, so they depend on the
+/// processor: on ARM they are all 0.
+#[test]
+fn negative_literals_behave_like_variables() {
+    let expected = [
+        ("-1 & 255", "Fn.new {|a, b| a & b }.call(-1, 255)", "255"),
+        ("~(-1)", "Fn.new {|a| ~a }.call(-1)", "0"),
+        ("-1 | 0", "Fn.new {|a, b| a | b }.call(-1, 0)", "4294967295"),
+        ("-1 ^ 1", "Fn.new {|a, b| a ^ b }.call(-1, 1)", "4294967294"),
+        (
+            "-8 >> 1",
+            "Fn.new {|a, b| a >> b }.call(-8, 1)",
+            "2147483644",
+        ),
+    ];
+    for (literals, variables, on_x86_64) in expected {
+        let value = eval(literals);
+        assert_eq!(value, eval(variables), "{literals}");
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(value, on_x86_64, "{literals}");
+        }
     }
 }
 
