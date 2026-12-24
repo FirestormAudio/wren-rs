@@ -16,7 +16,8 @@ use wren::{Call, Class};
 struct Counting;
 
 thread_local! {
-    static LIVE: Cell<usize> = const { Cell::new(0) };
+    /// Doesn't start at 0, because a thread can free what another one allocated.
+    static LIVE: Cell<usize> = const { Cell::new(1 << 20) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
     /// Large allocations fail if they lead to more than this.
     static AVAILABLE: Cell<usize> = const { Cell::new(isize::MAX as usize) };
