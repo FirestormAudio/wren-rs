@@ -6,6 +6,10 @@
 
 use std::fmt::Write as _;
 
+/// Whether upstream does the same as our VM with the bits of all numbers. C doesn't
+/// define that for negative and very large ones, and ARM differs from x86-64.
+const BITS_ARE_THE_SAME: bool = cfg!(target_arch = "x86_64");
+
 /// Generates programs that all compile.
 pub struct Programs {
     state: u64,
@@ -491,8 +495,9 @@ impl Programs {
             20 => {
                 // C libraries differ in what a single number gives.
                 let seed = format!("[{}, {}]", self.number(1), self.number(1));
+                let seed = if BITS_ARE_THE_SAME { &seed } else { "[3, 4]" };
                 self.pick(&["r = Random.new(SEED)\n", "r.shuffle(l)\n"])
-                    .replace("SEED", &seed)
+                    .replace("SEED", seed)
             }
             21 => {
                 // Fails if the code uses local variables.
@@ -715,10 +720,19 @@ impl Programs {
             0..=4 => {
                 let operator =
                     self.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "+", "*"]);
+                let operator = if BITS_ARE_THE_SAME || !"&|^<<>>".contains(operator) {
+                    operator
+                } else {
+                    "-"
+                };
                 let (left, right) = (self.number(next), self.number(next));
                 format!("({left} {operator} {right})")
             }
-            5 => format!("{}({})", self.pick(&["-", "~"]), self.number(next)),
+            5 => {
+                let operator = self.pick(&["-", "~"]);
+                let operator = if BITS_ARE_THE_SAME { operator } else { "-" };
+                format!("{operator}({})", self.number(next))
+            }
             6..=7 => {
                 let getter = self.pick(&[
                     "abs", "ceil", "floor", "round", "sign", "truncate", "fraction", "sqrt",

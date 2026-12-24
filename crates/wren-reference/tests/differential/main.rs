@@ -77,7 +77,8 @@ fn upstream(source: &str) -> Option<Outcome> {
     stdin.write_all(source.as_bytes()).unwrap();
     drop(stdin);
     let result = child.wait_with_output().unwrap();
-    if result.status.code().is_none() {
+    // On Windows, a crash has an exit code too.
+    if !matches!(result.status.code(), Some(0 | 1 | 3)) {
         // It continues with fibers that already ended if others that they called
         // before fail.
         assert!(source.contains(".transfer"), "upstream crashed:\n{source}");
@@ -862,7 +863,7 @@ const EDGE_CASES: &[&str] = &[
         "class A {\n[i] { i }\n[i]=(v) { v }\n-  { 5 }\n!  { 6 }\nconstruct n() {}\n}\nvar a = A.n()\nSystem.print([a[1], a[1] = 2, -a, !a])",
         "#key = 1\nclass A {\n#!skip\n#group(a, b = \"c\")\nfoo { 1 }\n}\nSystem.print(A.attributes.self)\nSystem.print(A.attributes.methods.count)",
         "import \"nope\" for A",
-        "import \"random\" for Random\nSystem.print(Random.new(42).int(100))",
+        "import \"random\" for Random\nSystem.print(Random.new([42]).int(100))",
 ];
 
 /// Static fields are local variables around the class, with the same limit.
