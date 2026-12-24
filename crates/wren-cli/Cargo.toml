@@ -14,6 +14,8 @@ readme = "README.md"
 [[bin]]
 name = "wren"
 path = "src/main.rs"
+# The library `wren` has the same name, and would write to the same directory.
+doc = false
 
 [lib]
 name = "wren_cli"
