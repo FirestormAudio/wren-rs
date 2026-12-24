@@ -15,7 +15,7 @@ use crate::bytecode::{op, Word};
 use crate::classes::arity;
 use crate::error::{Error, RuntimeError};
 use crate::fibers::{Fiber, Invoked, State};
-use crate::heap::{Closure, Heap};
+use crate::heap::{Closure, Heap, Moves};
 use crate::interpreter::{run, Frame};
 use crate::loader::WINDOW;
 use crate::value::{Id, Value as Raw};
@@ -44,6 +44,13 @@ pub(crate) struct NestedCall {
 }
 
 impl NestedCall {
+    pub(crate) fn change(&mut self, moves: &Moves<'_>) {
+        moves.fiber(&mut self.fiber);
+        if let Some(waiting) = &mut self.waiting {
+            moves.fiber(waiting);
+        }
+    }
+
     pub(crate) fn mark(&self, heap: &mut Heap) {
         heap.mark(self.fiber.into());
         if let Some(waiting) = self.waiting {
@@ -52,8 +59,14 @@ impl NestedCall {
     }
 }
 
-#[cfg(feature = "debugger")]
 impl super::Host {
+    /// Whether a foreign method uses the VM, or waits for a call.
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(self.control, Control::Foreign { .. })
+            || self.nested.iter().any(|call| call.waiting.is_some())
+    }
+
+    #[cfg(feature = "debugger")]
     /// The fibers that called the foreign methods that are running, innermost first.
     pub(crate) fn waiting_fibers(&self) -> impl Iterator<Item = Id<Fiber>> + '_ {
         self.nested.iter().rev().filter_map(|call| call.waiting)
@@ -111,7 +124,13 @@ impl Signature for &str {}
 #[expect(private_interfaces, reason = "only this crate can call it")]
 impl signature::Resolve for &str {
     fn resolve(self, vm: &mut Vm) -> Result<Call, Error> {
-        match vm.symbols.try_intern(self) {
+        let before = vm.symbols.size();
+        let symbol = vm.symbols.try_intern(self);
+        vm.heap.resized(before, vm.symbols.size());
+        if vm.symbols.should_sweep() {
+            vm.heap.collect_soon();
+        }
+        match symbol {
             Some(symbol) => Ok(Call {
                 symbol,
                 arity: arity(self),
@@ -195,11 +214,15 @@ impl Vm {
     }
 
     /// Look up a method by its signature, for calling it repeatedly. It does not
-    /// have to exist yet.
+    /// have to exist yet. The VM never forgets the signature.
     pub fn method(&mut self, signature: &str) -> Result<Method, Error> {
+        let call = signature::Resolve::resolve(signature, self)?;
+        let before = self.symbols.size();
+        self.symbols.keep(call.symbol);
+        self.heap.resized(before, self.symbols.size());
         Ok(Method {
             table: self.host.handles.clone(),
-            call: signature::Resolve::resolve(signature, self)?,
+            call,
         })
     }
 
@@ -280,7 +303,13 @@ impl Vm {
             slots.copy_from_slice(values);
         }
 
+        #[cfg(test)]
+        let is_active = self.heap.stress.stop();
         let ended = run(self, start);
+        #[cfg(test)]
+        self.heap.stress.restore(is_active);
+        // It can have another place now.
+        let fiber = self.host.nested.last().map_or(fiber, |call| call.fiber);
         let result = replace(&mut self.host.result, Raw::NULL);
         let result = match ended {
             Err(Raised) => Err(Error::Runtime(self.take_error())),

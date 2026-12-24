@@ -89,5 +89,9 @@ fn main() -> Result<(), Error> {
 - Cargo features that are on by default: `macros`, and the modules `random` and `meta`.
 - Cargo features that are off by default:
   - `budget`: `Vm::set_budget` limits how many calls and loop iterations scripts can make.
-  - `debugger`: `Vm::attach_debugger` follows a program line by line, and shows its variables.
-  - `std`: `Config::with_files` loads modules from files.
+  - `debugger`: `Vm::attach_debugger` follows a program line by line, and shows its
+    variables. Attach it before loading code, or set `Config::debug_info`.
+  - `std`: `Config::with_files` loads modules from files, and `Random.new()` gives other
+    numbers in each VM.
+- On a device without a clock, set `Config::random_seed`. Otherwise `Random.new()` gives
+  the same numbers each time.

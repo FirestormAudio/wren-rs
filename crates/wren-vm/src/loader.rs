@@ -23,7 +23,7 @@ use wren_syntax::lexer::{Lexer, TokenType};
 use crate::bytecode::{immediate, op, Word, NO_CONSTANT};
 #[cfg(feature = "debugger")]
 use crate::debugger::{LocalName, Names};
-use crate::heap::{Class, Heap};
+use crate::heap::{Class, Heap, Moves};
 use crate::host::ForeignBody;
 use crate::modules::FindForeign;
 use crate::symbols::{Symbols, OPERATORS};
@@ -308,13 +308,13 @@ pub(crate) struct Function {
     /// Copies of this function for methods of classes with other superclasses. This
     /// does not keep them alive.
     copies: Vec<FunctionId>,
-    /// Only if a debugger was attached when it was loaded.
+    /// Only if it was loaded for a debugger.
     #[cfg(feature = "debugger")]
     pub(crate) names: Option<Box<Names>>,
 }
 
 impl Function {
-    /// Whether a debugger was attached when it was loaded.
+    /// Whether it was loaded for a debugger.
     pub(crate) fn is_debugged(&self) -> bool {
         #[cfg(feature = "debugger")]
         return self.names.is_some();
@@ -371,6 +371,38 @@ impl Function {
         let start = self.constants as usize + usize::from(self.uses_super);
         let words = program.code[start..self.end as usize].iter();
         words.map(|word| Value::from_bits(word.0))
+    }
+
+    /// Change the references to objects that were moved.
+    pub(crate) fn change(&mut self, program: &mut Program, moves: &Moves<'_>) {
+        if let Some(superclass) = &mut self.superclass {
+            moves.class(superclass);
+        }
+        for word in &mut program.code[self.constants as usize..self.end as usize] {
+            let mut constant = Value::from_bits(word.0);
+            moves.value(&mut constant);
+            word.0 = constant.to_bits();
+        }
+    }
+
+    /// The numbers of the methods that its code calls or defines.
+    pub(crate) fn symbols<'a>(&self, program: &'a Program) -> impl Iterator<Item = u16> + 'a {
+        let mut code = program.code[self.start as usize..self.constants as usize].iter();
+        core::iter::from_fn(move || loop {
+            let word = code.next()?;
+            match word.op() {
+                op::CALL | op::METHOD => return Some(word.d() as u16),
+                op::SUPER => {
+                    code.next();
+                    return Some(word.d() as u16);
+                }
+                op::CALL_FAR => {
+                    let next = code.next()?;
+                    return Some(u16::from_le_bytes([next.b(), next.c()]));
+                }
+                _ => (),
+            }
+        })
     }
 
     /// Forget the superclass and the copies that are about to be freed.
@@ -528,9 +560,16 @@ impl Vm {
         is_expression: bool,
     ) -> Result<FunctionId, LoadError> {
         let before = self.program.variables_size(module) + self.symbols.size();
+        #[cfg(test)]
+        let is_active = self.heap.stress.stop();
         let result = self.compile(module, source, is_expression);
+        #[cfg(test)]
+        self.heap.stress.restore(is_active);
         let after = self.program.variables_size(module) + self.symbols.size();
         self.heap.resized(before, after);
+        if self.symbols.should_sweep() {
+            self.heap.collect_soon();
+        }
         result
     }
 
@@ -584,6 +623,8 @@ impl Vm {
         is_expression: bool,
     ) -> Result<FunctionId, LoadError> {
         let is_debugged = self.is_debugged();
+        #[cfg(feature = "debugger")]
+        let is_debugged = is_debugged || self.config.debug_info;
         let Self {
             program,
             symbols,

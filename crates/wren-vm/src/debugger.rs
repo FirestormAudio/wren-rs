@@ -155,9 +155,10 @@ impl Vm {
     /// Let a debugger follow all code that runs from now on. It replaces the one that
     /// was attached before.
     ///
-    /// Attach it before loading the code. In code that was loaded before, it does not
-    /// know the names of local variables and fields, and methods that only get or set
-    /// a field have no lines.
+    /// Attach it before loading the code, or set
+    /// [`Config::debug_info`](crate::Config::debug_info). In other code that was loaded
+    /// before, it does not know the names of local variables and fields, and methods
+    /// that only get or set a field have no lines.
     pub fn attach_debugger(&mut self, debugger: Box<dyn Debugger>) {
         self.host.watch.debugging = Debugging {
             debugger: Some(debugger),
@@ -352,7 +353,8 @@ impl<'a> Paused<'a> {
 
     /// The names and values of the fields of an object, starting with the inherited
     /// ones. Other values have none. There is no name if the class was defined
-    /// before a debugger was attached.
+    /// before a debugger was attached, and without
+    /// [`Config::debug_info`](crate::Config::debug_info).
     pub fn fields(
         &self,
         object: Value<'a>,

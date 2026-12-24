@@ -204,7 +204,8 @@ when the handle is replaced or the VM dropped.
   - An error is reported once, where it is raised, before anything is undone. That includes errors in calls through Rust.
   - Attach it before loading code. The loader then leaves out the optimizations that keep a variable's value somewhere else than in its
     own slot, and methods that only get or set a field stay functions. The alternative, tables that say where each variable is at each
-    instruction, would need memory and much more code. Code that was loaded before has lines, but no names of variables.
+    instruction, would need memory and much more code. Code that was loaded before has lines, but no names of variables,
+    unless `Config::debug_info` is set, which loads all code as if a debugger were attached.
 
 ## Speed
 

@@ -65,17 +65,16 @@ pub struct Config {
     /// afterwards. A new VM needs about 120 KB on 32-bit systems and 170 KB on 64-bit
     /// ones, and more than twice as much while it is created, which has no limit.
     ///
-    /// This counts objects, stacks, code, and the names of variables and methods. Names
-    /// are never freed, and there can be 65536 different ones of methods. So a script
-    /// that compiles code with the module `meta` can use those up for all later ones:
-    /// after scripts that you don't trust, create a new VM.
+    /// This counts objects, stacks, code, and the names of variables and methods. The
+    /// variables of modules exist as long as the VM. So a script can use up memory for
+    /// all later ones: after scripts that you don't trust, create a new VM.
     ///
     /// The following can exceed the limit:
     ///
     /// - some small objects, such as error messages, and what is allocated once per
     ///   fiber or chunk of objects: up to about 40 KB,
     /// - what garbage collection needs: up to 4 KB or 1/32 of the memory in use,
-    ///   whichever is more, and another 1/256,
+    ///   whichever is more, and another 1/256. Moving objects needs up to 8 KB more,
     /// - compiling code with errors in most lines: up to half of what compiling it
     ///   needs, which is about 360 bytes for each token,
     /// - values that Rust code creates, also in foreign methods: up to 1/8 of the
@@ -86,12 +85,11 @@ pub struct Config {
     /// - what the allocator needs for itself, and the memory of the functions in this
     ///   configuration, which include the source code that they return.
     ///
-    /// Memory can also be unavailable because it is split into parts that are too
-    /// small, as objects are never moved. So a script that needs almost all of it can
-    /// fail with a limit that is larger than one that it works with. To make this rare,
-    /// garbage is collected at the latest when half of what was free after the last
-    /// time is in use, whatever the other settings say. A script also fails if less than
-    /// 1/64 of the limit is free after a collection.
+    /// Garbage is collected at the latest when half of what was free after the last time
+    /// is in use, whatever the other settings say. If a script still needs more memory
+    /// than there is, objects are moved together, so that the memory between them can
+    /// be used. That is slow, and not possible during a call from a foreign method. A
+    /// script fails if less than 1/64 of the limit is free afterwards.
     ///
     /// If the allocator has no memory for something large, that is the same error.
     pub max_heap_size: usize,
@@ -108,6 +106,18 @@ pub struct Config {
     /// ARM. It is half as much again if panics unwind, and six times as much without
     /// optimization. A pair of parentheses counts as 7, and a function as up to 25.
     pub max_code_nesting: usize,
+    /// Where `Random.new()` of the module `random` starts. With the same number, a new
+    /// VM always gives the same sequences. With `None` they depend on `clock`, and also
+    /// on random numbers of the system if this crate has the feature `std`. Without
+    /// both, every VM gives the same sequences, so set this on a device without a clock:
+    /// for example to the noise of an analog input.
+    #[cfg(feature = "random")]
+    pub random_seed: Option<u64>,
+    /// Load all code so that a debugger that is attached later knows the variables and
+    /// lines in it. See [`Vm::attach_debugger`]. This needs more memory, and the code is
+    /// slower, also if there never is a debugger.
+    #[cfg(feature = "debugger")]
+    pub debug_info: bool,
     /// Measure with `clock` how long garbage collection takes, for
     /// [`Vm::stats`].
     pub time_collections: bool,
@@ -127,6 +137,10 @@ impl Default for Config {
             min_heap_size: 1 << 20,
             heap_growth_percent: 50,
             max_heap_size: usize::MAX,
+            #[cfg(feature = "random")]
+            random_seed: None,
+            #[cfg(feature = "debugger")]
+            debug_info: false,
             max_call_depth: 1_000_000,
             max_nested_calls: 20,
             max_code_nesting: 2000,
@@ -237,6 +251,9 @@ pub struct Vm {
     pub(crate) host: Box<Host>,
     /// The module that was imported last, as an index in [`Program::modules`].
     pub(crate) last_module: usize,
+    /// A random number of the system, if there is one, and once it is needed.
+    #[cfg(feature = "random")]
+    pub(crate) system_seed: Option<u64>,
     /// How many random number generators got a seed from the VM.
     #[cfg(feature = "random")]
     pub(crate) random_seeds: u64,
@@ -277,6 +294,7 @@ impl Vm {
         }
         builtins::install(&mut vm);
         vm.add_stub();
+        vm.symbols.keep_all();
         vm.heap.set_max(vm.config.max_heap_size);
         vm
     }
@@ -290,6 +308,8 @@ impl Vm {
             // The limit is for scripts.
             max: usize::MAX,
         });
+        #[cfg(test)]
+        heap.start_stress();
         if config.time_collections {
             heap.time_collections(config.clock);
         }
@@ -348,6 +368,8 @@ impl Vm {
             messages,
             host,
             last_module: 0,
+            #[cfg(feature = "random")]
+            system_seed: None,
             #[cfg(feature = "random")]
             random_seeds: 0,
         };
@@ -615,26 +637,26 @@ impl Vm {
             None => String::from("[error object]"),
         }
     }
+}
 
-    /// Mark the built-in classes.
-    pub(crate) fn mark_core(heap: &mut Heap, core: &CoreClasses) {
-        for class in [
-            core.object,
-            core.class,
-            core.object_metaclass,
-            core.bool,
-            core.fiber,
-            core.function,
-            core.list,
-            core.map,
-            core.null,
-            core.num,
-            core.range,
-            core.string,
-            core.system,
-        ] {
-            heap.mark(class.into());
-        }
+impl CoreClasses {
+    /// All of them.
+    pub(crate) fn all(&mut self) -> [&mut Id<Class>; 13] {
+        [
+            &mut self.object,
+            &mut self.class,
+            &mut self.object_metaclass,
+            &mut self.bool,
+            &mut self.fiber,
+            &mut self.function,
+            &mut self.list,
+            &mut self.map,
+            &mut self.null,
+            &mut self.num,
+            &mut self.range,
+            &mut self.string,
+            &mut self.system,
+        ]
     }
 }
 

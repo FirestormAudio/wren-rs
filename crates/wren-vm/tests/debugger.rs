@@ -582,6 +582,40 @@ fn code_from_before_has_lines_but_no_variables() {
 }
 
 #[test]
+fn code_from_before_can_have_variables() {
+    let source = "var f = Fn.new {|x|
+  var y = x + 1
+  return y
+}
+class A {
+  construct new(x) {
+    _x = x
+  }
+  x { _x }
+}
+var object = A.new(3)";
+    let mut vm = Vm::new(Config {
+        debug_info: true,
+        ..config()
+    });
+    vm.interpret("main", source).unwrap();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    vm.attach_debugger(Box::new(Follower {
+        log: log.clone(),
+        look: Look::Variables,
+        breakpoint: 3,
+        flows: [Flow::Continue].into(),
+    }));
+    vm.interpret("main", "f.call(1)").unwrap();
+    assert_eq!(*log.borrow(), ["3: x=1 y=2"]);
+
+    let seen = Rc::new(RefCell::new(String::new()));
+    vm.attach_debugger(Box::new(FieldNames(seen.clone())));
+    vm.interpret("main", "object.x").unwrap();
+    assert_eq!(*seen.borrow(), "A [\"_x\"] 3 A object");
+}
+
+#[test]
 fn a_foreign_method_can_attach_and_detach_it() {
     let mut vm = Vm::new(config());
     vm.interpret("main", &Rust::to_wren()).unwrap();

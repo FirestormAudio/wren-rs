@@ -253,6 +253,17 @@ fn append<T>(items: &mut Vec<T>, item: T) -> bool {
     true
 }
 
+/// Give a vector that was much longer less memory, if there is some for the copy.
+fn trim<T>(items: &mut Vec<T>) {
+    if items.capacity() / 2 > items.len().max(4) {
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(items.len()).is_ok() {
+            smaller.append(items);
+            *items = smaller;
+        }
+    }
+}
+
 /// Which slots of a chunk are used and marked.
 #[derive(Clone, Copy, Default)]
 struct Bits {
@@ -654,7 +665,9 @@ impl Instances {
             let Some(generations) = boxed_array(|| 0) else {
                 return false;
             };
-            append(&mut self.generations, generations);
+            if !append(&mut self.generations, generations) {
+                return false;
+            }
         }
         let Some(words) = boxed_array(|| 0) else {
             return false;
@@ -882,6 +895,8 @@ pub(crate) struct Heap {
     clock: Option<fn() -> f64>,
     total_pause: f64,
     longest_pause: f64,
+    #[cfg(test)]
+    pub(crate) stress: stress::Stress,
 }
 
 /// Accessors for the objects of a type.
@@ -975,6 +990,8 @@ impl Heap {
             clock: None,
             total_pause: 0.0,
             longest_pause: 0.0,
+            #[cfg(test)]
+            stress: stress::Stress::default(),
         }
     }
 
@@ -1077,6 +1094,10 @@ impl Heap {
 
     #[inline(always)]
     fn has_room(&self, bytes: usize) -> bool {
+        #[cfg(test)]
+        if self.stress.is_failure(bytes) {
+            return false;
+        }
         bytes <= self.limits.max.saturating_sub(self.memory)
     }
 
@@ -1091,6 +1112,15 @@ impl Heap {
             stride: 0,
         });
         Err(Raised)
+    }
+
+    /// Make an instruction fail that has to run again after a collection. If there
+    /// already is a shortage, that has to be over then.
+    pub(crate) fn fail_until_collected(&mut self) -> Raised {
+        if self.shortage.is_none() {
+            let _: Result<(), Raised> = self.short_of(0);
+        }
+        Raised
     }
 
     /// Say that the last shortage was for the stack.
@@ -1157,13 +1187,27 @@ impl Heap {
     /// Let `limits.max` be larger for what Rust code creates. Unlike a script, it can't
     /// be repeated after a collection.
     pub(crate) fn extend_max(&mut self) -> usize {
+        #[cfg(test)]
+        self.stress.pause(true);
         let max = self.limits.max;
         self.limits.max = max.saturating_add(max / HOST_FRACTION);
         max
     }
 
+    pub(crate) fn for_each_class(&self, mut visit: impl FnMut(&Class)) {
+        for (chunk, bits) in self.classes.chunks.iter().zip(&self.classes.bits) {
+            for (slot, class) in chunk.iter().enumerate() {
+                if bits.used[slot / 64] & 1 << (slot % 64) != 0 {
+                    visit(class);
+                }
+            }
+        }
+    }
+
     /// Change the limit.
     pub(crate) fn set_max(&mut self, max: usize) {
+        #[cfg(test)]
+        self.stress.pause(false);
         self.limits.max = max;
         self.threshold = self.threshold.min(self.halfway_to_max());
         self.count(0);
@@ -1427,6 +1471,8 @@ impl Heap {
                     while self.memory > wanted && self.$arena.remove_chunk() {
                         self.memory = self.memory.saturating_sub(Arena::<$type>::CHUNK_SIZE);
                     }
+                    trim(&mut self.$arena.chunks);
+                    trim(&mut self.$arena.bits);
                 )*
             };
         }
@@ -1447,6 +1493,10 @@ impl Heap {
         }
         if self.instances.chunks.len() < before {
             self.instances.list_empty_chunks();
+            trim(&mut self.instances.chunks);
+            trim(&mut self.instances.bits);
+            trim(&mut self.instances.strides);
+            trim(&mut self.instances.next);
         }
     }
 
@@ -1718,10 +1768,14 @@ impl Heap {
     }
 }
 
+mod compact;
+pub(crate) use compact::Moves;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+pub(crate) mod stress;
 #[cfg(test)]
 mod tests {
     use super::*;

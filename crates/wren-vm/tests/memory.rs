@@ -99,7 +99,7 @@ fn run<const N: usize>(config: Config, scripts: [&str; N]) -> ([String; N], usiz
         }
         text
     });
-    (outcomes, PEAK.get() - before)
+    (outcomes, PEAK.get().wrapping_sub(before))
 }
 
 const STILL_WORKS: &str = "
@@ -496,7 +496,7 @@ fn code_is_freed() {
     assert!(
         PEAK.get() < before + 2_500_000,
         "peak {} more",
-        PEAK.get() - before
+        PEAK.get().wrapping_sub(before)
     );
     let after = used_after(&mut vm, "");
     assert!(after < before + 100_000, "{} more", after - before);
@@ -641,7 +641,7 @@ fn values_from_rust_are_limited() {
     PEAK.set(before);
     let mut vm = Vm::new(host_config(limit));
     let check_peak = || {
-        let peak = PEAK.get() - before;
+        let peak = PEAK.get().wrapping_sub(before);
         assert!(peak <= limit + limit / 8 + EXCESS, "{peak}");
     };
     let is_out_of_memory = |error: Error| error.to_string() == "Out of memory.";
@@ -832,7 +832,7 @@ fn methods_are_limited_for_large_values() {
             PEAK.set(before);
             // Errors are fine.
             let _ = vm.interpret("main", &source);
-            let peak = PEAK.get() - before;
+            let peak = PEAK.get().wrapping_sub(before);
             if peak > limit + limit / 28 + EXCESS {
                 problems.push(format!("{script} needs {peak} with limit {limit}"));
             }
@@ -958,7 +958,7 @@ fn scripts_of_the_test_suite_are_limited() {
                 PEAK.set(LIVE.get());
                 // Errors are fine.
                 let _ = vm.interpret("main", &source);
-                let peak = PEAK.get() - before;
+                let peak = PEAK.get().wrapping_sub(before);
                 if peak > limit + limit / 28 + EXCESS {
                     problems.push(format!("{} with {limit}: {peak}", path.display()));
                 }
@@ -1027,4 +1027,187 @@ fn instructions_that_need_much_at_once_end() {
             assert!(error.starts_with("Out of memory."), "{shown}: {error}");
         }
     }
+}
+
+/// Objects that are in use can be far apart, with free memory between them that has
+/// the wrong size for other objects.
+#[test]
+fn memory_between_objects_can_be_used_for_others() {
+    let kinds = [
+        "[]",
+        "{}",
+        "1..2",
+        "\"a\" + \"b\"",
+        "Fn.new { i }",
+        "Fiber.new { i }",
+        "A.new(i)",
+        "B.new(i)",
+    ];
+    let mut script = String::from(
+        "class A {\nconstruct new(i) { _i = i }\n}
+        class B {\nconstruct new(i) { _a = _b = _c = i }\n}
+        var kept = []\n",
+    );
+    for create in kinds {
+        // Uses most of the memory, and then keeps one object of each 200.
+        write!(
+            script,
+            "Fiber.new {{
+              var l = []
+              var i = 0
+              while (true) l.add({create})
+            }}.try()
+            {{
+              var l = []
+              for (i in 1..12000) l.add({create})
+              for (i in 0...60) kept.add(l[i * 200])
+            }}\n"
+        )
+        .unwrap();
+    }
+    script += "System.print(kept.count)
+        System.print(kept[60 * 3 + 5])
+        System.print(kept[60 * 4 + 5].call())
+        System.print(kept[-1] is B)";
+    let limit = if cfg!(debug_assertions) {
+        3_000_000
+    } else {
+        2_500_000
+    };
+    let (outcomes, peak) = run(config(limit), [&script, STILL_WORKS]);
+    assert_eq!(outcomes, ["480 ab 1001 true", "1000"]);
+    // Debug builds remember all places that ever had an object.
+    if !cfg!(debug_assertions) {
+        assert!(peak <= limit + limit / 28 + EXCESS, "{peak} bytes");
+    }
+}
+
+/// An import finds memory between objects like other code, also if its source needs
+/// more than is free after a collection.
+#[test]
+fn imports_can_use_memory_between_objects() {
+    let mut module = String::new();
+    for i in 0..150 {
+        write!(module, "class C{i} {{\nconstruct new(a) {{ _a = [a, {{}}] }}\nfoo{i}(x) {{ x + _a.count }}\n}}\nvar v{i} = C{i}.new(\"{i}\")\n").unwrap();
+    }
+    let fill = "var kept = []
+        {
+          var l = []
+          for (i in 1..20000) l.add([])
+          for (i in 0...100) kept.add(l[i * 200])
+        }";
+    let works = |limit, is_import: bool| {
+        let (source, loads) = (module.clone(), Rc::new(Cell::new(0)));
+        let counter = loads.clone();
+        let mut vm = Vm::new(Config {
+            load_module: Some(Box::new(move |_| {
+                counter.set(counter.get() + 1);
+                Some(source.clone())
+            })),
+            ..config(limit)
+        });
+        let result = if is_import {
+            let main = format!("{fill}\nimport \"module\" for v99\nv99.foo99(1)");
+            vm.interpret("main", &main)
+        } else {
+            vm.interpret("main", fill)
+                .and_then(|()| vm.interpret("module", &module))
+        };
+        assert!(loads.get() <= 1);
+        match result {
+            Ok(()) => true,
+            Err(Error::Runtime(error)) if error.message == NO_MEMORY[1..] => false,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let least = |is_import| {
+        let mut limits = (2_000_000..6_000_000).step_by(50_000);
+        limits.find(|&limit| works(limit, is_import)).unwrap()
+    };
+    let (import, interpret) = (least(true), least(false));
+    assert!(import <= interpret + 100_000, "{import}, {interpret}");
+}
+
+/// The names in calls from Rust count as well, so that freeing them does not make
+/// the VM believe that it uses less than it does.
+#[test]
+fn names_in_calls_from_rust_are_counted() {
+    let limit = 3_000_000;
+    let before = LIVE.get();
+    let mut vm = Vm::new(config(limit));
+    vm.interpret(
+        "main",
+        "class A {}\nvar kept = []\nfor (i in 1..20000) kept.add([])",
+    )
+    .unwrap();
+    let class: Handle = vm.variable("main", "A").unwrap().to().unwrap();
+    for i in 0..20_000 {
+        let name = format!("some_rather_long_name_of_a_method_number_{i}(_)");
+        assert!(vm.invoke(&class, &*name, (1.0,)).is_err());
+    }
+    PEAK.set(LIVE.get());
+    let result = vm.interpret("main", "while (true) kept.add([])");
+    assert!(result.is_err());
+    let peak = PEAK.get().wrapping_sub(before);
+    let allowed = limit + limit / 28 + EXCESS;
+    // Debug builds remember all places that ever had an object.
+    if !cfg!(debug_assertions) {
+        assert!(peak <= allowed, "{peak} bytes");
+    }
+}
+
+/// There can be any number of names, one after the other.
+#[test]
+fn names_in_calls_from_rust_are_freed() {
+    // Garbage alone is no reason to collect.
+    let mut vm = Vm::new(Config {
+        initial_heap_size: usize::MAX,
+        min_heap_size: usize::MAX,
+        ..Config::default()
+    });
+    vm.interpret("main", "class A {}").unwrap();
+    let class: Handle = vm.variable("main", "A").unwrap().to().unwrap();
+    for i in 0..100_000 {
+        let error = vm.invoke(&class, &*format!("m{i}()"), ()).unwrap_err();
+        assert!(error.to_string().contains("does not implement"), "{error}");
+    }
+}
+
+/// A script that compiles code with ever new names of methods does not use them up.
+#[test]
+fn names_of_methods_are_freed() {
+    let script = "import \"meta\" for Meta
+        for (i in 1..200) {
+          var code = \"\"
+          for (j in 1..500) code = code + \"x.method%(i)_%(j)(1)\\n\"
+          Meta.compile(\"Fn.new {|x|\\n%(code)}\")
+        }
+        class Last {\n static last_method(a) { a }\n}
+        System.print(Last.last_method(1))";
+    let limit = 4_000_000;
+    let (outcomes, peak) = run(config(limit), [script, STILL_WORKS]);
+    assert_eq!(outcomes, ["1", "1000"]);
+    assert!(peak <= limit + EXCESS, "{peak} bytes");
+}
+
+#[test]
+fn names_of_methods_in_use_are_not_freed() {
+    let script = "import \"meta\" for Meta
+        class A {
+          construct new() {}
+          early(a) { a + 1 }
+          static make() { Fn.new {|x| x.onlyCalled(2) } }
+        }
+        var call = A.make()
+        for (i in 1..150) {
+          var code = \"\"
+          for (j in 1..500) code = code + \"x.method%(i)_%(j)(1)\\n\"
+          Meta.compile(\"Fn.new {|x|\\n%(code)}\")
+          if (i % 50 == 0) System.gc()
+        }
+        class B is A {\n construct new() {}\n onlyCalled(b) { early(b) }\n}
+        System.print(call.call(B.new()))
+        System.print(Fiber.new { B.new().unknown(3) }.try())";
+    let (outcomes, _) = run(config(4_000_000), [script, STILL_WORKS]);
+    assert_eq!(outcomes, ["3 B does not implement 'unknown(_)'.", "1000"]);
 }

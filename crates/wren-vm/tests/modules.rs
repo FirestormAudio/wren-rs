@@ -694,3 +694,39 @@ mod random {
         assert!(vm.stats().collections > 10);
     }
 }
+
+/// What the first two generators without a seed return.
+#[cfg(feature = "random")]
+fn random_numbers(config: Config) -> [f64; 2] {
+    let mut vm = Vm::new(config);
+    let source = "import \"random\" for Random
+        var a = Random.new().float()
+        var b = Random.new().float()";
+    vm.interpret("main", source).unwrap();
+    ["a", "b"].map(|name| vm.variable("main", name).unwrap().to().unwrap())
+}
+
+#[cfg(feature = "random")]
+#[test]
+fn the_seed_decides_the_random_numbers() {
+    let numbers = |random_seed, clock| {
+        random_numbers(Config {
+            random_seed: Some(random_seed),
+            clock,
+            ..Config::default()
+        })
+    };
+    let first = numbers(1, || 0.0);
+    assert_ne!(first[0], first[1]);
+    assert_eq!(numbers(1, || 5.0), first);
+    assert_ne!(numbers(2, || 0.0), first);
+}
+
+#[cfg(all(feature = "random", feature = "std"))]
+#[test]
+fn random_numbers_need_no_clock() {
+    assert_ne!(
+        random_numbers(Config::default()),
+        random_numbers(Config::default())
+    );
+}

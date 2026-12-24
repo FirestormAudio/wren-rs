@@ -7,7 +7,7 @@ use core::fmt;
 
 use super::Value;
 use crate::error::Error;
-use crate::heap::Heap;
+use crate::heap::{Heap, Moves};
 use crate::value::Value as Raw;
 use crate::vm::Vm;
 
@@ -31,6 +31,10 @@ impl HandleTable {
         }
         values.push(value);
         values.len() - 1
+    }
+
+    pub(crate) fn change(&self, moves: &Moves<'_>) {
+        moves.values(&mut self.0.borrow_mut().values);
     }
 
     pub(crate) fn mark(&self, heap: &mut Heap) {
